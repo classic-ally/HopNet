@@ -1363,7 +1363,7 @@ mod tests {
 
     // Impact: 2026.10.11 through 2026.10.13 sealed storage@6; the rotation
     // history step moves the hashed format_version to 7, so their seals
-    // (and the previous-release join fixture) need the frozen v6 spec.
+    // need the frozen v6 spec.
     // Should: resolve a storage@6 artifact to the frozen v6 spec at
     // ordinal 6, build and verify it against its own hash, and
     // fast-forward through step 0007.

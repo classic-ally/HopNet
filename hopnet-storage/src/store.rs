@@ -164,7 +164,7 @@ pub const PRE_UPLOAD_LEDGER_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
 
 /// The storage section as sealed by 2026.10.11 through 2026.10.13
 /// (ordinal 6). FROZEN — the import mapping for storage@6 artifacts (the
-/// seals from those releases and the previous-release join fixture).
+/// seals from those releases).
 /// Identical tables; only the hashed format_version differs.
 pub const PRE_ROTATION_HISTORY_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
     hopnet_common::SectionSpec {
