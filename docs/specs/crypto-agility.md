@@ -1,0 +1,767 @@
+# RFC-028: Crypto Agility — Suites, Root Generations, and Hybrid Post-Quantum Key Exchange
+
+**Status**: Draft (2026-12-03)
+**Supersedes**: RFC-006 §Post-Quantum Cryptography (`docs/specs/security.md:310-320`)
+**Depends on**: RFC-014 (storage substrate), RFC-016 (projection host API),
+RFC-017 (hopnet-comms), RFC-019 (regenesis), RFC-021 (staged upgrades),
+RFC-022 (pinned HTTPS), RFC-023 (client compat), RFC-025 (ALPN classes)
+**Amends**: RFC-014 (wrap format, `blob_access` keying, mesh key),
+RFC-016 (`SessionAccess` becomes capabilities),
+RFC-022 (provider and key exchange),
+RFC-027 (Phase 0 transaction format; Follow-ups "User X25519 rotation"
+and "Layered keys")
+**Tracking**: TBD
+
+## Motivation
+
+- **Everything recorded today is decryptable by a future quantum adversary**
+  - every key exchange is classical: pinned HTTPS uses the ring provider
+    (`src/tls.rs:182`); iroh is bound without a provider, so ring as well
+    (`hopnet-comms/src/iroh_impl.rs:704-710`)
+  - what crosses those links: passphrases at sign-in, the device secret on
+    every request (`src/devices/auth.rs:93-150`), raw blob keys
+    (`x-hopnet-blob-key`, `crates/ingress-publisher/src/dispatch.rs:320`),
+    and plaintext content from every thin client
+  - every key wrap is X25519 ECIES (`hopnet-storage/src/crypto.rs:207`):
+    `blob_access`, `mesh_key_access`, `photo_metadata_access`,
+    `shared_library_keys`, drive share display names
+  - wraps are consensus-replicated: every node holds every wrap, and any
+    known peer can fetch any fragment by hash (`hopnet-storage/src/rpc.rs:29-43`)
+  - one break of the single mesh X25519 key (`src/db/mesh.rs:1-6`) opens
+    all mesh-shared content
+- **The estimates are moving**
+  - 2026 resource estimates for 256-bit ECDLP dropped by about an order
+    of magnitude
+  - data stored in HopNet is meant to outlive any reasonable horizon
+- **One key, many roles**
+  - the user's Ed25519 key signs transactions and is the root of the X25519,
+    SIV path, and fingerprint keys (`src/auth.rs:318-389`), under
+    unversioned contexts
+  - the node's Ed25519 key is its iroh identity, peer allow-list entry,
+    transaction signer, validator key, and attestation signer
+    (`src/main.rs:454-564`)
+  - no derived key can rotate without rotating its root, and rotating the
+    root orphans every wrap, path, and fingerprint built on it
+- **No seams to change algorithms through**
+  - algorithm types cross crate boundaries: `pub use x25519_dalek`
+    (`hopnet-storage/src/lib.rs:63`), `RecipientKey::dh` (`crypto.rs:161`),
+    a raw `StaticSecret` in `UserSession` (`hopnet-projection/src/host.rs:24-28`)
+  - photos derives X25519 from the identity key itself, bypassing
+    `SessionAccess` (`src/photos/routes.rs`, 5 sites)
+  - fixed widths in frozen formats: `BlobAccess` `[u8; 32]`
+    (`hopnet-storage/src/types.rs:92-101`), `WireSig([u8; 64])`
+    (`hopnet-consensus/src/codec.rs:68`), `blob_access` keyed by raw pubkey
+  - nothing carries a suite identifier; `mesh_key.key_version` exists
+    but is never read
+- **No way to re-key**
+  - re-encode is ciphertext-only by design (`hopnet-storage/src/engine/reencode.rs`)
+  - the library `Keys` lane is designed but not built (`src/photos/converge.rs:21-25`)
+  - revocation is row deletion; a removed member's remembered keys stay valid
+- **Transaction signatures can be replayed**
+  - they cover `RpcCall { function, payload }` only
+    (`hopnet-consensus/src/types.rs:331-339`); the nonce sits outside
+  - any reader of the ledger can resubmit a past transaction under a fresh
+    nonce, in this mesh or another
+- **Upstream has moved**
+  - X25519MLKEM768 is standardised (RFC 10024)
+  - iroh 1.7 prefers it by default, on ring or aws-lc-rs; endpoint
+    identity stays Ed25519 with no timeline
+  - rustls deprecates its ring default provider for lacking it
+  - Apple clients from macOS and iOS 26 offer the hybrid group by default
+  - HopNet, on a 0.98 iroh fork and rustls' ring defaults, cannot
+    negotiate it on either surface today
+
+## Threat Model
+
+- **Adversary A: record now, break later**
+  - passively records any link: LAN, WAN, iroh relays
+  - holds everything a mesh member holds: replicated state, fragments,
+    snapshots, backups, a decommissioned disk
+    - includes an untrusted node in the RFC-027 sense
+  - gains a cryptographically relevant quantum computer (CRQC) at some
+    unknown later date
+- **Once A has a CRQC, it must not be able to**
+  - decrypt any transport session recorded after Phase 0
+  - open any wrap written to a hybrid key (from the bridge release on)
+  - open the content of a blob re-keyed after activation, from fragments
+    or wraps obtained after that re-key
+  - recover a root of a later generation from anything of an earlier one
+- **Adversary B: a cryptanalytic break of one primitive**
+  - a classical attack on ML-KEM, ML-DSA, or X25519 / Ed25519
+  - hybrid constructions hold while either half holds (I4)
+- **Adversary C: a live CRQC** (active MITM, signature forgery)
+  - not defended against by this RFC
+  - it only makes sure C's arrival finds an authenticated migration
+    path: suite-tagged identities, PQ key commitments signed today
+- **Accepted, explicitly**
+  - data and wraps harvested before activation stay exposed; re-keying
+    bounds future exposure, it does not repair the past
+  - classical-only users stay exposed until they sign in with their
+    passphrase over a hybrid channel; from the cut nothing new is sealed
+    to them, and from the removal release they lose access to what was
+    (§Suite Floor)
+  - Ed25519 identities (iroh endpoints, validators, users) stay forgeable
+    by C
+  - the node serving a session sees everything it serves (RFC-027 owns that)
+  - 256-bit symmetric keys and BLAKE3 are taken as quantum-safe
+    (Grover only halves their security level)
+
+## Non-Goals
+
+- **Client custody**
+  - the node keeps unwrapping, decrypting, and signing for sessions
+  - RFC-027 owns moving that to clients; the custody trait here
+    (§The hopnet-crypto Crate) is shaped so it can, without rework
+- **Activating post-quantum signatures or identities**
+  - transaction signatures, votes, certificates, attestations, and iroh
+    endpoint ids stay Ed25519
+  - this RFC designs their format and selection, and ships commitments
+    only (§Node Identity, §Root Generations)
+- **Post-quantum peer authentication**
+  - no channel binding over iroh, no hybrid TLS certificates
+  - the pinned HTTPS certificate stays ECDSA P-256; its pin stays the
+    pairing identity
+- **Hash agility**
+  - BLAKE3 stays the content address, chain id, snapshot hash, and KDF
+- **Changing the fragment cipher**
+  - ChaCha20-Poly1305 STREAM and its golden vectors stay as they are
+  - a future change rides a new blob format, not this RFC
+- **Repairing harvested data**
+  - no mass re-encryption at activation; re-key lanes run lazily or on
+    demand (§Re-Key)
+- **Bundling TLS stacks into clients**
+  - Android, Apple, and webview clients get the hybrid group when their
+    OS offers it
+- **Block retention and certificate checkpointing**
+  - belongs to regenesis work; it gates Phase 7 and a future signature
+    activation (§Follow-ups)
+- **Gaps found by the inventory but unrelated to agility**
+  - release signing, Keychain accessibility, per-scope transport
+    authorization, the 4-byte mesh code, session sweeping
+  - listed in §Follow-ups, tracked separately
+
+## Invariants
+
+Every mechanism below preserves these; each section names the ones it
+leans on.
+
+- **I1: No algorithm type crosses a crate boundary**
+  - outside `hopnet-crypto`, keys, wraps, and signatures are opaque,
+    suite-tagged types (`PublicKeyBundle`, `Grant`, `Sig`, `KeyId`)
+  - no `pub use` of a primitive crate; no `[u8; 32]` standing for a key
+- **I2: Everything persisted or sent names its suite**
+  - every key, wrap, signature, and commitment carries a `Suite`
+  - no format infers its algorithm from a length, a column, or a context
+- **I3: Secrets are reached only through custody**
+  - host and projection code call operations on a custody handle:
+    `open`, `rewrap`, `sign`, `path_cipher`, `fingerprint`
+  - no root or derived private key leaves `hopnet-crypto` except into a
+    custody implementation
+  - under RFC-027 the same operations run on the client
+- **I4: Hybrid is never weaker than classical**
+  - a hybrid KEM binds both shared secrets, both ciphertexts, and both
+    public keys into its output (X-Wing style); it holds while either
+    half holds
+  - a hybrid signature, once activated, verifies only if both halves do
+- **I5: Roots are per generation and independent**
+  - generation 0 is the existing Ed25519 key; every later generation is
+    fresh randomness, never derived from an earlier one
+  - a generation is only as fresh as the secrets that unwrap it
+    - every generation ≥ 1 comes with a new passphrase, and its devices
+      receive new secrets; none of them ever crosses a classical channel
+    - no wrap of a newer root is reachable from an older generation's
+      secrets; a device that missed a generation re-pairs
+  - secrets that index data (path key, fingerprint keys) are carried
+    forward by wrap on routine rotation, and re-minted on compromise
+    rotation
+- **I6: Recipients are addressed by `KeyId`, never by raw public key**
+  - a subject can hold keys of several suites and generations side by side
+- **I7: Suite policy changes only at an epoch crossing**
+  - which suites may be written and which may be read is compiled into
+    each release, and consensus locks the release (RFC-019, RFC-025);
+    never one node's config
+- **I8: A suite stops being written before it stops being read**
+  - at least one release separates the two (§Suite Floor)
+- **I9: A key is never granted under a weaker suite than it protects**
+  - a group key (mesh, library) of a hybrid generation is never wrapped
+    to a classical-only recipient; access waits for the recipient to
+    migrate
+
+## The hopnet-crypto Crate
+
+Leans on I1, I2, I3, I4.
+
+- **Placement**
+  - new workspace member; the only crate that depends on primitive crates
+  - also builds in the `crates/` workspace (ingress-publisher reaches it
+    through photos-core and storage)
+  - no exact version pins: each lockfile resolves its own; CI builds and
+    tests the crate in both
+  - TLS stays out of the crate (§Transport)
+- **Suites**
+  - `KemSuite`: `X25519V1` (today's ECIES wrap, byte-identical),
+    `XWing768V1` (X25519 + ML-KEM-768)
+  - `SigSuite`: `Ed25519V1`; `Ed25519MlDsa65V1` reserved, not activated
+  - encoded as a `u16` on every persisted or sent value (I2)
+- **Types** (opaque outside the crate, I1)
+  - `PublicKeyBundle { suite, bytes }`, with its `KeyId`
+  - `KeyId`: 32 bytes, BLAKE3 `derive_key("hopnet-crypto key_id v1")`
+    over suite and public key
+  - `Grant`: a 32-byte key wrapped to one `KeyId` under a `WrapDomain`
+    and a 16-byte id binding; suite, encapsulation, ciphertext
+  - `Sig { suite, bytes }`; `SymKey` for DEKs and other symmetric keys
+  - `WrapDomain` moves here; photos' duplicated constants collapse into it
+  - secret types zeroize on drop
+- **Operations without custody**
+  - `seal(domain, id, key, &PublicKeyBundle) -> Grant`
+  - `verify(&PublicKeyBundle, bytes, &Sig)`
+- **The `Custody` trait** (I3)
+  - `key_ids()`, `open(&Grant, domain, id) -> SymKey`,
+    `rewrap(&Grant, domain, id, to) -> Grant`, `sign(bytes) -> Sig`,
+    `path_cipher() -> PathCipher`, `fingerprint(scope) -> FingerprintKey`
+  - implementations: `UserCustody` (today: the node's session),
+    `MeshCustody`, `LibraryCustody`; RFC-027 adds a client-side one
+  - `PathCipher` and `FingerprintKey` are opaque handles: encrypt a
+    segment, decrypt it, hash an id; never the key bytes
+- **Suite 0 is today's data**
+  - every existing row decodes as a `Grant { suite: X25519V1 }` or a
+    `Sig { suite: Ed25519V1 }` without being rewritten
+  - adopting the crate changes no byte on disk or on the wire
+- **Backends**
+  - ML-KEM and ML-DSA: libcrux (formally verified, minimal dependencies)
+  - X-Wing: libcrux's if exposed, otherwise composed from libcrux
+    ML-KEM-768 and x25519-dalek per the CFRG draft (SHA3-256 combiner)
+  - RustCrypto `ml-kem` is already in the tree through iroh's default
+    features (TLS key exchange); `hopnet-crypto` uses it, and `ml-dsa`, for
+    differential tests only
+  - libcrux stays the backend for wraps: they protect long-lived data at
+    rest, where formal verification matters most
+- **Testing**
+  - NIST ACVP vectors (ML-KEM, ML-DSA), X-Wing draft vectors, Wycheproof
+    (X25519, Ed25519, ChaCha20-Poly1305)
+  - golden encodings for every persisted type; KATs with a seeded RNG for
+    randomized wraps
+  - property tests for I4: tampering with either half of a hybrid fails
+  - fuzzing of every decoder (`Grant`, `PublicKeyBundle`, `Sig`)
+
+## Root Generations
+
+Leans on I3, I5, I6, I7.
+
+- **State**
+  - `user_roots(user_id, generation, created_height, retired_height)`
+  - `user_root_wraps(user_id, generation, unwrapper, wrap)`: one row for
+    the passphrase KEK and one per device; Argon2id parameters travel
+    with the wrap
+  - `user_keys(user_id, generation, purpose, suite, key_id, public_key)`:
+    `purpose` is `kem` or `sig`
+- **Generation 0 is read in place**
+  - `users.encrypted_privkey`, `key_salt`, `pubkey`, and `x25519_pubkey`
+    are read as generation 0 rows; nothing is rewritten
+  - its keys keep today's derivations and contexts (`src/auth.rs:318-389`)
+- **Generation N ≥ 1**
+  - root: 32 random bytes
+  - derived, under `hopnet-crypto` contexts: an X-Wing keypair, an
+    Ed25519 keypair, an ML-DSA-65 keypair (for the commitment only)
+  - carried forward, not derived: the path key and the fingerprint keys,
+    wrapped under the root (I5)
+    - generation 1 carries generation 0's derived values
+- **Channel requirement**
+  - creating a generation, rotating a passphrase, and re-issuing a
+    device secret happen only over a hybrid or loopback connection
+  - the node checks the negotiated key exchange group of the session's
+    connection; on a classical channel the operation is refused, with a
+    message saying why
+  - no fallback: a client that cannot negotiate the hybrid group needs
+    a newer OS
+- **Creation (routine rotation)**
+  - only in a passphrase session
+  - triggered by the user's first such session after the release that
+    makes `XWing768V1` writable (§Suite Floor)
+  - custody mints the root and a new passphrase; the user re-enters it;
+    only then is `create_root_generation` submitted, signed by
+    generation N-1
+  - the new root is wrapped under the new passphrase's KEK only;
+    generation N-1's passphrase wrap is deleted with it
+  - each device gets a new secret on its next request, with a wrap of
+    the new root under it; its old secret and wrap are deleted
+  - a device that cannot (classical channel, or never reconnects) keeps
+    nothing of generation N and re-pairs
+  - device-only users do not migrate until they sign in with their
+    passphrase; until then they count as classical (§Suite Floor)
+- **After creation**
+  - senders seal to the highest generation's `kem` key with a writable suite
+  - the wrap lane re-wraps the user's existing grants to the new `KeyId`
+    (§Re-Key); generation N-1 grants are deleted once re-wrapped
+  - generation N-1 is retired once nothing references its keys
+- **Passphrase rotation without a new generation**
+  - a new passphrase re-wraps the current root; the old wrap is deleted
+  - same channel requirement and confirmation step as creation
+- **Compromise rotation**
+  - a new generation with every device revoked, and the path and
+    fingerprint keys re-minted
+  - triggers the path rewrite, the fingerprint re-index, and blob re-keys
+    (§Re-Key)
+- **Commitments**
+  - `commit_pq_keys { subject, generation, commitment }`, signed with the
+    subject's current Ed25519 key
+  - `commitment`: BLAKE3 over the subject's ML-DSA-65 and X-Wing public keys
+  - nodes: committed at the format boundary (Phase 2), from the node
+    key, which never leaves its machine
+  - users: committed in `create_root_generation`, from generation 1 on;
+    a generation 0 commitment would be reachable through a harvested
+    passphrase
+
+## Transport
+
+Leans on I7. Defends against adversary A on every link.
+
+- **Pinned HTTPS** (`src/tls.rs:182`)
+  - provider: ring, assembled explicitly with X25519MLKEM768 first (the
+    group `noq-proto` exports: ring's X25519 with RustCrypto's
+    ML-KEM-768), classical groups after
+  - the certificate stays ECDSA P-256; the SPKI pin does not change and
+    no client re-pairs
+- **iroh** (`hopnet-comms/src/iroh_impl.rs:704-710`)
+  - rebase the `auth-before-register` fork from 0.98 onto iroh 1.7,
+    across 1.0's breaking changes; 1.7 prefers X25519MLKEM768 by default
+  - pass the provider through `Endpoint::builder().crypto_provider`
+  - relays forward end-to-end QUIC; the hybrid handshake runs through
+    them unchanged (about 1 KB more per direction)
+- **Node to node: required, not preferred**
+  - every peer in an epoch runs the same build (RFC-025), so there is no
+    mixed mesh to fall back for
+  - the iroh provider's key exchange groups contain only X25519MLKEM768,
+    a configuration iroh documents on `Builder::crypto_provider`; a
+    classical handshake cannot complete
+- **Clients: preferred during the bridge, required at the cut**
+  - release N serves classical client connections, and refuses the
+    sensitive operations on them (§Root Generations)
+  - from release N+1, classical client connections are refused outright;
+    loopback is unaffected
+  - Android depends on the platform's Conscrypt; Apple clients and
+    webviews need macOS / iOS 26; no TLS stack is bundled (§Non-Goals)
+- **Every TLS client we build**
+  - `crates/ingress-publisher` (reqwest), the orchestrator's pinning
+    test, and any node-side HTTPS client use the same provider
+- **One provider, assembled in one place**
+  - no code calls the deprecated `ring::default_provider()` or relies on
+    a process-default provider
+  - switching to aws-lc-rs (for ML-DSA pins, or if ring loses
+    maintenance) is a change in that one place
+- **Observability**
+  - the node records the negotiated group per client connection and
+    counts classical ones per device; the operator sees who would break
+    at the cut
+- **Build**
+  - no new toolchain: ring's C compiler is already in every build;
+    aws-lc-rs is not linked
+- **Tests**
+  - an orchestrator scenario asserts X25519MLKEM768 on node↔node and on
+    pinned HTTPS, and that a classical-only client is refused at the cut
+
+## Wraps and Recipients
+
+Leans on I1, I2, I4, I6.
+
+- **Grant format**
+  - `suite (u16) | recipient KeyId (32) | encapsulation | ciphertext (48)`
+  - `X25519V1`: encapsulation is the 32-byte ephemeral key; nonce and KDF
+    unchanged, byte-identical to today's wrap
+  - `XWing768V1`: encapsulation is 1,120 bytes; the X-Wing shared secret
+    feeds the same BLAKE3 `WrapDomain` KDF; the nonce binds id,
+    recipient `KeyId`, and encapsulation
+  - size: about 112 bytes today, about 1.2 KB hybrid
+- **Every wrap table is keyed by `KeyId`**
+  - `blob_access`, `mesh_key_access`, `photo_metadata_access`,
+    `shared_library_keys`, `shared_library_invites`,
+    `incoming_shares.file_access`
+  - user-keyed tables (`photo_metadata_access`, `shared_library_*`) move
+    to `KeyId`: a user can hold grants under several generations
+  - existing rows get their `KeyId` from `(X25519V1, recipient_pubkey)`
+    at a snapshot import; each table's `format_version` bumps with a
+    frozen predecessor spec and a `resolve_import_plan` arm
+- **Mesh key generations**
+  - `mesh_key.key_version` becomes the mesh generation
+  - activation mints an X-Wing mesh keypair, wraps it to every member
+    with a hybrid `kem` key (I9), and re-wraps mesh grants to it
+    (`MeshCustody`, §Re-Key)
+- **Library group recipient** (takes over RFC-027's "Layered keys" follow-up)
+  - each shared library has, per generation, an X-Wing keypair whose
+    private key is granted to each member's `KeyId`, under a suite at
+    least as strong as its own (I9)
+  - photo metadata keys and blob keys are sealed to the library's `KeyId`:
+    one grant each, whatever the member count
+  - fan-out goes from `M·(P(1+B)+1)` to `P(1+B) + M`
+  - a joining member costs one grant, written by any member's convergence
+  - the library's symmetric secrets (name key, fingerprint key) are
+    carried forward under each generation, never re-derived (I5); the
+    current library key is their generation 0
+  - personal libraries keep grants to the user's own `KeyId`
+- **Removing a member rotates the library**
+  - a removed member keeps the private key of every generation they held
+  - so removal mints a new generation, granted to the remaining members;
+    new grants go to it, existing ones are re-wrapped lazily (§Re-Key)
+  - this is `converge.rs`'s `Keys` lane (`src/photos/converge.rs:21-25`),
+    built, not deferred
+  - blobs the removed member could already open stay openable from
+    their fragments unless re-keyed: same as today's accepted v1
+- **Drive shares**
+  - per-file grants to each recipient's `KeyId`; fan-out is the share
+    count, kept as is
+  - display names: a `SymKey` sealed under a drive `WrapDomain`, the name
+    encrypted with it; the hand-rolled ECIES (`hopnet-drive/src/http/shares.rs:53`)
+    goes away
+- **Through the substrate only**
+  - projections stop deleting `blob_access` rows themselves
+    (`hopnet-photos/src/db/libraries.rs:312`)
+- **Cost, measured on a live node**
+  - 100,451 `blob_access` rows: 13 MB today, about 120 MB hybrid
+
+## The Projection Seam
+
+Leans on I1, I3. Amends RFC-016.
+
+- **`SessionAccess` hands out custody, not keys**
+  - `UserSession { siv_key, siv_nonce, x25519_privkey }`
+    (`hopnet-projection/src/host.rs:24-28`) becomes a handle on
+    `Arc<dyn Custody>`; implemented in `src/capabilities.rs:27-51`
+  - `BlobStreamer::stream` and `put_own_upload` (`host.rs:126,195`) take
+    a `SymKey`, not a `chacha20poly1305::Key`
+- **Photos**
+  - `hopnet-photos-core/src/crypto.rs`: wrap, unwrap, and rewrap become
+    `seal` and `Custody` calls returning `Grant`s
+  - thin-client DTOs (`dispatch.rs:50,88-91,154-155`): `LibraryMember`
+    carries a `PublicKeyBundle`, `EncryptedPhotoState` a `Grant`;
+    versioned under RFC-023
+  - `src/photos/routes.rs` stops deriving X25519 from the identity key
+    (5 sites, e.g. `:128,154,629-631,1591`); everything goes through
+    `SessionAccess`
+- **Drive**
+  - the ~15 functions taking `Key<Aes256Siv>` and a nonce
+    (`paths.rs`, `db/files.rs`, `db/mount.rs`, `db/fileprovider.rs`,
+    `db/documentprovider.rs`, `http/mount/mod.rs`) take `&PathCipher`
+  - `RecipientInfo.x25519_pubkey` (`db/users.rs:20`) becomes a
+    `PublicKeyBundle`
+- **Host**
+  - `src/auth.rs`'s `derive_*` functions move into `hopnet-crypto` as
+    generation 0 derivations behind `UserCustody`
+  - `decrypt_wrapped_file_key` (`auth.rs:537`) goes away
+- **Storage substrate**
+  - `pub use x25519_dalek` goes; `RecipientKey` and `StaticRecipient`
+    are replaced by `Custody`; `BlobAccess` carries a `Grant`
+  - the dead `wrap_file_key_legacy` (`crypto.rs:398-448`) is deleted
+- **Envelopes**
+  - photos (`MetadataAccessEntry`, `LibraryKeyWrap`,
+    `CreateSharedLibraryPayload`, the grant payloads) and drive
+    (`ShareFilePayload`, `IncomingShareUpdate`) store `Grant`s
+  - lands under the RFC-025 regime: at a regenesis boundary, golden
+    tests updated against a frozen predecessor
+- **Migrated on suite 0 first**
+  - every call site moves while only `X25519V1` and `Ed25519V1` exist
+  - nothing on disk changes except the envelope encodings above; the
+    seam is proven before a second suite is introduced
+- **Tripwire**
+  - a CI check that no crate but `hopnet-crypto` depends directly on a
+    primitive crate (`cargo tree -i` per crate; iroh's own transitive
+    use excepted)
+
+## Transaction Format v2
+
+Leans on I2, I7. Takes over RFC-027 Phase 0's signature item.
+
+- **Today** (`hopnet-consensus/src/types.rs:331-390`, duplicated in
+  `src/consensus/types.rs`)
+  - submitter and user both sign `bincode(RpcCall { function, payload })`
+  - the nonce, the chain, and the signer's identity are outside the
+    signed bytes: a transaction replays under a fresh nonce, in any
+    epoch, in any mesh
+- **Authority bytes**, signed by the authority (the user today)
+  - `"hopnet/tx/authority/v2\0" | chain_id | nonce | authority | KeyId |
+    function | payload`
+  - `authority`: RFC-027's rename of `user`; `Authority::User(user_id)`
+    today, `Authority::Device` added by RFC-027
+  - computable entirely by whoever holds the key (RFC-027 I2)
+- **Submitter bytes**, signed by the node that relays it
+  - `"hopnet/tx/submitter/v2\0" | chain_id | node_id | KeyId |
+    blake3(authority bytes) | authority signature`
+  - the submitter attests what it relayed; it cannot alter it
+  - node-only transactions (attestations, membership) have no authority
+    part; the submitter signs the authority layout with `authority: none`
+- **Signatures** are `Sig { suite, bytes }` (I2); only `Ed25519V1` is
+  accepted (§Node Identity)
+- **Nonce**
+  - UUIDv7, minted by whoever signs the authority bytes
+  - `MAX_TRANSACTION_AGE` and `committed_tx_nonces` unchanged; a replay
+    under a fresh nonce no longer verifies
+- **Epoch binding**
+  - `chain_id` rebinds at every regenesis, so a transaction signed in
+    epoch E is invalid in E+1
+  - in flight at the seal: rejected with a structured, retryable error
+    (RFC-025 style); the signer re-signs and resubmits
+- **Rollout**
+  - a block format change: lands at a regenesis boundary, with a frozen
+    v1 spec and golden tests
+  - v1 transactions are rejected from that boundary on
+  - the duplicate in `src/consensus/types.rs` is removed
+- **Legacy HTTP RPC signature retired**
+  - `X-Node-Signature` (`src/consensus/routes.rs:423-500`) has no sender
+    left in the tree, but still authenticates as an alternative to JWT
+    (`src/main.rs:1057`); the route keeps JWT only
+- **Consensus sign bytes unchanged**
+  - votes and proposals are already domain-tagged and chain-bound
+    (`hopnet-consensus/src/signing.rs:23`)
+
+## Node Identity
+
+Leans on I1, I2, I6. Designs the seam; activates nothing.
+
+- **Today**
+  - one Ed25519 key: iroh endpoint, peer allow-list, transaction signer,
+    validator, version attestation (`src/main.rs:454-564`)
+  - `nodes.pubkey` holds it as a bincode `PubKey`; inbound peers are
+    matched by re-encoding the iroh `EndpointId` as one
+    (`src/net/directory.rs:43-60`)
+  - about 15 sites build dial targets from `nodes.pubkey` directly
+- **Node key bundle**
+  - `node_keys(node_id, generation, purpose, suite, key_id, public_key)`;
+    `purpose` is `sig` or `transport`
+  - generation 0: the existing Ed25519 key, under both purposes
+  - `JoinInfo` and the regenesis `seated` list carry bundles, not
+    `[u8; 32]` (`src/regenesis/genesis.rs:79`); the epoch genesis record's
+    `format_version` bumps
+- **One accessor for the transport identity**
+  - `transport_endpoint_id(node)` resolves the iroh `EndpointId`; today it
+    is the `sig` key itself
+  - every dial site goes through it: `malachite/gossip.rs:80`,
+    `sync.rs:338`, `engine.rs:550`, `queue.rs:956`,
+    `storage_host/substrate_host.rs:101-185`, `net/routes.rs:106`,
+    `metrics/collector.rs:66`, `nodes/routes.rs:59,275`,
+    `regenesis/routes.rs:278`
+  - inbound attribution looks up the `transport` key, never re-encodes it
+  - if iroh ever accepts non-Ed25519 endpoints, or the two purposes
+    split, only the accessor and `node_keys` change
+- **Consensus signatures: tagged now, activated later**
+  - `WireSig([u8; 64])` (`hopnet-consensus/src/codec.rs:67-111`) becomes
+    `WireSig { suite, bytes }` at the transaction v2 boundary; only
+    `Ed25519V1` is accepted
+  - the v1 decoder stays for verifying the previous epoch's lineage
+    (`src/regenesis/genesis.rs:276`) until compaction drops it
+  - activating a second `SigSuite` later adds a variant, not a format
+  - precondition for that activation: certificate checkpointing
+    (§Follow-ups), or certificates grow 12-23% of block storage
+- **Commitments**: nodes commit at the format boundary (§Root Generations)
+
+## Re-Key
+
+Leans on I3, I5, I6, I8.
+
+- **Every lane is a custody operation**
+  - it runs where custody lives: the node's session today, the client
+    under RFC-027
+  - convergence-style: each pass diffs desired against actual state,
+    submits idempotent batches (first wins), and resumes after a crash
+    by diffing again; no persisted cursor
+  - generalises `converge.rs`'s `ConvergeLane` into host-wide lanes
+- **Wrap lane: same key, new recipient**
+  - `open` the old grant, `seal` to the new `KeyId`, submit
+    `grant_rewrap`; the old row is deleted in the same transaction
+  - triggered by a new user, mesh, or library generation, and by a
+    suite becoming writable
+  - metadata only; bounds what a future harvester finds in live state
+- **Blob lane: new DEK**
+  - reads and decrypts the blob (a full read, so the integrity hash
+    is verified), puts it under a new DEK and a new `blob_id`, and seals
+    grants to every current recipient
+  - one transaction inserts the new blob and repoints every projection
+    reference; the sweep reclaims the old one
+  - repointing is projection-owned: RFC-016 gains a `rekey_repoint`
+    hook (drive inodes, photo resources)
+  - on demand only: compromise rotation, an explicit user request, or
+    a library's opt-in policy after a removal (off by default); never
+    at activation (§Non-Goals)
+  - paced by the existing pull limits and free-space floors
+- **Root lane**
+  - routine rotation: the wrap lane over every grant to the user's
+    previous `KeyId`, including their library and mesh grants
+  - compromise rotation: the same, plus the path rewrite, the
+    fingerprint re-index, and the blob lane over the user's own blobs
+- **Path rewrite** (compromise only, I5)
+  - `inodes.path_next` filled in batches under the new path key; a final
+    `commit_path_generation` swaps it in and bumps the user's path
+    generation
+  - the user's drive writes are refused, retryably, while it runs:
+    listings rely on prefix matches and cannot mix generations
+  - `inodes.id` is stable, so FileProvider identifiers do not change
+    (`hopnet-drive/src/db/fileprovider.rs:52`)
+  - `device_tokens.encrypted_device_name` is rewritten in the same pass
+- **Fingerprint re-index** (compromise only)
+  - each photo's cloud id is decrypted from its metadata and re-hashed
+    under the new fingerprint key, in batches
+- **Library lane**
+  - a removal mints a new library generation, granted to the remaining
+    members, with the carried-forward secrets re-wrapped under it
+  - the removed member's library grants are deleted; the wrap lane
+    moves photo grants to the new generation lazily
+- **Mesh lane**
+  - same as the library lane, on activation and on a member's removal
+- **Observability**
+  - per lane: grants by suite and generation still to move, blobs
+    pending re-key; the floor (§Suite Floor) reads these counts
+
+## Suite Floor
+
+Leans on I7, I8.
+
+- **The release is the policy**
+  - every release is an epoch crossing and peers are exact-version
+    locked (RFC-025), so which suites are writable and readable is
+    compiled into each release; no separate policy table
+- **Three releases**
+  - **Bridge (N)**
+    - `XWing768V1` writable and readable; `X25519V1` still writable, for
+      users without a generation 1, never for group keys (I9)
+    - node↔node transport hybrid-only; client transport hybrid-preferred
+    - root generations created at passphrase sessions; the lanes migrate
+  - **Cut (N+1)**
+    - `X25519V1` no longer writable: sealing to a classical-only user
+      fails with an explicit error (sharing, adding to a library)
+    - `X25519V1` still readable: a dormant user signing in at N+1 can
+      still open everything, and migrates
+    - classical client connections refused (§Transport)
+  - **Removal (N+2)**
+    - `X25519V1` no longer readable; remaining generation 0 grants are
+      dropped from the snapshot at the seal
+    - blobs stay referenced by their projections; their owners can no
+      longer open them
+- **The crossing gate** (RFC-021)
+  - before staging N+1 or N+2, the node computes the affected set from
+    consensus state:
+    - N+1: users with no generation ≥ 1, devices still on classical
+      connections
+    - N+2: users with grants still under `X25519V1`
+  - empty set: the crossing proceeds silently
+  - non-empty: it waits for `acknowledge_suite_cut { release, affected }`,
+    an owner-signed transaction naming exactly that set
+  - an acknowledgment is void if the set changes; a stale one cannot
+    authorize a different loss
+- **Visibility before the gate**
+  - the lane counts (§Re-Key) and the per-device transport counts
+    (§Transport) are shown to the operator from release N on
+
+## Coexistence
+
+How the bridge's mixed state behaves. Leans on I4, I6, I8, I9.
+
+- **Opening**
+  - custody opens whichever grant matches a `KeyId` it holds, newest
+    generation first
+- **Sealing**
+  - to the recipient's newest `kem` key with a writable suite
+  - during the bridge, a user without a generation 1 is sealed to under
+    `X25519V1`; their own data stays as exposed as before, no more
+- **Group keys** (mesh, library)
+  - a group generation's private key is granted only under a suite at
+    least as strong as its own (I9)
+  - a classical-only member receives no grant of a hybrid group
+    generation: they keep opening what was sealed to earlier
+    generations, and see new content once they migrate
+  - membership is unchanged; only key access waits
+- **Thin clients**
+  - sealing needs the recipients' `PublicKeyBundle`s; a client that
+    cannot seal `XWing768V1` is refused sealing operations from the
+    bridge on, through RFC-023's compat floor
+  - ingress-publisher ships its upgrade in the bridge release
+- **Transactions and consensus**
+  - no coexistence: v2 transactions and tagged `WireSig`s start at one
+    boundary, under the epoch's exact-version lock
+- **Drive paths**
+  - unaffected by routine rotation: the path key is carried forward (I5)
+- **Snapshot import**
+  - legacy rows get their `KeyId` from `(X25519V1, public key)`
+    (§Wraps and Recipients)
+
+## Phasing
+
+Each phase ships through the release-crossing gate. Phases 4 to 6 are
+three consecutive releases.
+
+- **Phase 0: transport, independent of the rest**
+  - the ring provider with X25519MLKEM768 on pinned HTTPS, and iroh 1.7
+    (fork rebase); node↔node hybrid-only; clients hybrid-preferred
+  - negotiated-group observability per client connection
+  - `X-Node-Signature` retired
+  - closes adversary A on every link from its release on
+- **Phase 1: `hopnet-crypto` on suite 0, in process**
+  - the crate, its KATs, differential tests, and fuzzing; built in both
+    lockfiles
+  - host, storage, and projections move onto it (§The Projection Seam);
+    nothing on disk or on the wire changes yet
+  - the CI tripwire turns on
+- **Phase 2: the format boundary** (one regenesis)
+  - transaction v2, tagged `WireSig`
+  - `Grant`s in envelopes, wrap tables keyed by `KeyId`
+  - `node_keys`, bundles in `seated` and `JoinInfo`,
+    `transport_endpoint_id`
+  - node commitments
+  - every format bump with its frozen predecessor
+- **Phase 3: rotation, still classical**
+  - root generations, the lanes (§Re-Key), the library group recipient
+    and its removal rotation, mesh generations
+  - proven with `X25519V1` keys before a second suite exists
+- **Phase 4: bridge (release N)**
+  - `XWing768V1` writable; generations created at passphrase sessions
+    over hybrid channels; user commitments; the mesh lane activates
+- **Phase 5: cut (release N+1)**
+- **Phase 6: removal (release N+2)**
+- **Phase 7: legacy removal**
+  - gated on the regenesis compaction RFC: the v1 decoders, generation 0
+    derivations once nothing references them, `X25519V1`
+- **Ordering constraints**
+  - Phase 0 before Phase 4: generations need hybrid channels
+  - Phase 3 before Phase 4: activation relies on lanes already proven
+
+## Open Questions
+
+- **X-Wing source**: libcrux's own, or composed from its ML-KEM-768 and
+  x25519-dalek
+- **Android hybrid support by OS version**: decides how many devices the
+  cut refuses; Phase 0's observability measures it before anyone has to
+  guess
+- **Automated sign-ins**: jobs that sign in with a stored passphrase
+  (a takeout export, scripted tests) break at their user's first
+  generation; a service-account flow, or rotation that hands the new
+  passphrase to the operator's secret store?
+- **Who sets a library's blob re-key policy**: the owner only, or any
+  member?
+- **Re-pairing UX** for a device that missed a generation: a prompt on the
+  device, or only on the user's other sessions?
+- **What triggers signature activation**: a dated plan, or a signal
+  (revised CRQC estimates, standards, iroh moving its identity)?
+
+## Follow-ups
+
+- **Regenesis compaction RFC**: block retention, certificate
+  checkpointing (precondition for signature activation, 12-23% of block
+  storage otherwise), joiner anchoring, a wider mesh code than 4 bytes;
+  gates Phase 7
+- **Hybrid signature activation**: user and node transactions, votes and
+  certificates, then iroh endpoints once upstream allows it
+- **A post-quantum pin**: an ML-DSA node certificate, defending against
+  adversary C
+  - needs rustls' aws-lc-rs provider on the node (ring has no ML-DSA),
+    clients whose TLS stacks verify ML-DSA certificates, and a pin
+    rotation mechanism (QR payload v1 carries a single pin)
+- **Found by this RFC's inventory, unrelated to agility**
+  - release signing: Nix upgrades verify no signature and pin no hash;
+    macOS `codesign` has no team requirement (`src/upgrade/macos_app.rs:157`)
+  - the owner's raw key in the Keychain with default accessibility
+    (`src/fileprovider/keychain.rs:304`); `this_node.privkey` in plaintext
+  - sessions are never swept, and GUI owner sessions last ~100 years
+  - per-scope transport authorization: departed nodes pass `is_known`;
+    any known peer fetches any fragment and any decided block
+  - `auth_middleware` panics on a `Bearer` header with no token
+    (`src/auth.rs:102`)
+  - RFC-022 is used twice (`pinned-https.md`, `hop-drive-android.md`)
+- **Docs**: `security.md` §Post-Quantum points here;
+  `system-overview.md` gets a crypto-agility line

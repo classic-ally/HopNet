@@ -883,8 +883,18 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       Phase 3 Hop Drive client mode [ ]; Phase 4 mount [ ]; Phase 5
       iroh binding [ ]; Phase 6 co-resident clients + RFC-012
       retirement [ ]
+- [ ] Crypto agility and post-quantum key exchange
+      ([RFC-028](specs/crypto-agility.md), Draft 2026-12-03): suite-tagged
+      keys, wraps and signatures behind a `hopnet-crypto` custody seam;
+      root generations; hybrid X25519MLKEM768 transport and X-Wing wraps;
+      re-key lanes; bridge / cut / removal suite floor. Takes over
+      RFC-027 Phase 0's signed nonces (transaction v2). Phase 0
+      transport (ring + ML-KEM, iroh 1.7) [ ]; Phase 1 crate on suite 0
+      [ ]; Phase 2 format boundary [ ]; Phase 3 classical rotation [ ];
+      Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
+      gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)
-- [ ] Key rotation and recovery mechanisms
+- [ ] Key rotation and recovery mechanisms (rotation: [RFC-028](specs/crypto-agility.md))
 - [ ] Audit logging and security monitoring
 - [ ] Geographic compliance and data sovereignty controls
 - [ ] Thin client architecture for mobile/constrained devices

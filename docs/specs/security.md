@@ -309,15 +309,10 @@ CREATE TABLE file_access_entries (
 
 ### Post-Quantum Cryptography
 
-#### Migration Planning
-- **Algorithm Monitoring**: Track NIST post-quantum cryptography standardization
-- **Hybrid Approach**: Support both classical and post-quantum algorithms during transition
-- **Performance Analysis**: Evaluate post-quantum algorithm performance impact
-
-#### Implementation Strategy
-- **Gradual Migration**: Phase in post-quantum algorithms alongside existing ones
-- **Consensus Integration**: Post-quantum signatures for consensus operations
-- **Key Agreement**: Post-quantum key agreement for file encryption
+Superseded by [RFC-028: Crypto Agility](crypto-agility.md): suites and
+key ids, root generations, hybrid X25519MLKEM768 transport, hybrid
+X-Wing key wraps, re-key lanes, and a three-release suite floor.
+Post-quantum signatures are designed there but not activated.
 
 ### Advanced Enterprise Features
 
@@ -351,7 +346,7 @@ CREATE TABLE file_access_entries (
 - [ ] Implement hardware security module integration
 - [ ] Add advanced threat detection and response capabilities
 - [ ] Create enterprise identity provider integration
-- [ ] Develop post-quantum cryptography migration plan
+- [~] Develop post-quantum cryptography migration plan ([RFC-028](crypto-agility.md), Draft)
 
 ### Phase 4: Future Enhancements [ ]
 - [ ] Research and implement zero-knowledge proof applications
