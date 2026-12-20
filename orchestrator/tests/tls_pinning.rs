@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::NodeInfo;
-use crate::tests::{Check, TestResult, TestScenario, print_and_add_check};
+use crate::tests::{Check, TestResult, TestScenario, device_headers, print_and_add_check};
 
 /// End-to-end pinned-HTTPS (docs/specs/pinned-https.md): every other
 /// scenario reaches nodes through `insecure_client`, so this one proves
@@ -147,11 +147,14 @@ fn pinned_client_with(
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<Client> {
     let tls = rustls::ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(pin::PinnedSpki::new(spki_hex.to_string())))
-    .with_no_client_auth();
-    Ok(Client::builder().use_preconfigured_tls(tls).build()?)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(pin::PinnedSpki::new(spki_hex.to_string())))
+        .with_no_client_auth();
+    Ok(Client::builder()
+        .use_preconfigured_tls(tls)
+        .default_headers(device_headers())
+        .build()?)
 }
 
 // Should: serve the full API surface on the TLS listener to a client

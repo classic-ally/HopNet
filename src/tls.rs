@@ -183,10 +183,10 @@ pub fn server_config(identity: &TlsIdentity) -> Result<rustls::ServerConfig, Str
 
     let mut config = rustls::ServerConfig::builder_with_provider(hopnet_comms::kx::tls_provider())
         .with_safe_default_protocol_versions()
-    .map_err(|e| format!("tls protocol versions: {e}"))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| format!("tls cert/key: {e}"))?;
+        .map_err(|e| format!("tls protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("tls cert/key: {e}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -208,7 +208,12 @@ pub static HTTPS_KX: hopnet_comms::kx::KxTally = hopnet_comms::kx::KxTally::new(
 /// to hybrid-only would refuse are the ones whose last group is classical.
 /// In memory: it describes the current release's connections only.
 static DEVICE_KX: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (Option<rustls::NamedGroup>, chrono::DateTime<chrono::Utc>)>>,
+    std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (Option<rustls::NamedGroup>, chrono::DateTime<chrono::Utc>),
+        >,
+    >,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Record the group a device's request arrived on, if it came over TLS.
@@ -463,9 +468,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let app = Router::new().route(
             "/",
-            get(|Extension(NegotiatedGroup(group)): Extension<NegotiatedGroup>| async move {
-                format!("{group:?}")
-            }),
+            get(
+                |Extension(NegotiatedGroup(group)): Extension<NegotiatedGroup>| async move {
+                    format!("{group:?}")
+                },
+            ),
         );
         let acceptor = KxRecordingAcceptor(axum_server::tls_rustls::RustlsAcceptor::new(
             axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config)),
@@ -486,7 +493,14 @@ mod tests {
             .kx_groups
             .retain(|g| g.name() == rustls::NamedGroup::X25519);
         let classical = client(Arc::new(classical));
-        let body = classical.get(&url).send().await.unwrap().text().await.unwrap();
+        let body = classical
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert_eq!(body, "Some(X25519)");
 
         let rows = HTTPS_KX.snapshot();
@@ -503,8 +517,14 @@ mod tests {
     // Should not: record a request that did not arrive over TLS.
     #[test]
     fn device_groups_list_classical_first() {
-        record_device_group("test-dev-b-hybrid", Some(NegotiatedGroup(Some(rustls::NamedGroup::X25519MLKEM768))));
-        record_device_group("test-dev-a-classical", Some(NegotiatedGroup(Some(rustls::NamedGroup::X25519))));
+        record_device_group(
+            "test-dev-b-hybrid",
+            Some(NegotiatedGroup(Some(rustls::NamedGroup::X25519MLKEM768))),
+        );
+        record_device_group(
+            "test-dev-a-classical",
+            Some(NegotiatedGroup(Some(rustls::NamedGroup::X25519))),
+        );
         record_device_group("test-dev-c-loopback", None);
 
         let rows: Vec<_> = device_kx_snapshot()

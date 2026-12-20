@@ -157,7 +157,9 @@ pub async fn device_token_auth_middleware(
     // the devices a hybrid-only cut would refuse).
     crate::tls::record_device_group(
         &device_id.to_string(),
-        req.extensions().get::<crate::tls::NegotiatedGroup>().copied(),
+        req.extensions()
+            .get::<crate::tls::NegotiatedGroup>()
+            .copied(),
     );
 
     // Insert user_id + device identity into request extensions for

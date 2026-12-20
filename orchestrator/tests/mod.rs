@@ -812,6 +812,15 @@ pub fn list_test_names() -> Vec<&'static str> {
 /// identity is the workspace version it was built from — the same
 /// code the nodes under test run.
 pub fn device_client() -> Client {
+    crate::insecure_client_builder()
+        .default_headers(device_headers())
+        .build()
+        .expect("device client")
+}
+
+/// The version header every DeviceToken client sends (RFC-023 S4), for
+/// clients built on their own TLS configuration.
+pub fn device_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     let code = hopnet_common::version::parse_code(env!("CARGO_PKG_VERSION"))
         .expect("workspace version is CalVer");
@@ -819,10 +828,7 @@ pub fn device_client() -> Client {
         hopnet_common::compat::CLIENT_VERSION_HEADER,
         reqwest::header::HeaderValue::from(code),
     );
-    crate::insecure_client_builder()
-        .default_headers(headers)
-        .build()
-        .expect("device client")
+    headers
 }
 
 /// Get the maximum consensus view across all nodes
