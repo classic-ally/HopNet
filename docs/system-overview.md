@@ -818,6 +818,19 @@ Cross-platform desktop application providing file management and network adminis
       certified 2026.8.99 artifact, regenesis_start → seal → unattended
       flip → exit 75 → epoch 2 decided on the new bundle, 3.4 s seal-to-
       cross; crash-loop probe clean. Remaining: S4 pin-bump automation.
+- [ ] Container and bare-binary nodes
+      ([RFC-029](specs/container-node.md), Draft 2026-12-20): the
+      `linux-artifact` provider stages a CI-built static musl binary into
+      a profile in the data directory; a minimal parent launcher
+      (`hopnet launch`, frozen in the image) runs it, accounts for every
+      exit, and turns a release that can't boot into a park on the old
+      bytes — discharges RFC-021's deferred container and hand-managed
+      binary classes (containers shipped and tested; bare binaries by
+      contract). Adds a core release manifest plus a per-asset envelope
+      with an empty, suite-tagged signature slot; nix moves onto the core
+      (`?rev=` + `narHash`, no more mutable tag). Prerequisite: `reqwest`
+      without native-tls (no OpenSSL). A static x86_64 musl build was
+      verified to build and boot. S1–S9 not started.
 - [ ] Hotfix lane — same-code releases
       ([RFC-021 addendum](specs/nix-upgrade-provider.md#addendum-the-hotfix-lane-same-code-releases),
       Draft 2026-10-01): a `v2026.10.2a` tag carries new bytes under an
