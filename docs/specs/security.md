@@ -99,22 +99,21 @@ Each file receives unique encryption treatment:
 
 ### Inter-Node Authentication
 
-#### Dual Signature System
-All RPC operations require both node and user signatures:
+#### Node Identity on the Transport
+Node-to-node traffic runs over iroh QUIC ([RFC-017](hopnet-comms.md)), not
+HTTP:
+- **Node authentication**: the TLS handshake proves the peer holds its node
+  Ed25519 key; the `before_registration` hook rejects any key not in the
+  node registry before path registration (no address exchange with
+  strangers)
+- **Key exchange**: hybrid X25519MLKEM768 preferred
+  ([RFC-028](crypto-agility.md) §Transport)
+- **User authority**: rides in signed transactions, verified by consensus,
+  not in request headers
 
-```
-Request Headers:
-X-Node-ID: {node_id}
-X-User-ID: {user_id}
-X-Node-Signature: hex(ed25519_sign(node_private_key, request_body))
-X-User-Signature: hex(ed25519_sign(user_private_key, request_body))
-```
-
-#### Authentication Validation
-1. **Signature Verification**: Both signatures validated against public keys in database
-2. **Node Ownership**: Verify user owns the node making the request if it's a privileged operation
-3. **Request Integrity**: Signatures cover request body preventing tampering
-4. **Replay Protection**: Timestamps and nonces prevent replay attacks
+The HTTP header scheme (`X-Node-ID` / `X-Node-Signature` over the request
+body) had no sender left once inter-node traffic moved to iroh, and is
+retired (RFC-028 Phase 0): a node key authorises no HTTP request.
 
 ## File Encryption and Access Control
 

@@ -47,12 +47,10 @@ All inter-node RPC operations require dual Ed25519 signatures:
 - **User Validation**: User public key verification against consensus user registry
 
 #### Request Authentication Headers
-```
-X-Node-ID: {node_id}
-X-User-ID: {user_id}
-X-Node-Signature: {hex_encoded_ed25519_signature}
-X-User-Signature: {hex_encoded_ed25519_signature}
-```
+Retired. Inter-node requests travel over iroh, authenticated by the node
+key in the TLS handshake; the `X-Node-ID` / `X-Node-Signature` HTTP
+headers had no sender left and were removed (RFC-028 Phase 0, see
+[security.md](security.md) §Inter-Node Authentication).
 
 ### Transport Layer Security
 

@@ -316,24 +316,36 @@ Leans on I3, I5, I6, I7.
 
 Leans on I7. Defends against adversary A on every link.
 
-- **Pinned HTTPS** (`src/tls.rs:182`)
-  - provider: ring, assembled explicitly with X25519MLKEM768 first (the
-    group `noq-proto` exports: ring's X25519 with RustCrypto's
-    ML-KEM-768), classical groups after
+- **Pinned HTTPS** (`src/tls.rs`, `server_config`)
+  - provider: ring with X25519MLKEM768 first (`noq`'s group: ring's X25519
+    with RustCrypto's ML-KEM-768), classical groups after; iroh 1.7's
+    `iroh::tls::default_provider()`, served through
+    `hopnet_comms::kx::tls_provider()`
   - the certificate stays ECDSA P-256; the SPKI pin does not change and
     no client re-pairs
-- **iroh** (`hopnet-comms/src/iroh_impl.rs:704-710`)
-  - rebase the `auth-before-register` fork from 0.98 onto iroh 1.7,
-    across 1.0's breaking changes; 1.7 prefers X25519MLKEM768 by default
-  - pass the provider through `Endpoint::builder().crypto_provider`
+- **iroh** (`hopnet-comms/src/iroh_impl.rs`, `bind_with_identity`)
+  - the `auth-before-register` fork, rebased from 0.98 onto iroh 1.7
+    (`auth-before-register-v1.7`: one commit, the `before_registration`
+    hook, which upstream still lacks); 1.7 prefers X25519MLKEM768
+  - the provider passed explicitly through
+    `Endpoint::builder().crypto_provider`
   - relays forward end-to-end QUIC; the hybrid handshake runs through
     them unchanged (about 1 KB more per direction)
-- **Node to node: required, not preferred**
-  - every peer in an epoch runs the same build (RFC-025), so there is no
-    mixed mesh to fall back for
-  - the iroh provider's key exchange groups contain only X25519MLKEM768,
-    a configuration iroh documents on `Builder::crypto_provider`; a
-    classical handshake cannot complete
+  - 0.98 and 1.7 interoperate, measured both directions, direct and
+    through a 0.98 or a 1.7 relay; a 0.98 peer negotiates a classical
+    group (secp384r1)
+- **Node to node: required one release after the bump** (Phase 0b)
+  - a straggler on the previous build dials in on the compat ALPN family
+    (RFC-025) across the crossing, and the previous build has no hybrid
+    group: a hybrid-only provider in the release that introduces hybrid
+    would cut it off
+  - from the next release, every peer that can complete a handshake runs
+    a build with hybrid; the iroh provider's key exchange groups then
+    contain only X25519MLKEM768, a configuration iroh documents on
+    `Builder::crypto_provider`, and a classical handshake cannot complete
+  - that provider binds every TLS connection of the endpoint: relays and
+    pkarr DNS-over-HTTPS too; self-hosted relays must run iroh 1.7 or
+    later by then
 - **Clients: preferred during the bridge, required at the cut**
   - release N serves classical client connections, and refuses the
     sensitive operations on them (§Root Generations)
@@ -342,23 +354,33 @@ Leans on I7. Defends against adversary A on every link.
   - Android depends on the platform's Conscrypt; Apple clients and
     webviews need macOS / iOS 26; no TLS stack is bundled (§Non-Goals)
 - **Every TLS client we build**
-  - `crates/ingress-publisher` (reqwest), the orchestrator's pinning
-    test, and any node-side HTTPS client use the same provider
+  - the orchestrator's pinning test and any node-side rustls client use
+    the same provider
+  - `crates/ingress-publisher` talks to loopback only, with no key
+    exchange to protect; it takes the provider when `crates/` rejoins
+    the workspace (iroh 1.7 dropped the pin that split it off)
 - **One provider, assembled in one place**
   - no code calls the deprecated `ring::default_provider()` or relies on
     a process-default provider
   - switching to aws-lc-rs (for ML-DSA pins, or if ring loses
     maintenance) is a change in that one place
-- **Observability**
-  - the node records the negotiated group per client connection and
-    counts classical ones per device; the operator sees who would break
-    at the cut
+- **Observability** (`GET /api/debug/tls`, owner only)
+  - handshake counts per negotiated group: node↔node by direction, and
+    pinned HTTPS
+  - the last group each paired device connected with, classical first:
+    the operator sees who would break at the cut
+  - in memory, since boot
 - **Build**
   - no new toolchain: ring's C compiler is already in every build;
     aws-lc-rs is not linked
 - **Tests**
-  - an orchestrator scenario asserts X25519MLKEM768 on node↔node and on
-    pinned HTTPS, and that a classical-only client is refused at the cut
+  - unit: the provider leads with X25519MLKEM768 and keeps X25519; two
+    nodes negotiate X25519MLKEM768; pinned HTTPS serves a hybrid and a
+    classical-only client and records each
+  - orchestrator (`tls-pinned-https`): X25519MLKEM768 on node↔node and
+    on pinned HTTPS, a classical-only device still served and listed;
+    `release-crossing` crosses 0.98 nodes into 1.7
+  - at the cut: a classical-only client is refused
 
 ## Wraps and Recipients
 
@@ -686,12 +708,20 @@ How the bridge's mixed state behaves. Leans on I4, I6, I8, I9.
 Each phase ships through the release-crossing gate. Phases 4 to 6 are
 three consecutive releases.
 
-- **Phase 0: transport, independent of the rest**
-  - the ring provider with X25519MLKEM768 on pinned HTTPS, and iroh 1.7
-    (fork rebase); node↔node hybrid-only; clients hybrid-preferred
-  - negotiated-group observability per client connection
-  - `X-Node-Signature` retired
-  - closes adversary A on every link from its release on
+- **Phase 0: transport, independent of the rest**, two releases
+  - **0a** [~]: iroh 1.7 (fork rebase) and the ring provider with
+    X25519MLKEM768 first, on iroh and pinned HTTPS; hybrid preferred
+    everywhere, classical still served; negotiated-group observability
+    (`/api/debug/tls`); `X-Node-Signature` retired
+  - iroh 1.7 brings `ed25519-dalek` 3.0, whose serde re-encodes
+    `Signature` (a byte string, not a 64-tuple); transaction signatures
+    keep the old encoding through `hopnet_consensus::types::signature_tuple`
+    until transaction v2 (Phase 2) tags them (I2)
+  - **0b** [ ]: the next release; node↔node hybrid-only (stragglers from
+    0a's predecessor are gone); clients stay hybrid-preferred until the
+    cut
+  - closes adversary A on every link between hybrid-capable peers from
+    0a, and on every node↔node link from 0b
 - **Phase 1: `hopnet-crypto` on suite 0, in process**
   - the crate, its KATs, differential tests, and fuzzing; built in both
     lockfiles
