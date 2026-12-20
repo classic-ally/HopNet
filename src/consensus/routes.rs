@@ -14,11 +14,6 @@ use axum::middleware::Next;
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
-#[derive(Clone, Debug)]
-pub struct AuthenticatedNode {
-    pub node_id: i32,
-}
-
 // Route to get the consensus status.
 //
 // Malachite compatibility shim (full retarget is Stage 6): `view` is the
@@ -396,107 +391,28 @@ pub async fn post_leave(State(app_state): State<AppState>) -> impl IntoResponse 
     }
 }
 
-pub async fn jwt_or_rpc_auth_middleware(
+/// Auth for the `/consensus` block: a user's JWT. Anything that is not a
+/// Bearer token is refused with 401, as is a token that does not verify.
+///
+/// The block once also accepted inter-node requests signed with the node's
+/// Ed25519 key (`X-Node-ID` / `X-Node-Signature`). Nothing has sent those
+/// since node-to-node traffic moved to iroh, and RFC-028 retired the path:
+/// a node key no longer authorises any HTTP request.
+pub async fn jwt_auth_middleware(
     State(app_state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> impl IntoResponse {
-    // First try JWT authentication
     if let Some(auth_header) = req.headers().get("Authorization")
         && let Ok(auth_str) = auth_header.to_str()
         && auth_str.starts_with("Bearer ")
     {
-        // This looks like JWT auth, let the JWT middleware handle it
-        match crate::auth::auth_middleware(State(app_state), req, next).await {
-            Ok(response) => return response.into_response(),
-            Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-        }
+        return match crate::auth::auth_middleware(State(app_state), req, next).await {
+            Ok(response) => response.into_response(),
+            Err(_) => StatusCode::UNAUTHORIZED.into_response(),
+        };
     }
-
-    // If no JWT, try RPC authentication
-    rpc_auth_middleware(State(app_state), req, next)
-        .await
-        .into_response()
-}
-
-// RPC middleware for verifying node Ed25519 signatures on inter-node requests
-pub async fn rpc_auth_middleware(
-    State(app_state): State<AppState>,
-    req: Request<Body>,
-    next: Next,
-) -> impl IntoResponse {
-    // Extract required headers
-    let headers = req.headers();
-    let node_id_header = headers.get("X-Node-ID");
-    let node_signature_header = headers.get("X-Node-Signature");
-
-    match (node_id_header, node_signature_header) {
-        (Some(node_id_val), Some(node_sig_val)) => {
-            // Parse node ID
-            let node_id: i32 = match node_id_val.to_str().ok().and_then(|s| s.parse().ok()) {
-                Some(id) => id,
-                None => return StatusCode::BAD_REQUEST.into_response(),
-            };
-
-            // Parse node signature
-            let node_signature = match node_sig_val
-                .to_str()
-                .ok()
-                .and_then(|s| hex::decode(s).ok())
-                .and_then(|bytes| {
-                    if bytes.len() == 64 {
-                        let mut sig_bytes = [0u8; 64];
-                        sig_bytes.copy_from_slice(&bytes);
-                        Some(ed25519_dalek::Signature::from_bytes(&sig_bytes))
-                    } else {
-                        None
-                    }
-                }) {
-                Some(sig) => sig,
-                None => return StatusCode::BAD_REQUEST.into_response(),
-            };
-
-            // Get node public key from database
-            let node_pubkey = match db::get_node_pubkey(app_state.db_pool.get(), node_id) {
-                Ok(pubkey) => pubkey,
-                Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-            };
-
-            // Extract and verify signatures against request body
-            let (parts, body) = req.into_parts();
-            let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
-                Ok(bytes) => bytes,
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-            };
-
-            // Verify node signature only (user auth is now per-transaction)
-            let verification_result = (|| -> Result<(), ()> {
-                node_pubkey
-                    .verify_strict(&body_bytes, &node_signature)
-                    .map_err(|_| ())?;
-                Ok(())
-            })();
-
-            if verification_result.is_err() {
-                tracing::warn!("RPC signature verification failed for node {}", node_id);
-                return StatusCode::UNAUTHORIZED.into_response();
-            }
-
-            tracing::debug!("RPC signature verified for node {}", node_id);
-
-            // Reconstruct request with verified node info
-            let auth_node = AuthenticatedNode { node_id };
-
-            let mut new_req = Request::from_parts(parts, Body::from(body_bytes));
-            new_req.extensions_mut().insert(auth_node);
-
-            next.run(new_req).await
-        }
-        _ => {
-            tracing::warn!("Missing required RPC headers: X-Node-ID, X-Node-Signature");
-            StatusCode::UNAUTHORIZED.into_response()
-        }
-    }
+    StatusCode::UNAUTHORIZED.into_response()
 }
 
 /// GET /debug/state — the canonical snapshot manifest (per-table,

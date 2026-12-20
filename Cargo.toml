@@ -1,9 +1,9 @@
 [workspace]
 members = [".", "common", "hopnet-comms", "hopnet-consensus", "hopnet-storage", "hopnet-projection", "hopnet-drive", "hopnet-mount", "hopnet-photos", "hopnet-photos-core", "hopnet-takeout"]
 # crates/ingress-core is deliberately NOT a member: its sqlx 0.9 dependency
-# (via optional sqlx-mysql) requires sha2 ^0.11.0, which cannot unify with
-# iroh-base's sha2 =0.11.0-rc.5 pin. It is a standalone workspace with its
-# own lockfile; rejoin once iroh drops the prerelease pin.
+# (via optional sqlx-mysql) required sha2 ^0.11.0, which could not unify with
+# iroh 0.98's sha2 =0.11.0-rc.5 pin. iroh 1.7 dropped that pin, so it can
+# rejoin; until then it is a standalone workspace with its own lockfile.
 exclude = ["crates/ingress-core", "crates/ingress-ffi"]
 
 [workspace.package]
@@ -61,22 +61,14 @@ serde_json = "1.0"
 tower-serve-static = "0.1.1"
 include_dir = "0.7.4"
 tower = { version = "0.5.2", features = ["limit", "load-shed"] }
-tower-http = { version = "0.6.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6.6", features = ["add-extension", "cors", "trace"] }
 rusqlite = { version = "0.38", features = ["bundled", "functions", "hooks"] }
 r2d2_sqlite = "0.32"
 r2d2 = "0.8.10"
 argon2 = {version = "0.5.3", features = ["std"] }
 jsonwebtoken = "9.3.1"
-ed25519-dalek = { version = "3.0.0-pre.6", features = ["rand_core", "batch", "serde"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "batch", "serde"] }
 x25519-dalek = { version = "2.0.1", features = ["serde", "static_secrets"] }
-# Pinned to match iroh-fork's known-good resolution; resolver otherwise picks
-# digest 0.11.3 + crypto-common 0.2.0 which has an upstream trait-bound bug.
-digest = "=0.11.2"
-crypto-common = "=0.2.1"
-# ed25519-dalek 3.0.0-pre.6 was built against keccak 0.2.0-rc.1; final 0.2.0
-# release renamed/removed `f1600`. Drop this pin when iroh-fork bumps to
-# ed25519-dalek 3.0.0-pre.7 (which uses strobe-rs and accepts keccak ^0.2).
-keccak = "=0.2.0-rc.1"
 hex = "0.4.3"
 mime_guess = "2.0.5"
 blake3 = { version = "1.8.2", features = ["serde", "rayon"] }
@@ -108,9 +100,12 @@ base64 = "0.22"
 # ring provider: iroh already vendors ring, and axum-server's default
 # `tls-rustls` feature would drag in aws-lc-sys (C/CMake build) plus a
 # two-provider ambiguity. Keep `-no-provider` + explicit ring everywhere.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+# Only to name axum-server's TLS stream type (its default features would
+# pull aws-lc-rs).
+tokio-rustls = { version = "0.26", default-features = false }
 ring = "0.17"
 rustls-pemfile = "2"
 x509-parser = "0.17"
@@ -175,7 +170,7 @@ name = "photo-seeder"
 path = "seeder/main.rs"
 
 [patch.crates-io]
-iroh = { git = "https://github.com/classic-ally/iroh", branch = "auth-before-register-v0.98" }
+iroh = { git = "https://github.com/classic-ally/iroh", branch = "auth-before-register-v1.7" }
 
 # FileProvider now implemented in Swift
 # [[bin]]

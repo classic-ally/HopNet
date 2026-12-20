@@ -19,6 +19,8 @@ pub mod alpn;
 
 #[cfg(feature = "iroh")]
 mod iroh_impl;
+#[cfg(feature = "iroh")]
+pub mod kx;
 /// The raw iroh crate, for test harnesses that must impersonate a foreign
 /// endpoint (e.g. the orchestrator's reject-unknown probe). Production code
 /// goes through [`IrohComms`]; containment means no other workspace manifest

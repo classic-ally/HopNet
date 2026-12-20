@@ -987,6 +987,8 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                     "/debug/ingest/timings",
                     get(debug::ingest::get_ingest_timings),
                 )
+                // Owner-only (checked in the handler).
+                .route("/debug/tls", get(debug::tls::get_tls_kx))
                 .route("/storage/view", get(storage_host::routes::get_storage_view))
                 .route("/validators", get(consensus::routes::get_validators))
                 .route("/metrics", get(metrics::routes::get_metrics))
@@ -1054,7 +1056,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .layer(middleware::from_fn_with_state(
                     app_state.clone(),
-                    consensus::routes::jwt_or_rpc_auth_middleware,
+                    consensus::routes::jwt_auth_middleware,
                 ));
 
             // Test routes - only available in test mode
@@ -1337,7 +1339,11 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let rustls_config =
                     axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config));
-                let result = axum_server::from_tcp_rustls(std_listener, rustls_config)
+                let acceptor = hopnet::tls::KxRecordingAcceptor(
+                    axum_server::tls_rustls::RustlsAcceptor::new(rustls_config),
+                );
+                let result = axum_server::from_tcp(std_listener)
+                    .acceptor(acceptor)
                     .serve(tls_app.into_make_service())
                     .await;
                 if cfg!(feature = "gui") {

@@ -344,7 +344,56 @@ impl RpcCall {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SignedIdentity {
     pub id: i32,
+    #[serde(with = "signature_tuple")]
     pub signature: Signature,
+}
+
+/// The serde encoding of an Ed25519 signature inside transactions: a
+/// 64-element tuple of bytes, as `ed25519` serialized it before 3.0.
+///
+/// `ed25519` 3.0 switched `Signature`'s serde to `serdect` (a length-
+/// prefixed byte string in bincode, a hex string in JSON). Transactions
+/// live inside decided blocks, sealed snapshots and lineage records, so
+/// their bytes are frozen: this pins the old encoding regardless of the
+/// library's. RFC-028's tagged signature format replaces it at transaction
+/// v2.
+pub mod signature_tuple {
+    use ed25519_dalek::Signature;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(sig: &Signature, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_tuple(Signature::BYTE_SIZE)?;
+        for byte in sig.to_bytes() {
+            seq.serialize_element(&byte)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Signature, D::Error> {
+        struct TupleVisitor;
+
+        impl<'de> Visitor<'de> for TupleVisitor {
+            type Value = Signature;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a 64-byte Ed25519 signature tuple")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Signature, A::Error> {
+                let mut bytes = [0u8; Signature::BYTE_SIZE];
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    *byte = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                }
+                Ok(Signature::from_bytes(&bytes))
+            }
+        }
+
+        deserializer.deserialize_tuple(Signature::BYTE_SIZE, TupleVisitor)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -552,4 +601,33 @@ impl malachitebft_core_types::Value for Block {
 pub enum BlockError {
     EncodingError,
     HashMismatch,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Impact: transactions are frozen inside decided blocks, sealed
+    // snapshots and lineage records; a library upgrade that re-encodes the
+    // signature makes every existing block undecodable (ed25519 3.0 did).
+    // Should: encode a transaction signature as 64 bare bytes in bincode,
+    // with no length prefix, and decode those bytes back.
+    #[test]
+    fn signed_identity_signature_keeps_the_tuple_encoding() {
+        let bytes: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let identity = SignedIdentity {
+            id: 7,
+            signature: Signature::from_bytes(&bytes),
+        };
+        let encoded = encode_to_vec(&identity, config::standard()).unwrap();
+        // bincode standard: id 7 as a zigzag varint (one byte), then the
+        // 64 signature bytes with no length prefix.
+        let mut expected = vec![14u8];
+        expected.extend_from_slice(&bytes);
+        assert_eq!(encoded, expected);
+
+        let (decoded, _): (SignedIdentity, usize) =
+            bincode::serde::decode_from_slice(&encoded, config::standard()).unwrap();
+        assert_eq!(decoded.signature.to_bytes(), bytes);
+    }
 }

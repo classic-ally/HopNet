@@ -707,6 +707,7 @@ impl IrohComms {
                     None => Endpoint::builder(iroh::endpoint::presets::N0),
                 };
                 builder
+                    .crypto_provider(crate::kx::tls_provider())
                     .secret_key(SecretKey::from_bytes(&secret))
                     // Accept-list order IS TLS negotiation preference.
                     .alpns(serve_list)
@@ -995,6 +996,7 @@ impl IrohComms {
             }
             Ok(Ok(Ok(conn))) => conn,
         };
+        crate::kx::IROH_KX.record("outbound", crate::kx::iroh_group(&conn));
         // A hook reject is racy dial-side: connect() may return Ok with the
         // close already recorded. One immediate check keeps a refused
         // connection out of the cache; a reject landing later surfaces on
@@ -1231,6 +1233,7 @@ impl IrohComms {
         let conn = incoming
             .await
             .map_err(|e| CommsError::Transport(TransportError::ConnectionFailed(e.to_string())))?;
+        crate::kx::IROH_KX.record("inbound", crate::kx::iroh_group(&conn));
         let remote = conn.remote_id();
         let pubkey = *remote.as_bytes();
         // The hook already vetted the peer; this resolves attribution only.
@@ -1707,6 +1710,53 @@ mod tests {
         }
     }
 
+    // Impact: harvest-now-decrypt-later (RFC-028 adversary A) is closed on
+    // node↔node links only if two nodes of this build negotiate the hybrid
+    // group, and the operator can only see it through the tally.
+    // Should: negotiate X25519MLKEM768 between two nodes of this build.
+    // Should: count the handshake on both the dialing and accepting side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_pair_negotiates_hybrid_key_exchange() {
+        let mut scopes = ScopeRegistry::new();
+        scopes.rpc(
+            "echo",
+            Arc::new(Echo {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let (a, _b, peer_b) = pair(Arc::new(AllowAll), scopes).await;
+        a.rpc(&peer_b, "echo", b"x".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let conn = a
+            .connections
+            .read()
+            .await
+            .values()
+            .next()
+            .cloned()
+            .expect("a cached connection to b");
+        assert_eq!(
+            crate::kx::iroh_group(&conn),
+            Some(crate::kx::NamedGroup::X25519MLKEM768)
+        );
+
+        // The tally is process-wide and other tests share it: assert on
+        // this handshake's rows being present, not on exact counts.
+        assert!(
+            eventually(|| {
+                let rows = crate::kx::iroh_kx_snapshot();
+                ["outbound", "inbound"].iter().all(|direction| {
+                    rows.iter().any(|r| {
+                        r.direction == *direction && r.hybrid && r.group == "X25519MLKEM768"
+                    })
+                })
+            })
+            .await
+        );
+    }
+
     /// Poll `cond` for up to five seconds.
     async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
         for _ in 0..500 {
@@ -1771,12 +1821,16 @@ mod tests {
             }),
         );
         let (a, b, peer_b) = pair(Arc::new(AllowAll), scopes).await;
+        // Generous: this asserts cache behaviour, not throughput. A 1 MiB
+        // reply in an unoptimised build, on the net runtime every test in
+        // the process shares, can take several seconds.
+        let budget = Duration::from_secs(30);
 
         let id: u64 = rand::random();
         let first = tokio::spawn({
             let a = a.clone();
             async move {
-                a.rpc_with_id(&peer_b, "echo", b"x".to_vec(), Duration::from_secs(5), id)
+                a.rpc_with_id(&peer_b, "echo", b"x".to_vec(), budget, id)
                     .await
                     .map(|(r, _)| r)
             }
@@ -1789,7 +1843,7 @@ mod tests {
 
         release.add_permits(1);
         let (again, _) = a
-            .rpc_with_id(&peer_b, "echo", b"x".to_vec(), Duration::from_secs(5), id)
+            .rpc_with_id(&peer_b, "echo", b"x".to_vec(), budget, id)
             .await
             .unwrap();
         assert_eq!(again.len(), 1 << 20);

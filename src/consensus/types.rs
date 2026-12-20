@@ -44,6 +44,7 @@ impl RpcCall {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SignedIdentity {
     pub id: i32,
+    #[serde(with = "hopnet_consensus::types::signature_tuple")]
     pub signature: Signature,
 }
 

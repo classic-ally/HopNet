@@ -176,12 +176,12 @@
           # dependency from all mesh tests.
           iroh-relay = craneLib.buildPackage {
             pname = "iroh-relay";
-            version = "0.98.2";
+            version = "1.7.0";
             src = pkgs.fetchFromGitHub {
               owner = "classic-ally";
               repo = "iroh";
-              rev = "d97650851c16d002c6b8cb87e64b9b906889171c";
-              hash = "sha256-DeIK89ULzQzK2Qvkje8oGxU9sN9sIN0GkCys9DXZtCg=";
+              rev = "2ff0e7e6334dab85f57a6168b60ca6490336ba72";
+              hash = "sha256-J6iKabPJW8xz4ilk7RufiliTPqr9VPQ1KHpU5AbY/Io=";
             };
             strictDeps = true;
             cargoExtraArgs = "-p iroh-relay --features server --bin iroh-relay";

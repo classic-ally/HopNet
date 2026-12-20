@@ -153,6 +153,13 @@ pub async fn device_token_auth_middleware(
         }
     }
 
+    // Which key exchange this device's TLS stack negotiated (RFC-028:
+    // the devices a hybrid-only cut would refuse).
+    crate::tls::record_device_group(
+        &device_id.to_string(),
+        req.extensions().get::<crate::tls::NegotiatedGroup>().copied(),
+    );
+
     // Insert user_id + device identity into request extensions for
     // downstream handlers (the responsibility gate keys on the device).
     req.extensions_mut().insert(device.user_id);

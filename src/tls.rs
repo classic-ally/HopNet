@@ -167,9 +167,12 @@ fn first_cert_der(cert_pem: &str) -> Result<Vec<u8>, String> {
     Ok(cert.to_vec())
 }
 
-/// rustls ServerConfig with the ring provider chosen EXPLICITLY — the
+/// rustls ServerConfig with the provider chosen EXPLICITLY — the
 /// dependency graph must never rely on a process-default provider (a
 /// second provider appearing in the tree would turn that into a panic).
+/// It is the one every HopNet TLS endpoint uses (RFC-028 §Transport):
+/// ring, preferring the hybrid X25519MLKEM768, classical groups still
+/// served until the cut.
 pub fn server_config(identity: &TlsIdentity) -> Result<rustls::ServerConfig, String> {
     let certs = rustls_pemfile::certs(&mut identity.cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -178,16 +181,105 @@ pub fn server_config(identity: &TlsIdentity) -> Result<rustls::ServerConfig, Str
         .map_err(|e| format!("tls key PEM: {e}"))?
         .ok_or_else(|| "tls key PEM contains no private key".to_string())?;
 
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
+    let mut config = rustls::ServerConfig::builder_with_provider(hopnet_comms::kx::tls_provider())
+        .with_safe_default_protocol_versions()
     .map_err(|e| format!("tls protocol versions: {e}"))?
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| format!("tls cert/key: {e}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
+}
+
+// ============================================================================
+// Negotiated key exchange (RFC-028 §Transport, observability)
+// ============================================================================
+
+/// The key exchange group a pinned-HTTPS connection negotiated, in the
+/// extensions of every request on that connection. Loopback requests carry
+/// none: there is no TLS there.
+#[derive(Clone, Copy, Debug)]
+pub struct NegotiatedGroup(pub Option<rustls::NamedGroup>);
+
+/// Handshakes on the pinned-HTTPS listener, per negotiated group.
+pub static HTTPS_KX: hopnet_comms::kx::KxTally = hopnet_comms::kx::KxTally::new();
+
+/// The last group each paired device connected with: the devices a cut
+/// to hybrid-only would refuse are the ones whose last group is classical.
+/// In memory: it describes the current release's connections only.
+static DEVICE_KX: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (Option<rustls::NamedGroup>, chrono::DateTime<chrono::Utc>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record the group a device's request arrived on, if it came over TLS.
+pub fn record_device_group(device_id: &str, group: Option<NegotiatedGroup>) {
+    let Some(NegotiatedGroup(group)) = group else {
+        return;
+    };
+    DEVICE_KX
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(device_id.to_string(), (group, chrono::Utc::now()));
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct DeviceKx {
+    pub device_id: String,
+    pub group: String,
+    pub hybrid: bool,
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+}
+
+/// The last group of every device seen over TLS since boot, classical first.
+pub fn device_kx_snapshot() -> Vec<DeviceKx> {
+    let mut rows: Vec<DeviceKx> = DEVICE_KX
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(device_id, &(group, last_seen))| DeviceKx {
+            device_id: device_id.clone(),
+            group: group.map_or_else(|| "unknown".to_string(), |g| format!("{g:?}")),
+            hybrid: group.is_some_and(hopnet_comms::kx::is_hybrid),
+            last_seen,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.hybrid.cmp(&b.hybrid).then(a.device_id.cmp(&b.device_id)));
+    rows
+}
+
+/// The TLS acceptor of the pinned-HTTPS listener: rustls' own, then it
+/// counts the negotiated group and tags every request on the connection
+/// with it ([`NegotiatedGroup`]).
+#[derive(Clone)]
+pub struct KxRecordingAcceptor(pub axum_server::tls_rustls::RustlsAcceptor);
+
+impl<I, S> axum_server::accept::Accept<I, S> for KxRecordingAcceptor
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = tokio_rustls::server::TlsStream<I>;
+    type Service = tower_http::add_extension::AddExtension<S, NegotiatedGroup>;
+    type Future = std::pin::Pin<
+        Box<dyn Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send>,
+    >;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        let handshake = self.0.accept(stream, service);
+        Box::pin(async move {
+            let (stream, service) = handshake.await?;
+            let group = stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            HTTPS_KX.record("inbound", group);
+            Ok((
+                stream,
+                tower_http::add_extension::AddExtension::new(service, NegotiatedGroup(group)),
+            ))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -299,5 +391,133 @@ mod tests {
         let identity = load_or_generate(&dir.path().join("tls")).unwrap();
         let config = server_config(&identity).unwrap();
         assert_eq!(config.alpn_protocols.len(), 2);
+    }
+
+    /// Trusts any certificate: these tests are about key exchange, the pin
+    /// has its own orchestrator scenario.
+    #[derive(Debug)]
+    struct AnyCert(rustls::crypto::WebPkiSupportedAlgorithms);
+
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.supported_schemes()
+        }
+    }
+
+    fn client(provider: Arc<rustls::crypto::CryptoProvider>) -> reqwest::Client {
+        let algs = provider.signature_verification_algorithms;
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(algs)))
+            .with_no_client_auth();
+        reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .build()
+            .unwrap()
+    }
+
+    // Impact: the hybrid group only protects paired devices whose TLS stack
+    // offers it; the operator sees which devices a hybrid-only cut would
+    // refuse only through this record.
+    // Should: negotiate X25519MLKEM768 with a client offering it.
+    // Should: still serve a client offering only classical X25519.
+    // Should: tag each request with its connection's group and count both
+    // handshakes.
+    #[tokio::test]
+    async fn pinned_https_records_the_negotiated_group() {
+        use axum::{Extension, Router, routing::get};
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = load_or_generate(&dir.path().join("tls")).unwrap();
+        let config = server_config(&identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/",
+            get(|Extension(NegotiatedGroup(group)): Extension<NegotiatedGroup>| async move {
+                format!("{group:?}")
+            }),
+        );
+        let acceptor = KxRecordingAcceptor(axum_server::tls_rustls::RustlsAcceptor::new(
+            axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config)),
+        ));
+        tokio::spawn(
+            axum_server::from_tcp(listener)
+                .acceptor(acceptor)
+                .serve(app.into_make_service()),
+        );
+        let url = format!("https://127.0.0.1:{port}/");
+
+        let hybrid = client(hopnet_comms::kx::tls_provider());
+        let body = hybrid.get(&url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "Some(X25519MLKEM768)");
+
+        let mut classical = Arc::unwrap_or_clone(hopnet_comms::kx::tls_provider());
+        classical
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::X25519);
+        let classical = client(Arc::new(classical));
+        let body = classical.get(&url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "Some(X25519)");
+
+        let rows = HTTPS_KX.snapshot();
+        for (group, hybrid) in [("X25519MLKEM768", true), ("X25519", false)] {
+            assert!(
+                rows.iter()
+                    .any(|r| r.group == group && r.hybrid == hybrid && r.count >= 1),
+                "{rows:?}"
+            );
+        }
+    }
+
+    // Should: report each device's last group, classical devices first.
+    // Should not: record a request that did not arrive over TLS.
+    #[test]
+    fn device_groups_list_classical_first() {
+        record_device_group("test-dev-b-hybrid", Some(NegotiatedGroup(Some(rustls::NamedGroup::X25519MLKEM768))));
+        record_device_group("test-dev-a-classical", Some(NegotiatedGroup(Some(rustls::NamedGroup::X25519))));
+        record_device_group("test-dev-c-loopback", None);
+
+        let rows: Vec<_> = device_kx_snapshot()
+            .into_iter()
+            .filter(|r| r.device_id.starts_with("test-dev-"))
+            .map(|r| (r.device_id, r.hybrid))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("test-dev-a-classical".to_string(), false),
+                ("test-dev-b-hybrid".to_string(), true),
+            ]
+        );
     }
 }
