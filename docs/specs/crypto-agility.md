@@ -709,7 +709,7 @@ Each phase ships through the release-crossing gate. Phases 4 to 6 are
 three consecutive releases.
 
 - **Phase 0: transport, independent of the rest**, two releases
-  - **0a** [~]: iroh 1.7 (fork rebase) and the ring provider with
+  - **0a** [x]: iroh 1.7 (fork rebase) and the ring provider with
     X25519MLKEM768 first, on iroh and pinned HTTPS; hybrid preferred
     everywhere, classical still served; negotiated-group observability
     (`/api/debug/tls`); `X-Node-Signature` retired
