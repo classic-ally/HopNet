@@ -1,0 +1,24 @@
+# RFC-028 tripwire: the primitive crates behind HopNet's keys, wraps and
+# signatures are direct dependencies of hopnet-crypto alone, so a new call
+# site cannot reach around custody. CI runs `cargo deny check bans`.
+#
+# TLS (rustls, ring, aws-lc-rs) and jsonwebtoken are not listed: transport
+# and session tokens are outside the custody boundary (RFC-028 §Scope).
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    { crate = "x25519-dalek", wrappers = ["hopnet-crypto"] },
+    { crate = "chacha20poly1305", wrappers = ["hopnet-crypto"] },
+    { crate = "aes-siv", wrappers = ["hopnet-crypto"] },
+    { crate = "argon2", wrappers = ["hopnet-crypto"] },
+    # Node identity keys (hopnet, hopnet-consensus) stay on ed25519-dalek
+    # until Phase 2 moves them into custody; iroh signs its own endpoints.
+    { crate = "ed25519-dalek", wrappers = [
+        "hopnet-crypto",
+        "hopnet-consensus",
+        "hopnet",
+        "iroh",
+        "iroh-base",
+    ] },
+]

@@ -36,6 +36,11 @@ jobs:
       - name: no-OpenSSL tripwire (RFC-029 S1)
         run: bash scripts/check-no-openssl.sh
 
+      - name: crypto custody tripwire (RFC-028)
+        # Primitive crates are direct dependencies of hopnet-crypto only
+        # (deny.toml); keyed BLAKE3 is caught by clippy (clippy.toml).
+        run: nix shell nixpkgs#cargo-deny --command cargo deny check bans
+
       - name: macOS version stamp check
         # RFC-026 S1: catches a CalVer bump that forgot the daemon plist
         # before a v* tag ever exists (grep-based, platform-independent).

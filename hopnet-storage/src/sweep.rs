@@ -957,6 +957,10 @@ pub struct RefreshJitter {
 
 /// Uniform over `u64` per (node, fragment): fixed across restarts, and
 /// different on each holder so one blob's copies don't refresh in step.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "public jitter seed, not a key: derive_key only for domain separation"
+)]
 pub fn refresh_jitter(node_id: i32, hash: &Blake3Hash) -> RefreshJitter {
     let mut hasher = blake3::Hasher::new_derive_key("hopnet attestation refresh jitter v1");
     hasher.update(&node_id.to_le_bytes());

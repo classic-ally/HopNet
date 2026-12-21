@@ -1,0 +1,9 @@
+# RFC-028 tripwire: keyed BLAKE3 is key derivation, and key derivation
+# lives in hopnet-crypto (which allows these at crate level). Plain
+# content hashing (`blake3::hash`, `Hasher::new`) stays open to all.
+disallowed-methods = [
+    { path = "blake3::keyed_hash", reason = "key derivation belongs in hopnet-crypto (RFC-028)" },
+    { path = "blake3::Hasher::new_keyed", reason = "key derivation belongs in hopnet-crypto (RFC-028)" },
+    { path = "blake3::derive_key", reason = "key derivation belongs in hopnet-crypto (RFC-028)" },
+    { path = "blake3::Hasher::new_derive_key", reason = "key derivation belongs in hopnet-crypto (RFC-028)" },
+]

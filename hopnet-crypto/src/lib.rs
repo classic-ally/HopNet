@@ -11,6 +11,8 @@
 //! Phase 2 format boundary.
 
 #![forbid(unsafe_code)]
+// The one crate keyed BLAKE3 belongs in (clippy.toml, RFC-028 tripwire).
+#![allow(clippy::disallowed_methods)]
 
 mod blob;
 mod custody;
