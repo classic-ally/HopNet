@@ -254,10 +254,13 @@ binary is the unit of truth, and its envelope is its certificate.
   - a static binary is tens of MB, so a few releases fit well under the
     upload floor's 10 GiB
 - **Fetching from the forge**
-  - the provider's HTTP client runs on rustls with a bundled root store
-    (`webpki-roots`), not native-tls: the image ships no CA bundle, and a
-    static binary can't count on the host's
-  - root changes arrive with releases, which every node takes anyway
+  - the provider's HTTP client runs on rustls, not native-tls, with the
+    bundled `webpki-roots` plus whatever the host trusts (system store,
+    `SSL_CERT_FILE`, `SSL_CERT_DIR`): the image ships no CA bundle, so
+    there the bundled roots are the whole store, while on a host a
+    TLS-intercepting proxy's CA keeps working, as it did under native-tls
+  - bundled root changes arrive with releases, which every node takes
+    anyway
   - one client for the feed, the manifest, and the artifacts; all
     outbound HTTP stays in `git_release.rs` (`src/upgrade/git_release.rs:5`)
 
@@ -379,13 +382,14 @@ binary is the unit of truth, and its envelope is its certificate.
     client is native-tls
   - `hopnet-mount`'s `reqwest` (`hopnet-mount/Cargo.toml:14`) follows,
     for one TLS stack per binary
-  - verified: with OpenSSL linked statically, `x86_64-unknown-linux-musl`
-    builds, boots, serves TLS, and runs a fresh node; ring, bundled
-    SQLite, and jemalloc (profiling, background threads) all cross-compile
+  - verified (S1): without OpenSSL, `x86_64-unknown-linux-musl` builds,
+    boots, serves TLS, runs a fresh node, and fetches the live release
+    feed; ring, bundled SQLite, and jemalloc (profiling, background
+    threads) all cross-compile
 - **The forge client takes the shared provider** (RFC-028 §Transport)
   - not reqwest's own rustls default, which is ring with classical groups
     only: `use_preconfigured_tls` with a `ClientConfig` built from the
-    one provider, and `webpki-roots` as its root store
+    one provider, over webpki roots plus the host's (§Staging)
   - today native-tls is a second TLS stack RFC-028's inventory doesn't
     list; removing it serves RFC-028's "one provider, assembled in one
     place"
@@ -454,10 +458,26 @@ binary is the unit of truth, and its envelope is its certificate.
 
 ## Implementation Slices
 
-- [ ] S1 — no OpenSSL: `reqwest` without default features in the node
+- [x] S1 — no OpenSSL: `reqwest` without default features in the node
       and `hopnet-mount`; `release_tls_config()` over the shared provider
       with `webpki-roots`; a CI tripwire that fails if `openssl-sys`
       reappears in `cargo tree`. Independently shippable; ships first.
+      *(As built, 2026-12-20: both `reqwest`s keep `charset`, `http2` and
+      `system-proxy` explicitly and enable `rustls-tls-webpki-roots` and
+      `rustls-tls-native-roots`; the lockfile drops `openssl-sys`,
+      `native-tls`, `hyper-tls` and their family, and no other crate
+      moves. `release_tls_config()` lives in `src/upgrade/git_release.rs`,
+      not `src/tls.rs` (which RFC-028 rewrites): ring chosen explicitly,
+      webpki roots plus the host's through `rustls-native-certs`. The host
+      roots were not in the first draft: the forge fetch failed inside a
+      dev VM whose forge traffic goes through a TLS-intercepting proxy, a
+      case native-tls had always covered. The tripwire is
+      `scripts/check-no-openssl.sh`, a grep of `Cargo.lock` for
+      `openssl-sys` and `native-tls` (every target at once; `cargo tree`
+      only on failure, to name the culprit), in `check-linux.yml`.
+      Verified: a static `x86_64-unknown-linux-musl` build with no
+      OpenSSL in its environment fetches the live release feed
+      (23 releases); the mount stack tests pass against a real node.)*
 - [ ] S2 — static builds: `hopnet-static-{x86_64,aarch64}` in the flake,
       stripped, `--version` checked (aarch64 under qemu), built by
       `check-linux.yml` on every push so the musl build can't rot
