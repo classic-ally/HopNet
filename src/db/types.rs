@@ -141,3 +141,39 @@ pub fn blob_access_for_user(
         Err(_) => Err(DatabaseError::LockError),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> XPubKey {
+        XPubKey::from(std::array::from_fn::<u8, 32, _>(|i| i as u8))
+    }
+
+    // Impact: XPubKey travels inside the genesis and insert-user consensus
+    // payloads and the user JSON; RFC-028 Phase 1b swaps its inner type,
+    // which must not move a byte.
+    // Should: encode under the transaction bincode config as the 32 key
+    // bytes, with no length prefix.
+    // Should: decode those bytes back to the same key.
+    #[test]
+    fn bincode_encoding_is_the_bare_key_bytes() {
+        let config = bincode::config::standard();
+        let bytes = bincode::serde::encode_to_vec(key(), config).unwrap();
+        assert_eq!(bytes, key().as_bytes());
+        let (back, _): (XPubKey, usize) =
+            bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(back, key());
+    }
+
+    // Should: encode as JSON as an array of the 32 key bytes.
+    #[test]
+    fn json_encoding_is_an_array_of_the_key_bytes() {
+        let expected = format!(
+            "[{}]",
+            (0..32).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+        );
+        assert_eq!(serde_json::to_string(&key()).unwrap(), expected);
+        assert_eq!(serde_json::from_str::<XPubKey>(&expected).unwrap(), key());
+    }
+}

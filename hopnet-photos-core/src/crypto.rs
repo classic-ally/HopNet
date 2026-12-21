@@ -358,4 +358,23 @@ mod hopnet_crypto_crossover {
             &new.hash(cloud_id)
         );
     }
+
+    // Impact: every photo's metadata and every library name is sealed this
+    // way; Phase 1b moves both onto SymKey.
+    // Should: decrypt old metadata ciphertexts with SymKey.
+    // Should: let the old decrypt open SymKey's ciphertexts.
+    #[test]
+    fn metadata_cipher_interoperates() {
+        let key = Key::from([0x5A; 32]);
+        let sym = SymKey::from_bytes([0x5A; 32]);
+
+        let (ct, nonce) = encrypt_metadata(&key, b"Holiday 2026").unwrap();
+        assert_eq!(sym.decrypt(&nonce, &ct).unwrap(), b"Holiday 2026");
+
+        let (nonce, ct) = sym.encrypt(b"Holiday 2026").unwrap();
+        assert_eq!(
+            decrypt_metadata(&key, &nonce, &ct).unwrap(),
+            b"Holiday 2026"
+        );
+    }
 }

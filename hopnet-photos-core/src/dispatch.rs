@@ -221,4 +221,18 @@ mod tests {
         assert_eq!(back.members[0].user_id, 7);
         assert_eq!(back.members[0].pubkey.as_bytes(), pubkey.as_bytes());
     }
+
+    // Impact: the ingress daemon on the previous release parses this JSON
+    // off /api/photos/client/membership; RFC-028 Phase 1b swaps the key's
+    // Rust type, which must not change the wire.
+    // Should: encode a member's key as an array of its 32 bytes.
+    #[test]
+    fn library_member_json_is_frozen() {
+        let member = LibraryMember {
+            user_id: 7,
+            pubkey: hopnet_storage::x25519_dalek::PublicKey::from([3u8; 32]),
+        };
+        let expected = format!("{{\"user_id\":7,\"pubkey\":[{}]}}", ["3"; 32].join(","));
+        assert_eq!(serde_json::to_string(&member).unwrap(), expected);
+    }
 }
