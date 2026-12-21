@@ -19,11 +19,19 @@ chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 ed25519-dalek = "3.0.0"
 hex = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
+rusqlite = { version = "0.38", optional = true }
+serde = "1.0.219"
 thiserror = "2.0"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 
+[features]
+# ToSql/FromSql for the persisted types: their canonical bytes as a blob.
+sql = ["dep:rusqlite"]
+
 [dev-dependencies]
+bincode = { version = "2.0.1", features = ["serde"] }
 proptest = "1"
+rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0"

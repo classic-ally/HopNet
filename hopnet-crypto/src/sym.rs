@@ -118,6 +118,13 @@ impl WrapDomain {
         nonce_context: "hopnet-photos library_nonce v1",
     };
 
+    /// Drive share display-name keys; the wrap id is the share's file id.
+    /// The v0 ECIES display names (`open_display_name_v0`) predate it.
+    pub const DRIVE_DISPLAY_NAME: WrapDomain = WrapDomain {
+        key_context: "hopnet-drive display_name_key v1",
+        nonce_context: "hopnet-drive display_name_nonce v1",
+    };
+
     pub(crate) fn key_context(&self) -> &'static str {
         self.key_context
     }

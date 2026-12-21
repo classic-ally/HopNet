@@ -22,6 +22,7 @@ mod grant;
 mod keys;
 mod mesh;
 mod path;
+mod persist;
 mod rng;
 mod sig;
 mod suite;
