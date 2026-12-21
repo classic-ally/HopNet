@@ -10,6 +10,7 @@
 //! and download flows — behind the `host` seams (Stage D4).
 
 pub mod db;
+pub mod display_name;
 pub mod download;
 pub mod envelopes;
 pub mod error;

@@ -2927,8 +2927,9 @@ pub(crate) mod tests {
         // transition record), storage 0003 (the disk-truth columns),
         // storage 0004 (the held-fragment index), storage 0005 (the sweep
         // cursor), storage 0006 (the own-upload ledger), storage 0007
-        // (the sweep rotation history) and storage 0008 (the grant-shaped
-        // wrap tables; the fixture holds no wraps, so only DDL reverts).
+        // (the sweep rotation history), storage 0008 (the grant-shaped
+        // wrap tables) and drive 0002 (the grant-shaped pending shares);
+        // the fixture holds no wraps or shares, so only DDL reverts.
         // Fingerprints compare DDL text, so the reverts must restore the
         // baseline statements byte for byte.
         {
@@ -2951,6 +2952,21 @@ pub(crate) mod tests {
             ephemeral_pubkey BLOB NOT NULL,
             wrapped_privkey  BLOB NOT NULL     -- 48 bytes (32 + 16 tag)
         );
+                 DROP TABLE incoming_shares;
+                 CREATE TABLE incoming_shares (
+            id                       TEXT PRIMARY KEY,
+            data_block_id            TEXT NOT NULL,
+            sender_id                INTEGER NOT NULL,
+            recipient_id             INTEGER NOT NULL,
+            file_access              BLOB NOT NULL,
+            display_ephemeral_pubkey BLOB NOT NULL,
+            encrypted_display_name   BLOB NOT NULL,
+            FOREIGN KEY (data_block_id) REFERENCES data_blocks(id),
+            FOREIGN KEY (sender_id) REFERENCES users(user_id),
+            FOREIGN KEY (recipient_id) REFERENCES users(user_id)
+        );
+                 CREATE INDEX idx_incoming_shares_recipient ON incoming_shares(recipient_id);
+                 CREATE INDEX idx_incoming_shares_data_block ON incoming_shares(data_block_id);
                  DROP TABLE schema_ordinals;
                  DROP TABLE hopnet_storage_sweep_rotations;
                  DROP TABLE hopnet_storage_local_uploads;

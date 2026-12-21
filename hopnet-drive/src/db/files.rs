@@ -756,7 +756,7 @@ pub fn modify_item(
                                 db_tx,
                                 &update.incoming_share_id,
                                 nid,
-                                &update.new_file_access_blob,
+                                &update.new_file_access,
                             )?;
                         }
                     }

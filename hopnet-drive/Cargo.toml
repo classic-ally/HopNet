@@ -11,7 +11,7 @@ hopnet-common = { path = "../common", features = ["database"] }
 hopnet-projection = { path = "../hopnet-projection" }
 hopnet-storage = { path = "../hopnet-storage", features = ["engine"] }
 # Path cipher, blob keys and display names (RFC-028).
-hopnet-crypto = { path = "../hopnet-crypto" }
+hopnet-crypto = { path = "../hopnet-crypto", features = ["sql"] }
 
 # Version strings mirror the root Cargo.toml pins (workspace-unified).
 async-stream = "0.3.6"

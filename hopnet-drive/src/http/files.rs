@@ -181,11 +181,9 @@ pub fn build_share_propagation(
                 per_file_key,
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let blob = bincode::serde::encode_to_vec(&fa, bincode::config::standard())
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             updates.push(crate::envelopes::IncomingShareUpdate {
                 incoming_share_id: incoming.id.clone(),
-                new_file_access_blob: blob,
+                new_file_access: fa,
             });
         }
         Some(updates)

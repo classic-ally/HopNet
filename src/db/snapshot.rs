@@ -191,6 +191,16 @@ pub fn resolve_import_plan(headers: &[(String, u32)]) -> Result<ImportPlan, Stri
                 plan.expected.insert(name.clone(), *fv);
                 plan.targets.insert("storage", *fv);
             }
+            "drive" if *fv == hopnet_drive::db::PRE_GRANT_SNAPSHOT_SECTION.format_version => {
+                // Wrap reshape (drive step 0002, RFC-028 Phase 2): same
+                // covered tables, but pending shares hold raw X25519 wraps,
+                // so drive@1 imports with the frozen v1 spec at ordinal 1,
+                // then step 0002 turns them into grants.
+                plan.specs
+                    .push(&hopnet_drive::db::PRE_GRANT_SNAPSHOT_SECTION);
+                plan.expected.insert(name.clone(), *fv);
+                plan.targets.insert("drive", *fv);
+            }
             "storage"
                 if *fv
                     == hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION
@@ -410,7 +420,6 @@ pub(crate) mod tests {
                  VALUES (X'F1', 1, 42);
              INSERT INTO hopnet_storage_policy VALUES ('sk', 'sv');
              INSERT INTO inodes VALUES ('i1', 1, 'deadbeef', 0, 'blob1');
-             INSERT INTO incoming_shares VALUES ('s1', 'blob1', 1, 1, X'AC', X'AD', X'AE');
              INSERT INTO shares VALUES ('blob1', 1);
              INSERT INTO takeouts VALUES ('t1', 1, 1, 0, '2026-01-02T00:00:00Z', 5);
              INSERT INTO imports VALUES ('im1', 1, 1, 0);
@@ -455,6 +464,44 @@ pub(crate) mod tests {
                 .unwrap();
         }
         seed_wraps(conn);
+        seed_incoming_share(conn);
+    }
+
+    /// The seed's pending share to user 1, with a v0 display name. Its file
+    /// access is a raw X25519 wrap before drive step 0002 (a real bincode
+    /// row, so an older-shape artifact's build runs the step for real), and
+    /// the same wrap as a grant from it.
+    fn seed_incoming_share(conn: &rusqlite::Connection) {
+        use std::str::FromStr;
+        let has_grants: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('incoming_shares')
+                                WHERE name = 'display_name_grant')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let blob_id =
+            hopnet_common::CustomUUID::from_str("00000000-0000-7000-8000-0000000000b1").unwrap();
+        let (user, eph, wrapped) = ([0xBB; 32], [0xE3; 32], [0x79; 48]);
+        let file_access = if has_grants {
+            let access = hopnet_storage::BlobAccess {
+                blob_id,
+                grant: hopnet_crypto::Grant::from_x25519_v1(&user, &eph, &wrapped).unwrap(),
+            };
+            bincode::serde::encode_to_vec(&access, bincode::config::standard()).unwrap()
+        } else {
+            let raw = (blob_id, user, eph, wrapped.to_vec());
+            bincode::serde::encode_to_vec(&raw, bincode::config::standard()).unwrap()
+        };
+        conn.execute(
+            "INSERT INTO incoming_shares
+                 (id, data_block_id, sender_id, recipient_id, file_access,
+                  display_ephemeral_pubkey, encrypted_display_name)
+             VALUES ('s1', 'blob1', 1, 1, ?1, X'AD', X'AE')",
+            rusqlite::params![file_access],
+        )
+        .unwrap();
     }
 
     /// The seed's key wraps: user 1's wrap of blob1, the mesh key, and
@@ -624,7 +671,7 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "e47d409ff3aeb92003e62b2989b4e9759661847b2e6d9bc2319bd808baa04789";
+    const EMPTY_TOP_HASH: &str = "5400c1473b75c5963e89004c75b7aa4781bcd47f559ee28321d1a3747947a068";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
@@ -647,7 +694,7 @@ pub(crate) mod tests {
         ),
         (
             "drive",
-            "e97564093bd2fc9180738c64b3a8a5a00b2c1c1c3d00b3f3dfd354e33cd96950",
+            "5c0cd2ac9fac32c6c63b2025919abb51eea9ab354ad00cbe82b2bb05f7faa9e9",
         ),
         (
             "photos",
@@ -679,9 +726,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "14ef21e8e6de6b58b24e18cb31a0708385113960f805628c0b23531b74e58b71";
+        "df3d3e391bb524120720b9a58f1a0372f08ffa1ed8010dd82e6a3007b3486151";
     const SEEDED_ARTIFACT_HASH: &str =
-        "f84fab43b8cc44451168cd3ed463f1a78dc80368a430d943ae3755f7f06cb2f4";
+        "4dbd37ef2921a6fc06e362390f45f79cd63b24b8e86b30dd3e37dd1ce9ea0c3d";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -691,8 +738,10 @@ pub(crate) mod tests {
     // + 55 at S5: the three disk-truth columns on the one inventory row.
     // + 243 at RFC-028 Phase 2: the seed's wraps became real-length
     // grants keyed by key id (blob and mesh-key access) and a bundle mesh
-    // key, in place of the old placeholder bytes.
-    const SEEDED_ARTIFACT_LEN: usize = 5600;
+    // key, in place of the old placeholder bytes; + 154 for the pending
+    // share's file access, a real bincode grant in place of one byte, and
+    // its NULL display-name grant.
+    const SEEDED_ARTIFACT_LEN: usize = 5754;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently

@@ -58,13 +58,14 @@ pub struct DriveContentUpdate {
     pub blob_op: Option<hopnet_storage::store::BlobInsertOp>,
 }
 
-/// Pre-computed file_access blob update for a pending incoming_share.
+/// Pre-computed file access update for a pending incoming_share.
 /// The route handler creates these because only it has the decrypted per-file key.
 /// The consensus handler applies them during propagation.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IncomingShareUpdate {
     pub incoming_share_id: CustomUUID,
-    pub new_file_access_blob: Vec<u8>,
+    /// The recipient's access to the new blob.
+    pub new_file_access: hopnet_storage::BlobAccess,
 }
 
 // --- Share consensus payloads (moved verbatim from the host's
@@ -77,9 +78,13 @@ pub struct ShareFilePayload {
     pub data_block_id: CustomUUID,
     pub sender_id: i32,
     pub recipient_id: i32,
-    pub file_access: Vec<u8>, // bincode-encoded FileAccess for recipient
-    pub display_ephemeral_pubkey: Vec<u8>, // 32 bytes X25519 ephemeral public key
-    pub encrypted_display_name: Vec<u8>, // ChaCha20-Poly1305 ciphertext
+    /// The recipient's access to the shared blob, installed on accept.
+    pub file_access: hopnet_storage::BlobAccess,
+    /// The display-name key, granted to the recipient (see
+    /// [`crate::display_name`]).
+    pub display_name_grant: hopnet_crypto::Grant,
+    /// `nonce ‖ ciphertext` of the file name under that key.
+    pub encrypted_display_name: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -111,39 +116,44 @@ mod golden {
         hex::encode(bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap())
     }
 
-    // Impact: RFC-028 Phase 2 moves the file wrap to a Grant and the
-    // display name to a sealed SymKey; these bytes are the frozen
-    // predecessor that pre-boundary share transactions carry.
-    // Should: encode the ids, then the length-prefixed file access, the
-    // display-name ephemeral key and its ciphertext, in field order.
+    fn file_access() -> hopnet_storage::BlobAccess {
+        hopnet_storage::BlobAccess {
+            blob_id: "00000000-0000-7000-8000-0000000000b1".parse().unwrap(),
+            grant: hopnet_crypto::Grant::from_x25519_v1(&[0x11; 32], &[0x22; 32], &[0x33; 48])
+                .unwrap(),
+        }
+    }
+
+    // Impact: share transactions replay through this payload within the
+    // epoch, and its file access lands bincoded in incoming_shares.
+    // Should: encode the ids, then the recipient's blob access, the
+    // display-name grant and the sealed name, in field order.
     #[test]
-    fn share_file_payload_v1_golden_bytes() {
+    fn share_file_payload_golden_bytes() {
         let payload = ShareFilePayload {
             id: "00000000-0000-7000-8000-0000000000a1".parse().unwrap(),
             data_block_id: "00000000-0000-7000-8000-0000000000b1".parse().unwrap(),
             sender_id: 1,
             recipient_id: 2,
-            file_access: vec![0x11; 4],
-            display_ephemeral_pubkey: vec![0x22; 32],
-            encrypted_display_name: vec![0x33; 20],
+            file_access: file_access(),
+            display_name_grant: hopnet_crypto::Grant::from_x25519_v1(
+                &[0x11; 32],
+                &[0x44; 32],
+                &[0x55; 48],
+            )
+            .unwrap(),
+            encrypted_display_name: vec![0x66; 20],
         };
-        assert_eq!(
-            encode(&payload),
-            "10000000000000700080000000000000a110000000000000700080000000000000b102040411111111202222222222222222222222222222222222222222222222222222222222222222143333333333333333333333333333333333333333"
-        );
+        assert_eq!(encode(&payload), "10000000000000700080000000000000a110000000000000700080000000000000b1020410000000000000700080000000000000b172000073d66a7b8c63f1c69ea96bb378a8a380f20c2de5d69376fceda49651b0ba8b6f222222222222222222222222222222222222222222222222222222222222222233333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333372000073d66a7b8c63f1c69ea96bb378a8a380f20c2de5d69376fceda49651b0ba8b6f4444444444444444444444444444444444444444444444444444444444444444555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555146666666666666666666666666666666666666666");
     }
 
-    // Should: encode the incoming share id, then the length-prefixed
-    // file access bytes.
+    // Should: encode the incoming share id, then the new blob access.
     #[test]
-    fn incoming_share_update_v1_golden_bytes() {
+    fn incoming_share_update_golden_bytes() {
         let update = IncomingShareUpdate {
             incoming_share_id: "00000000-0000-7000-8000-0000000000a2".parse().unwrap(),
-            new_file_access_blob: vec![0x44; 4],
+            new_file_access: file_access(),
         };
-        assert_eq!(
-            encode(&update),
-            "10000000000000700080000000000000a20444444444"
-        );
+        assert_eq!(encode(&update), "10000000000000700080000000000000a210000000000000700080000000000000b172000073d66a7b8c63f1c69ea96bb378a8a380f20c2de5d69376fceda49651b0ba8b6f2222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333");
     }
 }

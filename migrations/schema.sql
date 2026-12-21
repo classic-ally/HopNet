@@ -352,23 +352,6 @@ CREATE TABLE modification_log (
 
 CREATE INDEX idx_modification_log_height ON modification_log (owner_id, modified_at_height);
 
-CREATE TABLE incoming_shares (
-            id                       TEXT PRIMARY KEY,
-            data_block_id            TEXT NOT NULL,
-            sender_id                INTEGER NOT NULL,
-            recipient_id             INTEGER NOT NULL,
-            file_access              BLOB NOT NULL,
-            display_ephemeral_pubkey BLOB NOT NULL,
-            encrypted_display_name   BLOB NOT NULL,
-            FOREIGN KEY (data_block_id) REFERENCES data_blocks(id),
-            FOREIGN KEY (sender_id) REFERENCES users(user_id),
-            FOREIGN KEY (recipient_id) REFERENCES users(user_id)
-        );
-
-CREATE INDEX idx_incoming_shares_recipient ON incoming_shares(recipient_id);
-
-CREATE INDEX idx_incoming_shares_data_block ON incoming_shares(data_block_id);
-
 CREATE TABLE shares (
             data_block_id   TEXT NOT NULL,
             user_id         INTEGER NOT NULL,
@@ -376,6 +359,25 @@ CREATE TABLE shares (
             FOREIGN KEY (data_block_id) REFERENCES data_blocks(id),
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
+
+CREATE TABLE "incoming_shares" (
+            id                       TEXT PRIMARY KEY,
+            data_block_id            TEXT NOT NULL,
+            sender_id                INTEGER NOT NULL,
+            recipient_id             INTEGER NOT NULL,
+            file_access              BLOB NOT NULL,  -- bincode {blob_id, grant}
+            display_ephemeral_pubkey BLOB,           -- v0 display names only
+            encrypted_display_name   BLOB NOT NULL,
+            display_name_grant       BLOB,           -- canonical Grant of the display-name key
+            FOREIGN KEY (data_block_id) REFERENCES data_blocks(id),
+            FOREIGN KEY (sender_id) REFERENCES users(user_id),
+            FOREIGN KEY (recipient_id) REFERENCES users(user_id),
+            CHECK ((display_name_grant IS NULL) <> (display_ephemeral_pubkey IS NULL))
+        );
+
+CREATE INDEX idx_incoming_shares_recipient ON incoming_shares(recipient_id);
+
+CREATE INDEX idx_incoming_shares_data_block ON incoming_shares(data_block_id);
 
 CREATE TABLE shared_libraries (
             id                       TEXT PRIMARY KEY,    -- UUIDv7

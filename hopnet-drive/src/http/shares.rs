@@ -12,6 +12,7 @@ use axum::{
 use std::str::FromStr;
 
 use crate::db;
+use crate::display_name;
 use crate::envelopes::{AcceptSharePayload, DeclineSharePayload, ShareFilePayload, UnsharePayload};
 use crate::host::{DriveState, TxSigner, TxSpec, TxSubmitError};
 use crate::paths::{decrypt_part, encrypt_path};
@@ -118,28 +119,22 @@ pub async fn post_share(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    // Encrypt display name for recipient
-    let (display_ephemeral_pubkey, encrypted_display_name) =
-        match hopnet_crypto::seal_display_name_v0(&filename, &recipient.x25519_pubkey) {
+    // Seal the display name for the recipient, bound to this share
+    let share_id = CustomUUID::new(None);
+    let (display_name_grant, encrypted_display_name) =
+        match display_name::seal(&filename, &share_id, &recipient.x25519_pubkey) {
             Ok(result) => result,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-
-    // Serialize FileAccess as bincode blob
-    let file_access_blob =
-        match bincode::serde::encode_to_vec(&recipient_file_access, bincode::config::standard()) {
-            Ok(blob) => blob,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
 
     // Build consensus payload
     let share_payload = ShareFilePayload {
-        id: CustomUUID::new(None),
+        id: share_id,
         data_block_id,
         sender_id: user_id,
         recipient_id: recipient.user_id,
-        file_access: file_access_blob,
-        display_ephemeral_pubkey,
+        file_access: recipient_file_access,
+        display_name_grant,
         encrypted_display_name,
     };
 
@@ -184,13 +179,11 @@ pub async fn get_incoming_shares(
 
     let mut response = Vec::new();
     for (share, sender_username) in shares {
-        let display_name = match session.custody.open_display_name_v0(
-            &share.display_ephemeral_pubkey,
-            &share.encrypted_display_name,
-        ) {
-            Ok(name) => name,
-            Err(_) => continue,
-        };
+        let display_name =
+            match display_name::open(&share.display_name, &share.id, &*session.custody) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
 
         let created_at = share
             .id

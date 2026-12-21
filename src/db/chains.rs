@@ -1175,6 +1175,47 @@ mod tests {
     const STEP_FIXTURE_STORAGE_0008_HASH: &str =
         "1d37827123495b750d5f02cac56123aa40f13956c5e3e73db20e7b1477494adc";
 
+    // Impact: every node of a crossing mesh re-encodes its own copy of the
+    // pending shares; they must land byte-identical or the mesh diverges
+    // at its first post-boundary height.
+    // Should: produce the pinned dump hash for drive/0002 over a pending
+    // share whose file access is a raw X25519 wrap.
+    #[test]
+    fn step_fixture_drive_0002_grants() {
+        // The bincode file access as 2026.10.15 wrote it: blob id, then
+        // recipient, ephemeral and the 48-byte wrapped key.
+        let file_access = format!(
+            "10000000000000700080000000000000b1{}{}30{}",
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(48)
+        );
+        let hash = run_step_fixture(
+            "drive",
+            2,
+            &format!(
+                "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
+                 VALUES (1, 'a', X'01', X'02', X'03', X'04'), (2, 'b', X'05', X'06', X'07', X'08');
+                 INSERT INTO data_blocks (id, modified_at, file_hash, fragment_count, added_bytes, placement_height, file_size)
+                 VALUES ('00000000-0000-7000-8000-0000000000b1', NULL, X'00', 1, 0, NULL, 1);
+                 INSERT INTO incoming_shares VALUES
+                     ('00000000-0000-7000-8000-0000000000c1',
+                      '00000000-0000-7000-8000-0000000000b1', 1, 2,
+                      X'{file_access}', X'{}', X'AE');",
+                "44".repeat(32)
+            ),
+        );
+        assert_eq!(
+            hash, STEP_FIXTURE_DRIVE_0002_HASH,
+            "drive/0002 output moved — a released step may never change \
+             (contract rules 1-2); if this is an intentional pre-release \
+             redefinition, re-pin in the same commit"
+        );
+    }
+
+    const STEP_FIXTURE_DRIVE_0002_HASH: &str =
+        "ed2ce05874479f4b86df8627be9219cd005f08e49060868ac919486d96570104";
+
     // Should: land the documented backfill values, not just a stable hash.
     #[test]
     fn storage_0002_backfill_values() {
@@ -1230,7 +1271,7 @@ mod tests {
             // storage@1: the cutover-era shape predates the lifecycle
             // table (its frozen spec is the import mapping for it).
             &hopnet_storage::store::PRE_LIFECYCLE_SNAPSHOT_SECTION,
-            &hopnet_drive::db::SNAPSHOT_SECTION,
+            &hopnet_drive::db::PRE_GRANT_SNAPSHOT_SECTION,
             &hopnet_photos::db::SNAPSHOT_SECTION,
             &hopnet_takeout::db::SNAPSHOT_SECTION,
         ];
@@ -1321,15 +1362,15 @@ mod tests {
         }
     }
 
-    /// Seal a seeded database whose storage module sits at `spec`'s
-    /// ordinal (every other module at head), the shape a storage@ordinal
-    /// seal serialized from; resolve the artifact, check it maps back to
+    /// Seal a seeded database whose `spec.name` module sits at `spec`'s
+    /// ordinal (every other module at head), the shape a seal at that
+    /// ordinal serialized from; resolve the artifact, check it maps back to
     /// that ordinal, and build it against its own hash. Returns the built
     /// database, fast-forwarded to head.
-    fn build_storage_artifact(spec: &'static hopnet_common::SectionSpec) -> rusqlite::Connection {
+    fn build_module_artifact(spec: &'static hopnet_common::SectionSpec) -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         for chain in chains() {
-            let to = if chain.module == "storage" {
+            let to = if chain.module == spec.name {
                 spec.format_version
             } else {
                 chain.head()
@@ -1339,7 +1380,7 @@ mod tests {
         crate::db::snapshot::tests::seed(&conn);
         let specs: Vec<&'static hopnet_common::SectionSpec> = crate::db::snapshot::sections()
             .into_iter()
-            .map(|s| if s.name == "storage" { spec } else { s })
+            .map(|s| if s.name == spec.name { spec } else { s })
             .collect();
         let tx = conn.transaction().unwrap();
         let (artifact, _manifest) =
@@ -1348,7 +1389,7 @@ mod tests {
 
         let headers = hopnet_common::snapshot::read_section_headers(&artifact).unwrap();
         let plan = crate::db::snapshot::resolve_import_plan(&headers).unwrap();
-        assert_eq!(plan.targets.get("storage"), Some(&spec.format_version));
+        assert_eq!(plan.targets.get(spec.name), Some(&spec.format_version));
 
         let scratch = rusqlite::Connection::open_in_memory().unwrap();
         build_artifact_db(
@@ -1369,7 +1410,7 @@ mod tests {
     // ordinal 3, and build and verify it against its own hash.
     #[test]
     fn storage_v3_artifact_builds_against_its_own_hash() {
-        build_storage_artifact(&hopnet_storage::store::PRE_SCAN_INDEX_SNAPSHOT_SECTION);
+        build_module_artifact(&hopnet_storage::store::PRE_SCAN_INDEX_SNAPSHOT_SECTION);
     }
 
     // Impact: 2026.10.7 through 2026.10.10 sealed storage@5; the ledger
@@ -1380,7 +1421,7 @@ mod tests {
     // fast-forward through step 0006.
     #[test]
     fn storage_v5_artifact_builds_against_its_own_hash() {
-        build_storage_artifact(&hopnet_storage::store::PRE_UPLOAD_LEDGER_SNAPSHOT_SECTION)
+        build_module_artifact(&hopnet_storage::store::PRE_UPLOAD_LEDGER_SNAPSHOT_SECTION)
             .prepare("SELECT 1 FROM hopnet_storage_local_uploads LIMIT 0")
             .expect("the build fast-forwards through step 0006");
     }
@@ -1393,7 +1434,7 @@ mod tests {
     // fast-forward through step 0007.
     #[test]
     fn storage_v6_artifact_builds_against_its_own_hash() {
-        build_storage_artifact(&hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION)
+        build_module_artifact(&hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION)
             .prepare("SELECT 1 FROM hopnet_storage_sweep_rotations LIMIT 0")
             .expect("the build fast-forwards through step 0007");
     }
@@ -1406,7 +1447,7 @@ mod tests {
     // wrap as a grant keyed by its recipient's key id after step 0008.
     #[test]
     fn storage_v7_artifact_builds_against_its_own_hash() {
-        let built = build_storage_artifact(&hopnet_storage::store::PRE_GRANT_SNAPSHOT_SECTION);
+        let built = build_module_artifact(&hopnet_storage::store::PRE_GRANT_SNAPSHOT_SECTION);
         let user = hopnet_crypto::PublicKeyBundle::x25519_v1([0xBB; 32]).key_id();
         // The seed's blob id is not a UUID, so read the row directly.
         let (blob_id, grant): (String, hopnet_crypto::Grant) = built
@@ -1426,6 +1467,36 @@ mod tests {
             crate::db::mesh::get_mesh_pubkey(&built).unwrap(),
             Some(hopnet_crypto::PublicKeyBundle::x25519_v1([0xAB; 32]))
         );
+    }
+
+    // Impact: 2026.10.14 and 2026.10.15 sealed drive@1, whose pending
+    // shares hold raw X25519 wraps; a recipient who accepts after the
+    // crossing must still find a grant addressed to them.
+    // Should: resolve a drive@1 artifact to the frozen v1 spec at ordinal
+    // 1, build and verify it against its own hash, and leave the pending
+    // share's file access as a grant to its recipient after step 0002.
+    // Should: keep the share's v0 display name as it was.
+    #[test]
+    fn drive_v1_artifact_builds_against_its_own_hash() {
+        let built = build_module_artifact(&hopnet_drive::db::PRE_GRANT_SNAPSHOT_SECTION);
+        let user = hopnet_crypto::PublicKeyBundle::x25519_v1([0xBB; 32]).key_id();
+        // The seed's ids are not UUIDs, so read the row directly.
+        let (file_access, ephemeral, grant): (Vec<u8>, Vec<u8>, Option<Vec<u8>>) = built
+            .query_row(
+                "SELECT file_access, display_ephemeral_pubkey, display_name_grant
+                 FROM incoming_shares WHERE id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let (access, _) = bincode::serde::decode_from_slice::<hopnet_storage::BlobAccess, _>(
+            &file_access,
+            bincode::config::standard(),
+        )
+        .unwrap();
+        assert_eq!(access.recipient(), user);
+        assert_eq!(ephemeral, vec![0xAD]);
+        assert_eq!(grant, None);
     }
 
     // Should: refuse artifact headers this binary cannot place — an

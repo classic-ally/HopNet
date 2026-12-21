@@ -280,14 +280,17 @@ impl TransactionHandler for ShareFileHandler {
             )
             .map_err(|e| DatabaseError::classified(&e, DatabaseError::NotFound))?;
 
-        // Validation: recipient exists
-        db_tx
-            .query_row(
-                "SELECT 1 FROM users WHERE user_id = ?",
-                [payload.recipient_id],
-                |_| Ok(()),
-            )
-            .map_err(|e| DatabaseError::classified(&e, DatabaseError::NotFound))?;
+        // Validation: recipient exists, and both grants are sealed to them
+        // (the file access for this share's blob)
+        let recipient_key = crate::db::users::user_kem_key(db_tx, payload.recipient_id)?
+            .ok_or(DatabaseError::NotFound)?
+            .key_id();
+        if payload.file_access.blob_id != payload.data_block_id
+            || payload.file_access.recipient() != recipient_key
+            || payload.display_name_grant.recipient() != recipient_key
+        {
+            return Err(DatabaseError::InvalidPayload);
+        }
 
         // Validation: no duplicate share
         if crate::db::shares::share_exists_for_recipient(
@@ -299,16 +302,7 @@ impl TransactionHandler for ShareFileHandler {
         }
 
         // Execute: insert incoming_share
-        crate::db::shares::insert_incoming_share(
-            db_tx,
-            payload.id,
-            payload.data_block_id,
-            payload.sender_id,
-            payload.recipient_id,
-            &payload.file_access,
-            &payload.display_ephemeral_pubkey,
-            &payload.encrypted_display_name,
-        )?;
+        crate::db::shares::insert_incoming_share(db_tx, &payload)?;
 
         Ok(())
     }
@@ -366,15 +360,11 @@ impl TransactionHandler for AcceptShareHandler {
             return Err(DatabaseError::ConflictError);
         }
 
-        // 1. Deserialize BlobAccess from blob and install it through the
-        // substrate. The sender sealed it, so check it is the recipient's
-        // wrap of this share's blob before it becomes their access.
-        let (file_access_entry, _) =
-            bincode::serde::decode_from_slice::<hopnet_storage::BlobAccess, _>(
-                &incoming_share.file_access,
-                bincode::config::standard(),
-            )
-            .map_err(|_| DatabaseError::InvalidPayload)?;
+        // 1. Install the share's file access through the substrate. The
+        // sender sealed it, so check it is the recipient's grant for this
+        // share's blob before it becomes their access (a share's blob can
+        // move with live-link updates).
+        let file_access_entry = incoming_share.file_access;
         let recipient_key = crate::db::users::user_kem_key(db_tx, payload.recipient_id)?
             .ok_or(DatabaseError::InvalidPayload)?;
         if file_access_entry.blob_id != incoming_share.data_block_id

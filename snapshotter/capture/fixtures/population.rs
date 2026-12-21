@@ -441,17 +441,26 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
         let share_id = uuid_from_index(700);
         ctx.share_ids = vec![share_id.clone()];
 
-        db::shares::insert_incoming_share(
-            &tx,
-            share_id,
-            data_block_ids[0].clone(), // shares the first data block
-            0,                         // sender: user 0
-            1,                         // recipient: user 1
-            &[0u8; 48],                // dummy file_access
-            &[0u8; 32],                // dummy display_ephemeral_pubkey
-            &[0u8; 32],                // dummy encrypted_display_name
-        )
-        .expect("Failed to insert share");
+        // Dummy wraps addressed to user 1's actual key, as a share to them
+        // would be.
+        let user1_x25519 = keys::x25519_pubkey_from_seed(keys::USER_1_X25519_SEED);
+        let grant = |eph: u8| {
+            hopnet_crypto::Grant::from_x25519_v1(user1_x25519.as_bytes(), &[eph; 32], &[0u8; 48])
+                .expect("dummy grant")
+        };
+        let share = hopnet_drive::envelopes::ShareFilePayload {
+            id: share_id,
+            data_block_id: data_block_ids[0].clone(), // shares the first data block
+            sender_id: 0,                             // sender: user 0
+            recipient_id: 1,                          // recipient: user 1
+            file_access: BlobAccess {
+                blob_id: data_block_ids[0].clone(),
+                grant: grant(51),
+            },
+            display_name_grant: grant(52),
+            encrypted_display_name: vec![0u8; 32], // dummy sealed name
+        };
+        db::shares::insert_incoming_share(&tx, &share).expect("Failed to insert share");
 
         tx.commit().expect("Failed to commit shares");
     }

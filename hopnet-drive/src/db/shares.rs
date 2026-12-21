@@ -11,15 +11,60 @@ use r2d2::PooledConnection;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, OptionalExtension};
 
-/// Raw incoming share row from the database.
+use crate::display_name::SealedDisplayName;
+use crate::envelopes::ShareFilePayload;
+
+/// An incoming share row from the database.
 pub struct IncomingShareRow {
     pub id: CustomUUID,
     pub data_block_id: CustomUUID,
     pub sender_id: i32,
     pub recipient_id: i32,
-    pub file_access: Vec<u8>,
-    pub display_ephemeral_pubkey: Vec<u8>,
-    pub encrypted_display_name: Vec<u8>,
+    pub file_access: hopnet_storage::BlobAccess,
+    pub display_name: SealedDisplayName,
+}
+
+/// The columns [`incoming_share_from_row`] reads, in order.
+const INCOMING_SHARE_COLUMNS: &str = "id, data_block_id, sender_id, recipient_id, file_access, \
+     display_name_grant, encrypted_display_name, display_ephemeral_pubkey";
+
+/// Map a row selected with [`INCOMING_SHARE_COLUMNS`] first. A row with a
+/// display-name grant was sealed from the RFC-028 boundary on; one without
+/// carries the v0 ephemeral key.
+fn incoming_share_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IncomingShareRow> {
+    let file_access: Vec<u8> = row.get(4)?;
+    let (file_access, _) = bincode::serde::decode_from_slice::<hopnet_storage::BlobAccess, _>(
+        &file_access,
+        bincode::config::standard(),
+    )
+    .map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+    let grant: Option<hopnet_crypto::Grant> = row.get(5)?;
+    let encrypted: Vec<u8> = row.get(6)?;
+    let display_name = match grant {
+        Some(grant) => SealedDisplayName::Granted {
+            grant,
+            sealed: encrypted,
+        },
+        None => SealedDisplayName::V0 {
+            ephemeral: row.get(7)?,
+            ciphertext: encrypted,
+        },
+    };
+    Ok(IncomingShareRow {
+        id: row.get(0)?,
+        data_block_id: row.get(1)?,
+        sender_id: row.get(2)?,
+        recipient_id: row.get(3)?,
+        file_access,
+        display_name,
+    })
+}
+
+fn encode_file_access(access: &hopnet_storage::BlobAccess) -> Result<Vec<u8>, DatabaseError> {
+    bincode::serde::encode_to_vec(access, bincode::config::standard())
+        .map_err(|_| DatabaseError::ProcessingError)
 }
 
 /// Share member info for the detail view.
@@ -29,22 +74,23 @@ pub struct ShareMember {
     pub status: String,
 }
 
-#[allow(clippy::too_many_arguments)] // 8 share-payload fields; struct wrapper deferred
 pub fn insert_incoming_share(
     db_tx: &rusqlite::Transaction,
-    id: CustomUUID,
-    data_block_id: CustomUUID,
-    sender_id: i32,
-    recipient_id: i32,
-    file_access: &[u8],
-    display_ephemeral_pubkey: &[u8],
-    encrypted_display_name: &[u8],
+    share: &ShareFilePayload,
 ) -> Result<(), DatabaseError> {
     db_tx.execute(
-        "INSERT INTO incoming_shares (id, data_block_id, sender_id, recipient_id, file_access, display_ephemeral_pubkey, encrypted_display_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![id, data_block_id, sender_id, recipient_id, file_access.to_vec(), display_ephemeral_pubkey.to_vec(), encrypted_display_name.to_vec()]
+        "INSERT INTO incoming_shares (id, data_block_id, sender_id, recipient_id, file_access, display_name_grant, encrypted_display_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            share.id,
+            share.data_block_id,
+            share.sender_id,
+            share.recipient_id,
+            encode_file_access(&share.file_access)?,
+            share.display_name_grant,
+            share.encrypted_display_name
+        ]
     ).map_err(|e| {
-        tracing::error!("Failed to insert incoming_share {}: {:?}", id, e);
+        tracing::error!("Failed to insert incoming_share {}: {:?}", share.id, e);
         DatabaseError::classified(&e, DatabaseError::InsertError)
     })?;
     Ok(())
@@ -56,28 +102,19 @@ pub fn get_incoming_shares_for_user(
 ) -> Result<Vec<(IncomingShareRow, String)>, DatabaseError> {
     match db_connection {
         Ok(db_lock) => {
-            let mut stmt = db_lock.prepare(
-                "SELECT s.id, s.data_block_id, s.sender_id, s.recipient_id, s.file_access, s.display_ephemeral_pubkey, s.encrypted_display_name, u.username
-                 FROM incoming_shares s
-                 JOIN users u ON s.sender_id = u.user_id
-                 WHERE s.recipient_id = ?
-                 ORDER BY s.id"
-            ).map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
+            let mut stmt = db_lock
+                .prepare(&format!(
+                    "SELECT {INCOMING_SHARE_COLUMNS}, u.username
+                     FROM incoming_shares s
+                     JOIN users u ON s.sender_id = u.user_id
+                     WHERE s.recipient_id = ?
+                     ORDER BY s.id"
+                ))
+                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
 
             let rows = stmt
                 .query_map([recipient_id], |row| {
-                    Ok((
-                        IncomingShareRow {
-                            id: row.get(0)?,
-                            data_block_id: row.get(1)?,
-                            sender_id: row.get(2)?,
-                            recipient_id: row.get(3)?,
-                            file_access: row.get(4)?,
-                            display_ephemeral_pubkey: row.get(5)?,
-                            encrypted_display_name: row.get(6)?,
-                        },
-                        row.get::<_, String>(7)?,
-                    ))
+                    Ok((incoming_share_from_row(row)?, row.get::<_, String>(8)?))
                 })
                 .map_err(|e| DatabaseError::classified(&e, DatabaseError::ProcessingError))?;
 
@@ -108,19 +145,14 @@ pub fn get_incoming_share_by_id(
     db_tx: &rusqlite::Transaction,
     share_id: &CustomUUID,
 ) -> Result<Option<IncomingShareRow>, DatabaseError> {
-    db_tx.query_row(
-        "SELECT id, data_block_id, sender_id, recipient_id, file_access, display_ephemeral_pubkey, encrypted_display_name FROM incoming_shares WHERE id = ?",
-        params![share_id],
-        |row| Ok(IncomingShareRow {
-            id: row.get(0)?,
-            data_block_id: row.get(1)?,
-            sender_id: row.get(2)?,
-            recipient_id: row.get(3)?,
-            file_access: row.get(4)?,
-            display_ephemeral_pubkey: row.get(5)?,
-            encrypted_display_name: row.get(6)?,
-        })
-    ).optional().map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
+    db_tx
+        .query_row(
+            &format!("SELECT {INCOMING_SHARE_COLUMNS} FROM incoming_shares WHERE id = ?"),
+            params![share_id],
+            incoming_share_from_row,
+        )
+        .optional()
+        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
 pub fn delete_incoming_share(
@@ -217,22 +249,14 @@ pub fn get_incoming_shares_for_data_block_conn(
     conn: &rusqlite::Connection,
     data_block_id: &CustomUUID,
 ) -> Result<Vec<IncomingShareRow>, DatabaseError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, data_block_id, sender_id, recipient_id, file_access, display_ephemeral_pubkey, encrypted_display_name FROM incoming_shares WHERE data_block_id = ?"
-    ).map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {INCOMING_SHARE_COLUMNS} FROM incoming_shares WHERE data_block_id = ?"
+        ))
+        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
 
     let rows = stmt
-        .query_map(params![data_block_id], |row| {
-            Ok(IncomingShareRow {
-                id: row.get(0)?,
-                data_block_id: row.get(1)?,
-                sender_id: row.get(2)?,
-                recipient_id: row.get(3)?,
-                file_access: row.get(4)?,
-                display_ephemeral_pubkey: row.get(5)?,
-                encrypted_display_name: row.get(6)?,
-            })
-        })
+        .query_map(params![data_block_id], incoming_share_from_row)
         .map_err(|e| DatabaseError::classified(&e, DatabaseError::ProcessingError))?;
 
     rows.collect::<Result<Vec<_>, _>>()
@@ -269,17 +293,21 @@ pub fn update_shares_data_block(
     Ok(())
 }
 
-/// Update a single incoming_share's data_block_id and file_access blob.
+/// Update a single incoming_share's data_block_id and file access.
 pub fn update_incoming_share_data_block(
     db_tx: &rusqlite::Transaction,
     share_id: &CustomUUID,
     new_data_block_id: &CustomUUID,
-    new_file_access_blob: &[u8],
+    new_file_access: &hopnet_storage::BlobAccess,
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
             "UPDATE incoming_shares SET data_block_id = ?, file_access = ? WHERE id = ?",
-            params![new_data_block_id, new_file_access_blob.to_vec(), share_id],
+            params![
+                new_data_block_id,
+                encode_file_access(new_file_access)?,
+                share_id
+            ],
         )
         .map_err(|e| {
             tracing::error!(
