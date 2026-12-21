@@ -650,11 +650,14 @@ binary is the unit of truth, and its envelope is its certificate.
       vol:/data` on `releaseImage-x86_64` seeded `profile` →
       `staged/v<version>`, was healthy at the first check, and a stop
       (143, recorded, not an abort) and start kept the volume's
-      layout. Verified: every scenario that restarted nodes itself passes
-      under the policy (`regenesis-restart`, `straggler-rejoin`,
-      `diverged-node-rebuild`, `regenesis-awaiting-upgrade`,
-      `restart-persistence`) or with the opt-out
-      (`regenesis-nix-activation`, `regenesis-rollback`).)*
+      layout. Verified under the policy: `regenesis-restart`,
+      `straggler-rejoin`, `diverged-node-rebuild`,
+      `regenesis-awaiting-upgrade`, `restart-persistence`, and the
+      release gate `release-crossing` (a mesh born on v2026.10.13);
+      with the opt-out: `regenesis-nix-activation`,
+      `regenesis-rollback`. `releaseImage-aarch64` builds, and its
+      binary boots and answers `hopnet health` under qemu-user; it
+      has not run on aarch64 hardware.)*
 - [x] S8 — orchestrator scenarios: a crossing through `linux-artifact`
       (stage from a local feed → decide → seal → flip + exit 75 →
       restart → cross); a broken release (the staged binary panics at
@@ -685,8 +688,11 @@ binary is the unit of truth, and its envelope is its certificate.
       on `releaseImage-x86_64` it seeds and runs this version, on
       `releaseImage-x86_64-next` the launcher logs the seed held by
       seed-guard (a line added for this, useful to any operator) and the
-      node keeps deciding with the mesh. All three pass with a clean
-      divergence check.)*
+      node keeps deciding with the mesh. `launcher-nas-join`: a fresh
+      `releaseImage` container joins a running mesh from an empty
+      volume, `hopnet health` answers inside it, and it crosses the
+      same upgrade with the other three: S9 without the hardware. All
+      four pass with a clean divergence check.)*
 - [ ] S9 — real hardware: a Synology joins a mesh from `releaseImage`
       through Container Manager, and crosses one real release unattended.
 

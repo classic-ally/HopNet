@@ -858,7 +858,7 @@ Cross-platform desktop application providing file management and network adminis
       a multi-arch `git.bentley.sh/hopnet/hopnet` by the publish script;
       `dockerImage` runs the launcher too, and orchestrator containers run
       under `unless-stopped`, scenarios reading exits from runtime events.
-      S8 shipped 2026-12-22: `launcher-crossing`,
+      S8 shipped 2026-12-22: `launcher-crossing`, `launcher-nas-join`,
       `launcher-broken-release` and `launcher-seed-held` drive a real
       version-bumped static build through a local feed. S9 (a Synology)
       not started.

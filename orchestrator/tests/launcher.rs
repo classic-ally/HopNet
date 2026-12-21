@@ -7,6 +7,9 @@
 //!   it, each node flips its profile and exits 75, the restart policy
 //!   brings it back, and the launcher runs the new bytes into epoch 2;
 //!   no version override anywhere.
+//! - `launcher-nas-join`: a fresh `releaseImage` container joins a running
+//!   mesh from an empty volume, as a NAS would, answers `hopnet health`,
+//!   then crosses the same upgrade with it.
 //! - `launcher-broken-release`: the same boundary with a release that
 //!   dies at boot; three aborts and the launcher refuses it, runs the
 //!   previous generation, which parks; a rollback brings the mesh back.
@@ -17,7 +20,7 @@
 //! Before running:
 //! - the feed: `scripts/build-orch-feed.sh` (served from
 //!   `HOPNET_ORCH_FEED_DIR`, default `dist/orch-feed`)
-//! - the release images, for `launcher-seed-held`:
+//! - the release images, for `launcher-nas-join` and `launcher-seed-held`:
 //!   `podman load -i $(nix build --print-out-paths .#releaseImage-x86_64)`
 //!   and the same for `.#releaseImage-x86_64-next`
 
@@ -30,8 +33,9 @@ use std::time::{Duration, Instant};
 use crate::naming;
 use crate::tests::files::upload_file;
 use crate::tests::regenesis::{
-    attest_and_freeze, decided_height, event_mark, get_json, post_json, reauth_node,
-    recreate_node_with_env, regenesis_status, wait_for_convergence, wait_for_exit_code,
+    attest_and_freeze, decided_height, event_mark, find_container_id, get_json, post_json,
+    reauth_node, recreate_node_with_env, regenesis_status, wait_for_convergence,
+    wait_for_exit_code,
 };
 use crate::tests::version_enforcement::container_logs;
 use crate::tests::{Check, NodeInfo, TestResult, TestScenario, print_and_add_check};
@@ -44,6 +48,7 @@ pub(crate) const NEXT_VERSION: &str = "2026.12.99";
 const RELEASE_LAUNCH_ROOT: &str = "/root/.local/share/hopnet/.launch-release";
 
 pub struct LauncherCrossing;
+pub struct LauncherNasJoin;
 pub struct LauncherBrokenRelease;
 pub struct LauncherSeedHeld;
 
@@ -189,6 +194,74 @@ async fn stage_and_seal(
     Ok(Some((since, tip)))
 }
 
+/// Cross into the feed's release with every listed node, and check they all
+/// run its real bytes in epoch 2 and keep deciding.
+async fn cross_to_next(
+    result: &mut TestResult,
+    docker: &Docker,
+    mesh_id: u32,
+    nodes: &[NodeInfo],
+) -> Result<()> {
+    let Some((since, tip)) = stage_and_seal(result, docker, mesh_id, nodes).await? else {
+        return Ok(());
+    };
+    let Some(fresh) = exits_and_returns(result, docker, mesh_id, nodes, &since).await? else {
+        return Ok(());
+    };
+
+    // The new bytes, not an override: the version is the binary's own.
+    let mut seen = Vec::new();
+    for node in &fresh {
+        let v = regenesis_status(node).await?;
+        seen.push((
+            v["epoch"].as_str().unwrap_or("?").to_string(),
+            v["running_version"].as_str().unwrap_or("?").to_string(),
+        ));
+    }
+    print_and_add_check(
+        result,
+        Check {
+            name: format!("Every node runs v{NEXT_VERSION} in epoch 2"),
+            passed: seen
+                .iter()
+                .all(|(epoch, version)| epoch == "2" && version == NEXT_VERSION),
+            detail: Some(format!("(epoch, running): {seen:?}")),
+        },
+    );
+
+    let mut launched = true;
+    for node in &fresh {
+        let logs = container_logs(docker, mesh_id, node.node_id).await?;
+        launched &= logs.contains(&format!("hopnet launch: running v{NEXT_VERSION}"));
+    }
+    print_and_add_check(
+        result,
+        Check {
+            name: "The launcher ran the flipped profile on every node".to_string(),
+            passed: launched,
+            detail: None,
+        },
+    );
+
+    upload_file(
+        &fresh[0],
+        "/",
+        "after-the-launcher.txt",
+        b"decided by the next release".to_vec(),
+    )
+    .await?;
+    let (progressed, heights) = wait_for_convergence(&fresh, tip, 120).await;
+    print_and_add_check(
+        result,
+        Check {
+            name: "The crossed mesh decides past the seal".to_string(),
+            passed: progressed,
+            detail: Some(format!("heights: {heights:?}, tip before the seal: {tip}")),
+        },
+    );
+    Ok(())
+}
+
 impl TestScenario for LauncherCrossing {
     fn name(&self) -> &'static str {
         "launcher-crossing"
@@ -204,64 +277,119 @@ impl TestScenario for LauncherCrossing {
         let docker = crate::sys::connect()?;
         println!("\nRunning launcher-crossing checks:");
 
-        let Some((since, tip)) = stage_and_seal(&mut result, &docker, mesh_id, nodes).await? else {
-            return Ok(result);
-        };
-        let Some(fresh) = exits_and_returns(&mut result, &docker, mesh_id, nodes, &since).await?
-        else {
-            return Ok(result);
-        };
+        cross_to_next(&mut result, &docker, mesh_id, nodes).await?;
+        Ok(result)
+    }
+}
 
-        // The new bytes, not an override: the version is the binary's own.
-        let mut seen = Vec::new();
-        for node in &fresh {
-            let v = regenesis_status(node).await?;
-            seen.push((
-                v["epoch"].as_str().unwrap_or("?").to_string(),
-                v["running_version"].as_str().unwrap_or("?").to_string(),
-            ));
-        }
-        print_and_add_check(
-            &mut result,
-            Check {
-                name: format!("Every node runs v{NEXT_VERSION} in epoch 2"),
-                passed: seen
-                    .iter()
-                    .all(|(epoch, version)| epoch == "2" && version == NEXT_VERSION),
-                detail: Some(format!("(epoch, running): {seen:?}")),
+/// Run a command in the container without a shell (`releaseImage` has
+/// none), returning (exit code, output).
+async fn exec_plain(docker: &Docker, container: &str, cmd: &[&str]) -> Result<(i64, String)> {
+    use bollard::exec::{CreateExecOptions, StartExecResults};
+    use tokio_stream::StreamExt;
+    let exec = docker
+        .create_exec(
+            container,
+            CreateExecOptions {
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                cmd: Some(cmd.iter().map(|c| c.to_string()).collect::<Vec<_>>()),
+                ..Default::default()
             },
-        );
-
-        let mut launched = true;
-        for node in &fresh {
-            let logs = container_logs(&docker, mesh_id, node.node_id).await?;
-            launched &= logs.contains(&format!("hopnet launch: running v{NEXT_VERSION}"));
-        }
-        print_and_add_check(
-            &mut result,
-            Check {
-                name: "The launcher ran the flipped profile on every node".to_string(),
-                passed: launched,
-                detail: None,
-            },
-        );
-
-        upload_file(
-            &fresh[0],
-            "/",
-            "after-the-launcher.txt",
-            b"decided by the next release".to_vec(),
         )
         .await?;
-        let (progressed, heights) = wait_for_convergence(&fresh, tip, 120).await;
+    let mut collected = String::new();
+    if let StartExecResults::Attached { mut output, .. } = docker.start_exec(&exec.id, None).await?
+    {
+        while let Some(chunk) = output.next().await {
+            collected.push_str(&chunk?.to_string());
+        }
+    }
+    let inspect = docker.inspect_exec(&exec.id).await?;
+    Ok((inspect.exit_code.unwrap_or(-1), collected))
+}
+
+impl TestScenario for LauncherNasJoin {
+    fn name(&self) -> &'static str {
+        "launcher-nas-join"
+    }
+
+    fn description(&self) -> &'static str {
+        "A fresh releaseImage container joins a mesh as a NAS would, then crosses an upgrade with it (RFC-029)"
+    }
+
+    async fn run(&self, mesh_id: u32, nodes: &[NodeInfo], _flags: &[String]) -> Result<TestResult> {
+        let mut result = TestResult::new();
+        anyhow::ensure!(nodes.len() == 3, "launcher-nas-join expects a 3-node mesh");
+        let docker = crate::sys::connect()?;
+        println!("\nRunning launcher-nas-join checks:");
+        let current = env!("CARGO_PKG_VERSION");
+
+        // The join ceremony, on the operator image: an empty volume, the
+        // mesh code, registration. The binding is dropped straight after,
+        // since the feed container needs dockerImage's busybox.
+        let runtime = crate::sys::detect_runtime(&docker).await?;
+        let previous = std::env::var("HOPNET_ORCH_IMAGE").ok();
+        unsafe { std::env::set_var("HOPNET_ORCH_IMAGE", format!("hopnet:{current}")) };
+        let added = crate::add_nodes_to_mesh(&docker, mesh_id, 1, runtime).await;
+        match previous {
+            Some(image) => unsafe { std::env::set_var("HOPNET_ORCH_IMAGE", image) },
+            None => unsafe { std::env::remove_var("HOPNET_ORCH_IMAGE") },
+        }
+        added?;
+        let nas = reauth_node(
+            &docker,
+            mesh_id,
+            &NodeInfo {
+                node_id: nodes.len() as u32,
+                ip_address: String::new(),
+                port: 0,
+                jwt_token: String::new(),
+            },
+        )
+        .await?;
+        let nas_id = nas.node_id;
+        let container = find_container_id(&docker, mesh_id, nas_id).await?;
+
+        let (health, said) = exec_plain(&docker, &container, &["/bin/hopnet", "health"]).await?;
+        let logs = container_logs(&docker, mesh_id, nas_id).await?;
+        let launched = logs.contains(&format!("hopnet launch: running v{current}"));
         print_and_add_check(
             &mut result,
             Check {
-                name: "The crossed mesh decides past the seal".to_string(),
-                passed: progressed,
-                detail: Some(format!("heights: {heights:?}, tip before the seal: {tip}")),
+                name: "The image seeds its volume, runs the node, and is healthy".to_string(),
+                passed: launched && health == 0,
+                detail: Some(format!(
+                    "launched: {launched}, health exit {health}: {}",
+                    said.trim()
+                )),
             },
         );
+
+        let mut all = nodes.to_vec();
+        all.push(nas);
+        let tip = decided_height(&all[0]).await.unwrap_or(0);
+        upload_file(
+            &all[0],
+            "/",
+            "after-the-join.txt",
+            b"seen by the NAS".to_vec(),
+        )
+        .await?;
+        let (synced, heights) = wait_for_convergence(&all, tip, 120).await;
+        print_and_add_check(
+            &mut result,
+            Check {
+                name: "The joined node follows the mesh".to_string(),
+                passed: synced,
+                detail: Some(format!("heights: {heights:?}")),
+            },
+        );
+        if !synced {
+            return Ok(result);
+        }
+
+        cross_to_next(&mut result, &docker, mesh_id, &all).await?;
         Ok(result)
     }
 }

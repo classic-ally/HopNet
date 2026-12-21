@@ -295,7 +295,7 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
         // provider stages from the scenario's feed container (`feed`, on
         // the mesh network), and the restart policy and the launcher do
         // the rest. No staged or version override.
-        "launcher-crossing" => vec![
+        "launcher-crossing" | "launcher-nas-join" => vec![
             (
                 "HOPNET_GENESIS_CONSENSUS_POLICY",
                 "probe_base=2;grace=1;s_full=6;p_prove=6",
@@ -401,6 +401,7 @@ pub fn preferred_auto_nodes(test_name: &str) -> Option<u32> {
         | "release-crossing"
         | "lifecycle-cutover-drain"
         | "launcher-crossing"
+        | "launcher-nas-join"
         | "launcher-broken-release"
         | "launcher-seed-held" => Some(3),
         _ => None,
@@ -568,6 +569,7 @@ pub async fn run_test_by_name(
         }
         "regenesis-cutover" => regenesis::RegenesisCutover.run(mesh_id, nodes, flags).await,
         "launcher-crossing" => launcher::LauncherCrossing.run(mesh_id, nodes, flags).await,
+        "launcher-nas-join" => launcher::LauncherNasJoin.run(mesh_id, nodes, flags).await,
         "launcher-broken-release" => {
             launcher::LauncherBrokenRelease
                 .run(mesh_id, nodes, flags)
@@ -789,6 +791,7 @@ pub fn list_test_names() -> Vec<&'static str> {
         "regenesis-cutover",
         "lifecycle-cutover-drain",
         "launcher-crossing",
+        "launcher-nas-join",
         "launcher-broken-release",
         "launcher-seed-held",
         "mesh-growth",
