@@ -147,16 +147,22 @@ for `linux-artifact`, and moves the nix class onto the core; the
 release-signing RFC fills their signature slots.
 
 - **The core manifest**
-  - asset `hopnet-release-v<version>.json`, written at tag time, before
-    any build
+  - asset `hopnet-release-v<version>.json`, written once the tag is
+    pushed; a function of the tag alone, so whoever writes it writes the
+    same bytes
   - `format: 1`, `version` (CalVer), `version_code`, `rev` (the full
-    commit the tag pointed at when CI ran), `narHash` (the tagged tree)
+    commit the forge's tag points at), `narHash` (the tagged tree, as
+    nix's git fetcher hashes it: the same over `git+file` and
+    `git+https`)
   - names no artifacts: it is complete the moment the tag exists
   - its envelope: `hopnet-release-v<version>.json.sig`, `{ format,
     manifest_sha256, signatures: [Sig] }`
 - **One envelope per asset**
   - `<asset>.sig` beside each artifact: `{ format, manifest_sha256,
     asset_sha256, size, signatures: [Sig] }`
+  - digests are lowercase hex; each `Sig` is the base64 of RFC-028's
+    canonical encoding (`suite u16 BE ‖ bytes`), so the signing RFC fills
+    the slot without a format bump
   - each class's job attaches its own assets and envelopes when its build
     is done; no class waits for another
   - class and target come from the asset name, by the existing naming
@@ -407,23 +413,26 @@ binary is the unit of truth, and its envelope is its certificate.
     version (the foreign architecture under qemu user emulation): the
     honest-bytes rule starts at the tag, as in RFC-026 S1
   - `scripts/build-static.sh` is the one entry point, run on a laptop
-    while CI capacity is short; the `linux` job below calls the same
-    script
-- **One workflow, three independent jobs** (`release.yml` replaces
-  `release-macos.yml`)
-  - `manifest` (x86_64 runner, seconds): computes `narHash` for the
-    tagged `rev`, creates the Forgejo release, uploads the core manifest
-    and its envelope
-  - `linux` (x86_64 runner): both static binaries, their envelopes, then
-    `releaseImage` for both targets as one multi-arch index, pushed to
-    the Forgejo registry
-  - `macos` (macbook runner): today's build, sign, and notarize, then the
-    zip, its envelope, and the `.sha256` sidecar for nodes that don't yet
-    read envelopes
-  - `linux` and `macos` need `manifest` only, to read its hash; neither
-    waits for the other
+    while CI capacity is short; the Linux publisher below calls it
+- **Two independent publishers per tag**
+  - Linux, on a laptop while CI capacity is short:
+    `scripts/publish-release-linux.sh v<version> --upload`, from a
+    throwaway worktree at the tag. It builds both static binaries,
+    computes `narHash` (`builtins.fetchTree` over the tagged `rev`), and
+    writes and verifies the core manifest and every envelope with the
+    tag's own `hopnet-release`, the producer that shares the verifier's
+    types. It then attaches them through `fj`, creating the release if
+    the macOS job hasn't yet. A rerun keeps an attached asset only if
+    its bytes match. `releaseImage` joins it in S7
+  - macOS (macbook runner): `release-macos.yml` unchanged, with the zip
+    and its `.sha256` sidecar; the zip's envelope arrives with the
+    signing RFC, which moves macOS onto envelopes
+  - neither waits for the other; the core manifest is a function of the
+    tag, so the Linux step needs nothing from the macOS job
   - envelopes are uploaded after their asset: an envelope's presence
     means its asset is complete
+  - when CI capacity returns, a `release.yml` job runs the same script;
+    nothing else changes
 - **The release gate is unchanged, and now covers this path**
   - the cross-release orchestrator test stays REQUIRED before a tag; its
     image now boots through `hopnet launch`, so the gate crosses the
@@ -498,12 +507,28 @@ binary is the unit of truth, and its envelope is its certificate.
       Verified from an x86_64 host: both build cold in about 7 minutes
       (x86_64 static-pie, 46 MiB; aarch64 static, 40 MiB), both checks
       pass, and the x86_64 binary boots and serves its TLS listener.)*
-- [ ] S3 — the manifest and envelopes: types and the shared verifier in
+- [x] S3 — the manifest and envelopes: types and the shared verifier in
       `hopnet_common::release_feed` (core, envelope, both signed
-      messages, `SigPolicy::Unsigned`); `release.yml` with its three
-      jobs. Ships at least one release before any consumer, so the first
-      consuming release finds assets on its predecessor (RFC-026 S2's
-      zero-asset lesson).
+      messages, `SigPolicy::Unsigned`); the Linux publisher. Ships at
+      least one release before any consumer, so the first consuming
+      release finds assets on its predecessor (RFC-026 S2's zero-asset
+      lesson).
+      *(As built, 2026-12-20: `release_feed::manifest` holds the types,
+      deterministic serialization, the signed messages, `verify_core`,
+      `verify_asset_envelope`, and `AssetCheck`, which refuses the first
+      streamed byte past `size` and then checks the digest (S5's download
+      uses it). The `hopnet-release` bin in `hopnet-common` (`assemble`,
+      `verify`) is the producer, so it can't drift from the verifier.
+      `scripts/publish-release-linux.sh` replaces the planned
+      `release.yml`, since CI capacity is short. The macOS zip's
+      envelope moved to the signing RFC. Verified: 12 unit tests;
+      `narHash` from `builtins.fetchTree` over `git+file` equals nix's
+      over `git+https` for v2026.10.15; a full dry run of the script
+      against a throwaway origin whose tag points at this branch (both
+      binaries, manifest, envelopes, verify: 17 minutes with a cold
+      deps build); a one-byte tamper is refused. `--upload` is untested
+      until the first release after this lands, which is also the one
+      that discharges the before-any-consumer rule.)*
 - [ ] S4 — nix onto the core: stage `?rev=` with the core's `narHash`;
       the upgrade VM test crosses through it.
 - [ ] S5 — the `linux-artifact` provider: staging, `report()`, retention,

@@ -68,6 +68,7 @@ A `v*` tag builds on the macbook runner and every node auto-stages it; every rel
 3. Any snapshot section `format_version` bump needs its frozen predecessor spec and a `resolve_import_plan` arm, even when only the version changes (node-local tables and indexes included).
 
 After tagging:
+- Publish the Linux assets (RFC-029 S3): `scripts/publish-release-linux.sh v<new> --upload` on any Linux machine with Nix and a signed-in `fj`. It attaches the core manifest, both static musl binaries, and their envelopes; drop `--upload` for a dry run into `dist/release/`. Not in CI yet (capacity), so it is a manual step.
 - Bump `PREVIOUS_RELEASE` in `orchestrator/tests/regenesis.rs` to the new tag.
 - Refresh `src/regenesis/fixtures/previous-release-join/` from a worktree at the new tag (`cargo test --lib regenerate_previous_release_join_fixture -- --ignored`, README beside the files) and commit it to master.
 
