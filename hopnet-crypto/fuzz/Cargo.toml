@@ -1,0 +1,38 @@
+[package]
+name = "hopnet-crypto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+# cargo-fuzz targets for hopnet-crypto's decoders. Needs a nightly toolchain;
+# see README.md. Its own workspace, so the root build never sees libfuzzer.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hopnet-crypto = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "grant"
+path = "fuzz_targets/grant.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "public_key"
+path = "fuzz_targets/public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sig"
+path = "fuzz_targets/sig.rs"
+test = false
+doc = false
+bench = false

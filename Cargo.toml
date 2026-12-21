@@ -1,5 +1,7 @@
 [workspace]
-members = [".", "common", "hopnet-comms", "hopnet-consensus", "hopnet-storage", "hopnet-projection", "hopnet-drive", "hopnet-mount", "hopnet-photos", "hopnet-photos-core", "hopnet-takeout", "crates/ingress-cli", "crates/ingress-core", "crates/ingress-ffi", "crates/ingress-publisher"]
+members = [".", "common", "hopnet-comms", "hopnet-consensus", "hopnet-storage", "hopnet-projection", "hopnet-drive", "hopnet-mount", "hopnet-photos", "hopnet-photos-core", "hopnet-takeout", "hopnet-crypto", "crates/ingress-cli", "crates/ingress-core", "crates/ingress-ffi", "crates/ingress-publisher"]
+# cargo-fuzz targets: their own workspace, built on nightly by hand.
+exclude = ["hopnet-crypto/fuzz"]
 
 [workspace.package]
 # CalVer YYYY.M.N (RFC-019 S3): year.month.counter-within-month. This is
@@ -138,6 +140,9 @@ tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_mall
 opt-level = 1
 
 [dev-dependencies]
+# RFC-028 Phase 1a: the old crypto against hopnet-crypto, byte for byte
+# (goes with the old code in Phase 1b).
+hopnet-crypto = { path = "hopnet-crypto" }
 # oneshot router tests (RFC-023 client_compat registry test)
 tower = { version = "0.5.2", features = ["util"] }
 
