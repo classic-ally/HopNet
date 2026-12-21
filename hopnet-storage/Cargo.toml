@@ -11,7 +11,7 @@ hopnet-common = { path = "../common", features = ["database"] }
 # Comms vocabulary only (Rpc trait + PeerRef) - never the iroh transport.
 hopnet-comms = { path = "../hopnet-comms" }
 # Every key, wrap and the fragment cipher (RFC-028).
-hopnet-crypto = { path = "../hopnet-crypto" }
+hopnet-crypto = { path = "../hopnet-crypto", features = ["sql"] }
 
 # Content hashes (fragments, placement); never keyed (RFC-028 tripwire).
 blake3 = "1.8.2"

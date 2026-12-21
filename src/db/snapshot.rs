@@ -179,6 +179,19 @@ pub fn resolve_import_plan(headers: &[(String, u32)]) -> Result<ImportPlan, Stri
                 plan.targets.insert("consensus", 2);
             }
             "storage"
+                if *fv == hopnet_storage::store::PRE_GRANT_SNAPSHOT_SECTION.format_version =>
+            {
+                // Wrap reshape (storage step 0008, RFC-028 Phase 2): the
+                // covered tables are the same, their wrap columns are not,
+                // so storage@7 imports and verifies with the frozen v7
+                // spec at ordinal 7, then step 0008 turns its raw X25519
+                // wraps into grants.
+                plan.specs
+                    .push(&hopnet_storage::store::PRE_GRANT_SNAPSHOT_SECTION);
+                plan.expected.insert(name.clone(), *fv);
+                plan.targets.insert("storage", *fv);
+            }
+            "storage"
                 if *fv
                     == hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION
                         .format_version =>
@@ -392,9 +405,6 @@ pub(crate) mod tests {
              INSERT INTO decided_blocks VALUES (2, X'02', 0, X'B1');
              INSERT INTO data_blocks (id, modified_at, file_hash, fragment_count, added_bytes, placement_height, file_size)
                  VALUES ('blob1', '2026-01-01T00:00:00Z', X'99', 30, 1, 5, 1000);
-             INSERT INTO blob_access VALUES ('blob1', X'BB02', X'E1', X'77');
-             INSERT INTO mesh_key VALUES (1, X'AB', 1);
-             INSERT INTO mesh_key_access VALUES (X'BB02', X'E2', X'78');
              INSERT INTO fragment_hashes VALUES ('blob1', 0, 0, 'f1', X'F1', 0, 1);
              INSERT INTO fragment_inventory (fragment_hash, node_id, self_verified_height)
                  VALUES (X'F1', 1, 42);
@@ -443,6 +453,62 @@ pub(crate) mod tests {
         if has_transitions {
             conn.execute_batch("INSERT INTO storage_view_transitions VALUES (3, X'A1');")
                 .unwrap();
+        }
+        seed_wraps(conn);
+    }
+
+    /// The seed's key wraps: user 1's wrap of blob1, the mesh key, and
+    /// user 1's grant of it. Raw X25519 rows before storage step 0008
+    /// (real lengths, so an older-shape artifact's build runs the step for
+    /// real), the same wraps as grants from it.
+    fn seed_wraps(conn: &rusqlite::Connection) {
+        let has_grants: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('blob_access')
+                                WHERE name = 'recipient_key_id')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (user, mesh) = ([0xBB; 32], [0xAB; 32]);
+        let blob = ([0xE1; 32], [0x77; 48]);
+        let mesh_wrap = ([0xE2; 32], [0x78; 48]);
+        if has_grants {
+            let grant = |(eph, wrapped): ([u8; 32], [u8; 48])| {
+                hopnet_crypto::Grant::from_x25519_v1(&user, &eph, &wrapped).unwrap()
+            };
+            let (blob, mesh_wrap) = (grant(blob), grant(mesh_wrap));
+            conn.execute(
+                "INSERT INTO blob_access VALUES ('blob1', ?1, ?2)",
+                rusqlite::params![blob.recipient(), blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mesh_key VALUES (1, ?1, 1)",
+                rusqlite::params![hopnet_crypto::PublicKeyBundle::x25519_v1(mesh)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mesh_key_access VALUES (?1, ?2)",
+                rusqlite::params![mesh_wrap.recipient(), mesh_wrap],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO blob_access VALUES ('blob1', ?1, ?2, ?3)",
+                rusqlite::params![user, blob.0, blob.1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mesh_key VALUES (1, ?1, 1)",
+                rusqlite::params![mesh],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mesh_key_access VALUES (?1, ?2, ?3)",
+                rusqlite::params![user, mesh_wrap.0, mesh_wrap.1],
+            )
+            .unwrap();
         }
     }
 
@@ -558,7 +624,7 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "a012279f09287bedf9e1ddf5ca93d3c4b7c0ae5bed13186dfe47d96af361ebb7";
+    const EMPTY_TOP_HASH: &str = "e47d409ff3aeb92003e62b2989b4e9759661847b2e6d9bc2319bd808baa04789";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
@@ -577,7 +643,7 @@ pub(crate) mod tests {
             // the covered set and data_blocks gained a column. v3 (S5):
             // fragment_inventory gained the disk-truth columns.
             "storage",
-            "d5d5b04644d1f1e0b0c7d4de794219c1f7a7efcfc33dd5f9f03084fce1fa4e15",
+            "4c088a258673271ce3e8a72a64a06b5241b6afd000d82f5df357831b64547b85",
         ),
         (
             "drive",
@@ -613,9 +679,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "c747133fe9539800596190b2d3a481273f93b11a1dc3837d96df70b384f038a5";
+        "14ef21e8e6de6b58b24e18cb31a0708385113960f805628c0b23531b74e58b71";
     const SEEDED_ARTIFACT_HASH: &str =
-        "41eec9cec96d8dbcdf7d147815ffc9a98d0aa536a7a716c6d131871b4a9a64bb";
+        "f84fab43b8cc44451168cd3ed463f1a78dc80368a430d943ae3755f7f06cb2f4";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -623,7 +689,10 @@ pub(crate) mod tests {
     // RFC-STORAGE-003 S1: the desired_placement_height column on blob1
     // and the one-row storage_view_transitions table (see the seed);
     // + 55 at S5: the three disk-truth columns on the one inventory row.
-    const SEEDED_ARTIFACT_LEN: usize = 5357;
+    // + 243 at RFC-028 Phase 2: the seed's wraps became real-length
+    // grants keyed by key id (blob and mesh-key access) and a bundle mesh
+    // key, in place of the old placeholder bytes.
+    const SEEDED_ARTIFACT_LEN: usize = 5600;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently

@@ -1063,8 +1063,8 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             return Err(DatabaseError::AuthorizationError);
         }
         // The recipient pubkey comes from consensus state, never the wire.
-        let target_pubkey =
-            libraries::user_x25519_pubkey(db_tx, target)?.ok_or(DatabaseError::InvalidPayload)?;
+        let target_key =
+            libraries::user_key_id(db_tx, target)?.ok_or(DatabaseError::InvalidPayload)?;
 
         for grant in &payload.entries {
             // Live photos of THIS library only — tombstoned photos are
@@ -1079,7 +1079,7 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             if !libraries::block_in_library(db_tx, &grant.data_block_id, &payload.library_id)? {
                 return Err(DatabaseError::ValidationError);
             }
-            libraries::insert_blob_access_grant(db_tx, grant, &target_pubkey)?;
+            libraries::insert_blob_access_grant(db_tx, grant, &target_key)?;
         }
         // Late-grant signal: an already-accepted member re-backfills the
         // library on this height bump. NO photo_changes writes — a grant
@@ -1127,14 +1127,14 @@ impl TransactionHandler for LibraryAccessRevokeHandler {
         {
             return Err(DatabaseError::AuthorizationError);
         }
-        let target_pubkey =
-            libraries::user_x25519_pubkey(db_tx, target)?.ok_or(DatabaseError::InvalidPayload)?;
+        let target_key =
+            libraries::user_key_id(db_tx, target)?.ok_or(DatabaseError::InvalidPayload)?;
 
         for photo_id in &payload.photo_ids {
             libraries::delete_metadata_access(db_tx, photo_id, target)?;
         }
         for block_id in &payload.data_block_ids {
-            libraries::delete_blob_access(db_tx, block_id, &target_pubkey)?;
+            libraries::delete_blob_access(db_tx, block_id, &target_key)?;
         }
         Ok(())
     }
@@ -3511,6 +3511,7 @@ mod tests {
     // view change.
     // Should not: grant to a stranger, grant a tombstoned photo, grant a
     // photo or block from another library, or accept an empty batch.
+    // Should not: install a blob wrap sealed to anyone but the target.
     // Impact: the grant handler is the write gate for pre-staged invitee
     // access — these rejections are what keeps 'access rows exist early'
     // from ever meaning 'access leaked early'.
@@ -3532,7 +3533,8 @@ mod tests {
         );
         apply(&conn, &PhotoAddHandler, "photo_add", &add, Some(1));
 
-        let grant = |target: i32, photo: &CustomUUID, block: &CustomUUID| {
+        // Fixture user n holds the key [n; 32].
+        let grant_to = |target: i32, sealed_to: u8, photo: &CustomUUID, block: &CustomUUID| {
             enc(&LibraryAccessGrantPayload {
                 library_id: lib.clone(),
                 user_id: target,
@@ -3543,13 +3545,31 @@ mod tests {
                 }],
                 blob_wraps: vec![LibraryBlobGrant {
                     data_block_id: block.clone(),
-                    ephemeral_pubkey: [0x99; 32],
-                    wrapped_key: vec![0xAA; 48],
+                    grant: hopnet_crypto::Grant::from_x25519_v1(
+                        &[sealed_to; 32],
+                        &[0x99; 32],
+                        &[0xAA; 48],
+                    )
+                    .unwrap(),
                 }],
                 operation_id: CustomUUID::retention_cutoff(0x703),
             })
         };
+        let grant = |target: i32, photo: &CustomUUID, block: &CustomUUID| {
+            grant_to(target, target as u8, photo, block)
+        };
 
+        // A blob wrap sealed to someone other than the target rejected.
+        assert!(matches!(
+            validate(
+                &conn,
+                &LibraryAccessGrantHandler,
+                "library_access_grant",
+                &grant_to(2, 3, &photo_id, &blob_id),
+                Some(1)
+            ),
+            Err(DatabaseError::InvalidPayload)
+        ));
         // Stranger target rejected.
         assert!(matches!(
             validate(

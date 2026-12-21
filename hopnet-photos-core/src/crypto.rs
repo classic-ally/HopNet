@@ -91,17 +91,16 @@ pub fn rewrap_blob_key(
     reader: &dyn Custody,
     to: &PublicKeyBundle,
 ) -> Result<BlobAccess, PhotosCoreError> {
-    let sealed = reader.rewrap(
-        &own_access.grant()?,
+    let grant = reader.rewrap(
+        &own_access.grant,
         &WrapDomain::BLOB,
         own_access.blob_id.as_bytes(),
         to,
     )?;
-    Ok(BlobAccess::from_grant(
-        own_access.blob_id.clone(),
-        to,
-        &sealed,
-    )?)
+    Ok(BlobAccess {
+        blob_id: own_access.blob_id.clone(),
+        grant,
+    })
 }
 
 /// Seal a shared library's key to a member.
@@ -188,11 +187,8 @@ mod tests {
             wrap_blob_key_for_recipients(&blob_id, &[owner.kem_key(), member.kem_key()], &key)
                 .unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r.wrapped_key.len() == 48));
-        assert_eq!(
-            Some(&rows[1].recipient_pubkey),
-            member.kem_key().as_legacy_bytes()
-        );
+        assert_eq!(rows[0].recipient(), owner.kem_key().key_id());
+        assert_eq!(rows[1].recipient(), member.kem_key().key_id());
 
         let third = reader(3);
         let moved = rewrap_blob_key(&rows[0], &owner, &third.kem_key()).unwrap();

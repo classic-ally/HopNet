@@ -1,10 +1,9 @@
 //! Blob key grants: `blob_access` rows over hopnet-crypto (RFC-028).
 //!
 //! The fragment cipher, the keyed integrity hash and every wrap live in
-//! hopnet-crypto; this module only converts between the replicated row
-//! format and its in-memory [`Grant`]. Rows keep today's bytes
-//! (`recipient_pubkey`, `ephemeral_pubkey`, 48-byte `wrapped_key`): the
-//! suite-tagged encoding is Phase 2's format boundary.
+//! hopnet-crypto; this module seals and opens the replicated rows, each a
+//! suite-tagged [`hopnet_crypto::Grant`] addressed by the recipient's key
+//! id (RFC-028 Phase 2).
 //!
 //! FORMAT-FROZEN: the golden vectors at the bottom pin the fragment
 //! ciphertext every stored fragment was written in. Do not update them to
@@ -12,60 +11,7 @@
 
 use crate::error::StorageError;
 use crate::types::{BlobAccess, BlobId};
-use hopnet_crypto::{CryptoError, Custody, Grant, PublicKeyBundle, SymKey, WrapDomain};
-
-impl BlobAccess {
-    /// The row as a grant.
-    pub fn grant(&self) -> Result<Grant, CryptoError> {
-        Grant::from_x25519_v1(
-            &self.recipient_pubkey,
-            &self.ephemeral_pubkey,
-            &self.wrapped_key,
-        )
-    }
-
-    /// A row for `grant`, sealed to `recipient`. Suite 0 only until the
-    /// Phase 2 row format carries a suite.
-    pub fn from_grant(
-        blob_id: BlobId,
-        recipient: &PublicKeyBundle,
-        grant: &Grant,
-    ) -> Result<Self, CryptoError> {
-        let unsupported = || CryptoError::UnsupportedSuite(recipient.suite().code());
-        let recipient_pubkey = *recipient.as_legacy_bytes().ok_or_else(unsupported)?;
-        let (ephemeral_pubkey, wrapped) = grant.to_x25519_v1().ok_or_else(unsupported)?;
-        Ok(BlobAccess {
-            blob_id,
-            recipient_pubkey,
-            ephemeral_pubkey,
-            wrapped_key: wrapped.to_vec(),
-        })
-    }
-}
-
-impl crate::MeshKeyGrant {
-    /// The row as a grant.
-    pub fn grant(&self) -> Result<Grant, CryptoError> {
-        Grant::from_x25519_v1(
-            &self.recipient_pubkey,
-            &self.ephemeral_pubkey,
-            &self.wrapped_privkey,
-        )
-    }
-
-    /// A row for `grant`, sealed to `recipient`. Suite 0 only until the
-    /// Phase 2 row format carries a suite.
-    pub fn from_grant(recipient: &PublicKeyBundle, grant: &Grant) -> Result<Self, CryptoError> {
-        let unsupported = || CryptoError::UnsupportedSuite(recipient.suite().code());
-        let recipient_pubkey = *recipient.as_legacy_bytes().ok_or_else(unsupported)?;
-        let (ephemeral_pubkey, wrapped) = grant.to_x25519_v1().ok_or_else(unsupported)?;
-        Ok(crate::MeshKeyGrant {
-            recipient_pubkey,
-            ephemeral_pubkey,
-            wrapped_privkey: wrapped.to_vec(),
-        })
-    }
-}
+use hopnet_crypto::{Custody, PublicKeyBundle, SymKey, WrapDomain};
 
 /// Seal a per-blob key to a recipient: the replicable `blob_access` row.
 pub fn wrap_blob_key(
@@ -79,16 +25,15 @@ pub fn wrap_blob_key(
         per_blob_key,
         recipient,
     )?;
-    Ok(BlobAccess::from_grant(blob_id.clone(), recipient, &grant)?)
+    Ok(BlobAccess {
+        blob_id: blob_id.clone(),
+        grant,
+    })
 }
 
 /// Open a `blob_access` row through the reader's custody.
 pub fn unwrap_blob_key(access: &BlobAccess, reader: &dyn Custody) -> Result<SymKey, StorageError> {
-    Ok(reader.open(
-        &access.grant()?,
-        &WrapDomain::BLOB,
-        access.blob_id.as_bytes(),
-    )?)
+    Ok(reader.open(&access.grant, &WrapDomain::BLOB, access.blob_id.as_bytes())?)
 }
 
 #[cfg(test)]
@@ -163,11 +108,7 @@ mod tests {
         let reader = UserCustody::from_keychain(&[1; 32]);
         let other = UserCustody::from_keychain(&[2; 32]);
         let access = wrap_blob_key(&fixed_fid(), &reader.kem_key(), &fixed_key()).unwrap();
-        assert_eq!(access.wrapped_key.len(), 48);
-        assert_eq!(
-            Some(&access.recipient_pubkey),
-            reader.kem_key().as_legacy_bytes()
-        );
+        assert_eq!(access.recipient(), reader.kem_key().key_id());
 
         assert_eq!(unwrap_blob_key(&access, &reader).unwrap(), fixed_key());
         assert!(unwrap_blob_key(&access, &other).is_err());
@@ -175,18 +116,6 @@ mod tests {
         let mut moved = access.clone();
         moved.blob_id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a2").unwrap();
         assert!(unwrap_blob_key(&moved, &reader).is_err());
-    }
-
-    // Should: convert a row to a grant and back without changing a byte.
-    #[test]
-    fn blob_access_survives_the_grant_round_trip() {
-        let reader = UserCustody::from_keychain(&[1; 32]);
-        let access = wrap_blob_key(&fixed_fid(), &reader.kem_key(), &fixed_key()).unwrap();
-        let back = BlobAccess::from_grant(fixed_fid(), &reader.kem_key(), &access.grant().unwrap())
-            .unwrap();
-        assert_eq!(back.recipient_pubkey, access.recipient_pubkey);
-        assert_eq!(back.ephemeral_pubkey, access.ephemeral_pubkey);
-        assert_eq!(back.wrapped_key, access.wrapped_key);
     }
 
     // Should: derive the placement seed deterministically per blob id, and

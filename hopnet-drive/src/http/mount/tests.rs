@@ -383,13 +383,8 @@ impl TestEnv {
                 )
                 .unwrap();
                 conn.execute(
-                    "INSERT INTO blob_access (blob_id, recipient_pubkey, ephemeral_pubkey, wrapped_key) VALUES (?, ?, ?, ?)",
-                    rusqlite::params![
-                        access.blob_id,
-                        access.recipient_pubkey.as_slice(),
-                        access.ephemeral_pubkey.as_slice(),
-                        access.wrapped_key
-                    ],
+                    "INSERT INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?, ?, ?)",
+                    rusqlite::params![access.blob_id, access.recipient(), access.grant],
                 )
                 .unwrap();
                 Some(blob_id)

@@ -51,14 +51,13 @@ pub fn initialize_sequences_tx(tx: &rusqlite::Transaction) -> Result<(), Databas
 /// the mesh public key and user 0's `mesh_key_access` row.
 pub(crate) fn genesis_mesh_key(
     founder: &crate::db::types::XPubKey,
-) -> Result<([u8; 32], hopnet_storage::MeshKeyGrant), hopnet_crypto::CryptoError> {
-    let founder = founder.kem_key();
-    let (_, mesh_key, grant) = hopnet_crypto::MeshCustody::generate_with_grant(&founder)?;
-    let mesh_pubkey = *mesh_key
-        .as_legacy_bytes()
-        .ok_or(hopnet_crypto::CryptoError::Malformed("mesh public key"))?;
-    let grant = hopnet_storage::MeshKeyGrant::from_grant(&founder, &grant)?;
-    Ok((mesh_pubkey, grant))
+) -> Result<
+    (hopnet_crypto::PublicKeyBundle, hopnet_storage::MeshKeyGrant),
+    hopnet_crypto::CryptoError,
+> {
+    let (_, mesh_pubkey, grant) =
+        hopnet_crypto::MeshCustody::generate_with_grant(&founder.kem_key())?;
+    Ok((mesh_pubkey, hopnet_storage::MeshKeyGrant { grant }))
 }
 
 /// Initialize a new HopNet network: create the genesis transaction, apply it

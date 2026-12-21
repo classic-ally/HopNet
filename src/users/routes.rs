@@ -211,18 +211,17 @@ pub struct UserRequest {
 /// Rewrap the mesh key from the creator's own grant to a new member.
 fn grant_mesh_key(
     creator: &dyn hopnet_crypto::Custody,
-    mesh_pubkey: &[u8; 32],
+    mesh_pubkey: &hopnet_crypto::PublicKeyBundle,
     creator_grant: &hopnet_storage::MeshKeyGrant,
     member: &hopnet_crypto::PublicKeyBundle,
 ) -> Result<hopnet_storage::MeshKeyGrant, hopnet_crypto::CryptoError> {
-    let mesh_key = hopnet_crypto::PublicKeyBundle::x25519_v1(*mesh_pubkey);
     let grant = creator.rewrap(
-        &creator_grant.grant()?,
+        &creator_grant.grant,
         &hopnet_crypto::WrapDomain::BLOB,
-        &hopnet_crypto::mesh_grant_id(&mesh_key),
+        &hopnet_crypto::mesh_grant_id(mesh_pubkey),
         member,
     )?;
-    hopnet_storage::MeshKeyGrant::from_grant(member, &grant)
+    Ok(hopnet_storage::MeshKeyGrant { grant })
 }
 
 pub async fn post_users(
@@ -272,22 +271,19 @@ pub async fn post_users(
             Ok(c) => c,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let mesh_pub_bytes = match crate::db::mesh::get_mesh_pubkey(&conn) {
+        let mesh_pubkey = match crate::db::mesh::get_mesh_pubkey(&conn) {
             Ok(Some(p)) => p,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let creator_kem = hopnet_crypto::Custody::kem_key(&*session.custody);
-        let Some(creator_pub) = creator_kem.as_legacy_bytes() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, creator_pub) {
+        let creator_key = hopnet_crypto::Custody::kem_key(&*session.custody).key_id();
+        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, &creator_key) {
             Ok(Some(g)) => g,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         drop(conn);
         match grant_mesh_key(
             &*session.custody,
-            &mesh_pub_bytes,
+            &mesh_pubkey,
             &creator_grant,
             &user.x25519_pubkey.kem_key(),
         ) {

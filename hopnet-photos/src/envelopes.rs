@@ -361,16 +361,14 @@ pub struct LibraryMetadataGrant {
     pub encrypted_metadata_key: Vec<u8>,
 }
 
-/// One data block's blob-key wrap for a grant target. Deliberately NO
-/// recipient pubkey on the wire: the handler resolves the target user's
-/// `users.x25519_pubkey` itself, so a malicious grantor cannot plant
-/// wraps for arbitrary keys.
+/// One data block's blob-key grant for a grant target. The grant names its
+/// recipient's key id; the handler checks it against the target user's own
+/// key from consensus state, so a malicious grantor cannot plant wraps for
+/// arbitrary keys.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryBlobGrant {
     pub data_block_id: CustomUUID,
-    pub ephemeral_pubkey: [u8; 32],
-    /// ChaCha20-Poly1305 wrap of the per-blob file key — 48 bytes.
-    pub wrapped_key: Vec<u8>,
+    pub grant: hopnet_crypto::Grant,
 }
 
 /// Convergence-worker grant batch: access rows for ONE target user
@@ -807,8 +805,8 @@ mod tests {
             }],
             blob_wraps: vec![LibraryBlobGrant {
                 data_block_id: "00000000-0000-0000-0000-0000000000d4".parse().unwrap(),
-                ephemeral_pubkey: [0x55; 32],
-                wrapped_key: vec![0x66; 48],
+                grant: hopnet_crypto::Grant::from_x25519_v1(&[0x22; 32], &[0x55; 32], &[0x66; 48])
+                    .unwrap(),
             }],
             operation_id: op.clone(),
         });

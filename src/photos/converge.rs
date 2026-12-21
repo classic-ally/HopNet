@@ -158,9 +158,8 @@ async fn access_pass(
         for access in &work.blobs {
             match hopnet_photos_core::crypto::rewrap_blob_key(access, recipient, &target_pk) {
                 Ok(wrapped) => blob_wraps.push(LibraryBlobGrant {
-                    data_block_id: access.blob_id.clone(),
-                    ephemeral_pubkey: wrapped.ephemeral_pubkey,
-                    wrapped_key: wrapped.wrapped_key,
+                    data_block_id: wrapped.blob_id,
+                    grant: wrapped.grant,
                 }),
                 Err(e) => {
                     tracing::warn!(%user_id, blob = %access.blob_id, "blob rewrap failed: {e}")
@@ -236,8 +235,9 @@ pub(crate) fn derive_delta(
             }
             let missing_meta = libraries::missing_metadata_grants(&conn, &lib, target, GRANT_BATCH)
                 .map_err(|e| format!("{e:?}"))?;
+            let target_key = hopnet_crypto::PublicKeyBundle::x25519_v1(target_pubkey).key_id();
             let missing_blobs =
-                libraries::missing_blob_grants(&conn, &lib, &target_pubkey, GRANT_BATCH)
+                libraries::missing_blob_grants(&conn, &lib, &target_key, GRANT_BATCH)
                     .map_err(|e| format!("{e:?}"))?;
             if missing_meta.is_empty() && missing_blobs.is_empty() {
                 continue;
@@ -266,13 +266,12 @@ pub(crate) fn derive_delta(
         }
 
         for target in libraries::stale_access_users(&conn, &lib).map_err(|e| format!("{e:?}"))? {
-            let Some(pubkey) =
-                libraries::user_x25519_pubkey(&conn, target).map_err(|e| format!("{e:?}"))?
+            let Some(key) = libraries::user_key_id(&conn, target).map_err(|e| format!("{e:?}"))?
             else {
                 continue;
             };
             let (photo_ids, data_block_ids) =
-                libraries::stale_access_rows(&conn, &lib, target, &pubkey, GRANT_BATCH)
+                libraries::stale_access_rows(&conn, &lib, target, &key, GRANT_BATCH)
                     .map_err(|e| format!("{e:?}"))?;
             if photo_ids.is_empty() && data_block_ids.is_empty() {
                 continue;

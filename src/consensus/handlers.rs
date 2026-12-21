@@ -310,9 +310,9 @@ inventory::submit! {
 pub struct GenesisPayload {
     pub user: User,
     pub node: Node,
-    /// Mesh-wide X25519 pubkey (RFC-014 all-users access primitive).
-    pub mesh_pubkey: [u8; 32],
-    /// Mesh privkey wrapped to user 0's pubkey — in the payload (not
+    /// Mesh-wide public key (RFC-014 all-users access primitive).
+    pub mesh_pubkey: hopnet_crypto::PublicKeyBundle,
+    /// Mesh private key granted to user 0 — in the payload (not
     /// recomputed) so joining nodes reproduce it via deterministic replay.
     pub mesh_grant: hopnet_storage::MeshKeyGrant,
     /// Mesh storage policy seed rows (RFC-STORAGE-002 Configuration):

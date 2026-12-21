@@ -216,28 +216,10 @@ CREATE TABLE data_blocks (
             file_size        INTEGER NOT NULL  -- Total size of the file in bytes (i64, max ~9.2 EB)
         , desired_placement_height INTEGER NOT NULL DEFAULT 0);
 
-CREATE TABLE blob_access (
-            blob_id          TEXT NOT NULL,
-            recipient_pubkey BLOB NOT NULL,  -- 32 bytes X25519 (user or mesh key)
-            ephemeral_pubkey BLOB NOT NULL,  -- 32 bytes X25519 per-wrap ephemeral
-            wrapped_key      BLOB NOT NULL,  -- 48 bytes (32 + 16 auth tag)
-
-            PRIMARY KEY (blob_id, recipient_pubkey),
-            FOREIGN KEY (blob_id) REFERENCES data_blocks(id)
-        );
-
-CREATE INDEX idx_blob_access_recipient ON blob_access(recipient_pubkey);
-
 CREATE TABLE mesh_key (
             internal_id INTEGER PRIMARY KEY CHECK(internal_id = 1),
             pubkey      BLOB NOT NULL,   -- 32 bytes X25519
             key_version INTEGER NOT NULL DEFAULT 1
-        );
-
-CREATE TABLE mesh_key_access (
-            recipient_pubkey BLOB PRIMARY KEY, -- member's X25519 pubkey
-            ephemeral_pubkey BLOB NOT NULL,
-            wrapped_privkey  BLOB NOT NULL     -- 48 bytes (32 + 16 tag)
         );
 
 CREATE TABLE fragment_hashes (
@@ -319,6 +301,22 @@ CREATE TABLE hopnet_storage_sweep_rotations (
     ended_unix      INTEGER NOT NULL,
     ended_height    INTEGER NOT NULL
 );
+
+CREATE TABLE "blob_access" (
+            blob_id          TEXT NOT NULL,
+            recipient_key_id BLOB NOT NULL,  -- KeyId of the recipient (a user or the mesh key)
+            grant            BLOB NOT NULL,  -- canonical Grant (suite, key id, encapsulation, wrapped key)
+
+            PRIMARY KEY (blob_id, recipient_key_id),
+            FOREIGN KEY (blob_id) REFERENCES data_blocks(id)
+        );
+
+CREATE TABLE "mesh_key_access" (
+            recipient_key_id BLOB PRIMARY KEY, -- member's KeyId
+            grant            BLOB NOT NULL     -- canonical Grant of the mesh private key
+        );
+
+CREATE INDEX idx_blob_access_recipient ON blob_access(recipient_key_id);
 
 CREATE TABLE inodes (
             -- stable identifier for FileProvider (UUIDv7 encodes creation time)

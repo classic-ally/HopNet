@@ -316,9 +316,8 @@ mod golden {
 
     fn mesh_grant() -> MeshKeyGrant {
         MeshKeyGrant {
-            recipient_pubkey: [0x99; 32],
-            ephemeral_pubkey: [0x55; 32],
-            wrapped_privkey: vec![0x66; 48],
+            grant: hopnet_crypto::Grant::from_x25519_v1(&[0x99; 32], &[0x55; 32], &[0x66; 48])
+                .unwrap(),
         }
     }
 
@@ -354,37 +353,37 @@ mod golden {
     }
 
     // Impact: the epoch-1 genesis transaction carries this payload and
-    // joiners replay it; the mesh grant inside changes shape at the boundary.
-    // Should: encode the founder, its node, the mesh key, its grant and both
-    // policy lists in field order.
+    // joiners replay it within the epoch.
+    // Should: encode the founder, its node, the mesh key bundle, its grant
+    // and both policy lists in field order.
     #[test]
-    fn genesis_payload_v1_golden_bytes() {
+    fn genesis_payload_golden_bytes() {
         let payload = GenesisPayload {
             user: user(),
             node: node(),
-            mesh_pubkey: [0xdd; 32],
+            mesh_pubkey: hopnet_crypto::PublicKeyBundle::x25519_v1([0xdd; 32]),
             mesh_grant: mesh_grant(),
             storage_policy: vec![("k".into(), "v".into())],
             consensus_policy: vec![("q".into(), "w".into())],
         };
         assert_eq!(
             encode(&payload),
-            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb0000000004026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22cdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd999999999999999999999999999999999999999999999999999999999999999955555555555555555555555555555555555555555555555555555555555555553066666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb0000000004026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c220000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac6555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
         );
     }
 
-    // Impact: insert_user transactions replay through this payload; the
-    // mesh grant inside changes shape at the boundary.
+    // Impact: insert_user transactions replay through this payload within
+    // the epoch.
     // Should: encode the user, then its mesh grant.
     #[test]
-    fn insert_user_payload_v1_golden_bytes() {
+    fn insert_user_payload_golden_bytes() {
         let payload = InsertUserPayload {
             user: user(),
             mesh_grant: mesh_grant(),
         };
         assert_eq!(
             encode(&payload),
-            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb000000009999999999999999999999999999999999999999999999999999999999999999555555555555555555555555555555555555555555555555555555555555555530666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb00000000720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac65555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
         );
     }
 }

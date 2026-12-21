@@ -12,6 +12,7 @@
 
 use crate::envelopes::{LibraryBlobGrant, LibraryMetadataGrant};
 use hopnet_common::CustomUUID;
+use hopnet_crypto::KeyId;
 use hopnet_projection::DatabaseError;
 use rusqlite::{OptionalExtension, params};
 
@@ -258,31 +259,25 @@ pub fn insert_metadata_access_grant(
     Ok(())
 }
 
-/// OR IGNORE into the substrate's pubkey-keyed `blob_access`. The
-/// recipient pubkey comes from the target's `users` row (resolved by the
-/// handler), never from the wire.
+/// OR IGNORE into the substrate's key-id-keyed `blob_access`. The grant
+/// must name `recipient`, the target's key from its `users` row (resolved
+/// by the handler), never a key taken from the wire.
 pub fn insert_blob_access_grant(
     db_tx: &rusqlite::Transaction,
     grant: &LibraryBlobGrant,
-    recipient_pubkey: &[u8; 32],
+    recipient: &KeyId,
 ) -> Result<(), DatabaseError> {
-    db_tx
-        .execute(
-            "INSERT OR IGNORE INTO blob_access
-               (blob_id, recipient_pubkey, ephemeral_pubkey, wrapped_key)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                grant.data_block_id,
-                recipient_pubkey,
-                grant.ephemeral_pubkey,
-                grant.wrapped_key
-            ],
-        )
-        .map_err(|e| {
-            tracing::error!("grant blob access ({}) failed: {e}", grant.data_block_id);
-            DatabaseError::classified(&e, DatabaseError::InsertError)
-        })?;
-    Ok(())
+    if grant.grant.recipient() != *recipient {
+        return Err(DatabaseError::InvalidPayload);
+    }
+    let access = hopnet_storage::BlobAccess {
+        blob_id: grant.data_block_id.clone(),
+        grant: grant.grant.clone(),
+    };
+    hopnet_storage::store::apply_blob_access_add_if_absent(db_tx, &access).map_err(|e| {
+        tracing::error!("grant blob access ({}) failed: {e}", grant.data_block_id);
+        DatabaseError::InsertError
+    })
 }
 
 pub fn delete_metadata_access(
@@ -305,18 +300,24 @@ pub fn delete_metadata_access(
 pub fn delete_blob_access(
     db_tx: &rusqlite::Transaction,
     data_block_id: &CustomUUID,
-    recipient_pubkey: &[u8; 32],
+    recipient: &KeyId,
 ) -> Result<(), DatabaseError> {
-    db_tx
-        .execute(
-            "DELETE FROM blob_access WHERE blob_id = ?1 AND recipient_pubkey = ?2",
-            params![data_block_id, recipient_pubkey],
-        )
+    hopnet_storage::store::apply_blob_access_remove(db_tx, data_block_id, recipient)
+        .map(|_| ())
         .map_err(|e| {
             tracing::error!("revoke blob access ({data_block_id}) failed: {e}");
-            DatabaseError::classified(&e, DatabaseError::InsertError)
-        })?;
-    Ok(())
+            DatabaseError::InsertError
+        })
+}
+
+/// The key id grants to `user_id` are addressed to (generation 0:
+/// `users.x25519_pubkey`). None = unknown user.
+pub fn user_key_id(
+    conn: &rusqlite::Connection,
+    user_id: i32,
+) -> Result<Option<KeyId>, DatabaseError> {
+    Ok(user_x25519_pubkey(conn, user_id)?
+        .map(|pubkey| hopnet_crypto::PublicKeyBundle::x25519_v1(pubkey).key_id()))
 }
 
 /// UPSERT the per-user view-change signal: "your visibility into this
@@ -484,11 +485,11 @@ pub fn missing_metadata_grants(
 }
 
 /// (photo_id, data_block_id) pairs of live library resources the target
-/// pubkey has no blob wrap for yet.
+/// key has no blob wrap for yet.
 pub fn missing_blob_grants(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
-    target_pubkey: &[u8; 32],
+    target: &KeyId,
     limit: u32,
 ) -> Result<Vec<(CustomUUID, CustomUUID)>, DatabaseError> {
     collect_query(
@@ -498,9 +499,9 @@ pub fn missing_blob_grants(
          WHERE p.library_id = ?1 AND p.deleted_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM blob_access b
                            WHERE b.blob_id = r.data_block_id
-                             AND b.recipient_pubkey = ?2)
+                             AND b.recipient_key_id = ?2)
          ORDER BY r.photo_id, r.resource_type LIMIT ?3",
-        params![library_id, target_pubkey, limit],
+        params![library_id, target, limit],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
 }
@@ -533,7 +534,7 @@ pub fn stale_access_rows(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
     user_id: i32,
-    user_pubkey: &[u8; 32],
+    user_key: &KeyId,
     limit: u32,
 ) -> Result<(Vec<CustomUUID>, Vec<CustomUUID>), DatabaseError> {
     let photos = collect_query(
@@ -549,10 +550,10 @@ pub fn stale_access_rows(
         conn,
         "SELECT DISTINCT r.data_block_id FROM photo_resources r
          JOIN photos p ON p.id = r.photo_id
-         JOIN blob_access b ON b.blob_id = r.data_block_id AND b.recipient_pubkey = ?2
+         JOIN blob_access b ON b.blob_id = r.data_block_id AND b.recipient_key_id = ?2
          WHERE p.library_id = ?1
          ORDER BY r.data_block_id LIMIT ?3",
-        params![library_id, user_pubkey, limit],
+        params![library_id, user_key, limit],
         |r| r.get(0),
     )?;
     Ok((photos, blocks))
@@ -864,20 +865,20 @@ mod tests {
         .unwrap();
         add_meta_access(&conn, P1, 1); // member — must not appear
         add_meta_access(&conn, P1, 3); // kicked user — stale
+        let kicked = hopnet_crypto::PublicKeyBundle::x25519_v1([3u8; 32]).key_id();
         conn.execute(
-            "INSERT INTO blob_access (blob_id, recipient_pubkey, ephemeral_pubkey, wrapped_key)
-             VALUES (?1, ?2, x'00', x'00')",
+            "INSERT INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?1, ?2, x'00')",
             params![
                 "00000000-0000-0000-0000-0000000000e1"
                     .parse::<CustomUUID>()
                     .unwrap(),
-                [3u8; 32]
+                kicked
             ],
         )
         .unwrap();
 
         assert_eq!(stale_access_users(&conn, &lib).unwrap(), vec![3]);
-        let (photos, blocks) = stale_access_rows(&conn, &lib, 3, &[3u8; 32], 500).unwrap();
+        let (photos, blocks) = stale_access_rows(&conn, &lib, 3, &kicked, 500).unwrap();
         assert_eq!(photos, vec![P1.parse::<CustomUUID>().unwrap()]);
         assert_eq!(
             blocks,

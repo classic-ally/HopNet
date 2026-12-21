@@ -18,6 +18,7 @@ use crate::fragstore;
 use crate::types::{BlobAccess, BlobId, SelfCheckFragments};
 use hopnet_common::height::{height_from_db, height_to_db};
 use hopnet_common::Blake3Hash;
+use hopnet_crypto::KeyId;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -103,13 +104,20 @@ pub const SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionS
     // rotation history the attestation refresh budgets and dates against;
     // the covered set is unchanged, and storage@6 artifacts import through
     // the frozen v6 spec below.
-    format_version: 7,
+    // v8 (RFC-028 Phase 2): storage step 0008 (Rust) turns every wrap into
+    // a suite-tagged grant keyed by recipient key id (blob_access,
+    // mesh_key_access) and mesh_key.pubkey into bundle bytes; the covered
+    // tables are the same, their columns are not, and storage@7 artifacts
+    // import through the frozen v7 spec below before the step runs.
+    format_version: 8,
     tables: STORAGE_TABLES,
 };
 
 /// The covered tables shared by every spec since v3: the v4 (index), v5
 /// (node-local cursor), v6 (node-local ledger) and v7 (node-local rotation
-/// history) bumps changed no covered table or column.
+/// history) bumps changed no covered table or column; v8 changed the wrap
+/// tables' columns but not the set (columns are checked against the shape
+/// the artifact's ordinal replays to, so one list serves every ordinal).
 const STORAGE_TABLES: &[hopnet_common::TableSpec] = &[
     hopnet_common::TableSpec::exported("data_blocks"),
     hopnet_common::TableSpec::exported("storage_view_transitions"),
@@ -172,6 +180,16 @@ pub const PRE_ROTATION_HISTORY_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
         format_version: 6,
         tables: STORAGE_TABLES,
     };
+
+/// The storage section as sealed by 2026.10.14 and 2026.10.15 (ordinal 7):
+/// raw X25519 wraps. FROZEN — the import mapping for storage@7 artifacts
+/// (the seals from those releases and the previous-release join fixture);
+/// step 0008 converts their wraps after import.
+pub const PRE_GRANT_SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionSpec {
+    name: "storage",
+    format_version: 7,
+    tables: STORAGE_TABLES,
+};
 
 /// The storage section as sealed by S1–S4 binaries (ordinal 2): the v3
 /// covered set, columns as of ordinal 2. FROZEN — the import mapping for
@@ -279,8 +297,12 @@ pub static CHAIN: hopnet_common::Chain = hopnet_common::Chain {
             "sweep_rotations",
             include_str!("../migrations/storage/0007_sweep_rotations.sql"),
         ),
+        hopnet_common::Step::rust(8, "grants", step_0008_grants::grants),
     ],
 };
+
+#[path = "../migrations/storage/0008_grants.rs"]
+mod step_0008_grants;
 
 /// Seed/overwrite mesh policy rows (genesis apply; later a settings tx).
 pub fn apply_policy_rows(
@@ -362,17 +384,42 @@ pub fn apply_blob_access_add(
     for access in entries {
         db_tx
             .execute(
-                "INSERT OR REPLACE INTO blob_access (blob_id, recipient_pubkey, ephemeral_pubkey, wrapped_key) VALUES (?, ?, ?, ?)",
-                params![
-                    access.blob_id,
-                    access.recipient_pubkey.to_vec(),
-                    access.ephemeral_pubkey.to_vec(),
-                    access.wrapped_key
-                ],
+                "INSERT OR REPLACE INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?, ?, ?)",
+                params![access.blob_id, access.recipient(), access.grant],
             )
             .map_err(db_err("insert blob_access"))?;
     }
     Ok(())
+}
+
+/// Install one wrap unless the recipient already holds one for the blob
+/// (first grant wins; projections' convergent grants).
+pub fn apply_blob_access_add_if_absent(
+    db_tx: &rusqlite::Transaction,
+    access: &BlobAccess,
+) -> Result<(), StorageError> {
+    db_tx
+        .execute(
+            "INSERT OR IGNORE INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?, ?, ?)",
+            params![access.blob_id, access.recipient(), access.grant],
+        )
+        .map_err(db_err("insert blob_access"))?;
+    Ok(())
+}
+
+/// Revoke one recipient's wrap for a blob. Returns whether a row went.
+pub fn apply_blob_access_remove(
+    db_tx: &rusqlite::Transaction,
+    blob_id: &BlobId,
+    recipient: &KeyId,
+) -> Result<bool, StorageError> {
+    let removed = db_tx
+        .execute(
+            "DELETE FROM blob_access WHERE blob_id = ? AND recipient_key_id = ?",
+            params![blob_id, recipient],
+        )
+        .map_err(db_err("delete blob_access"))?;
+    Ok(removed > 0)
 }
 
 /// Batched placement commit: set placement_height for each blob (the
@@ -1354,46 +1401,27 @@ pub fn blob_manifest(
     ))
 }
 
-/// Look up one recipient's wrap for a blob, by pubkey. Projections resolve
-/// their own principal → pubkey mapping (users table etc.) — the substrate
+/// Look up one recipient's wrap for a blob, by key id. Projections resolve
+/// their own principal → key mapping (users table etc.) — the substrate
 /// never sees user ids. `None` = recipient has no access.
 pub fn get_blob_access(
     conn: &rusqlite::Connection,
     blob_id: &BlobId,
-    recipient_pubkey: &[u8; 32],
+    recipient: &KeyId,
 ) -> Result<Option<BlobAccess>, StorageError> {
     use rusqlite::OptionalExtension;
     conn.query_row(
-        "SELECT blob_id, recipient_pubkey, ephemeral_pubkey, wrapped_key
-         FROM blob_access
-         WHERE blob_id = ? AND recipient_pubkey = ?",
-        params![blob_id, recipient_pubkey.as_slice()],
-        row_to_blob_access,
+        "SELECT blob_id, grant FROM blob_access WHERE blob_id = ? AND recipient_key_id = ?",
+        params![blob_id, recipient],
+        |row| {
+            Ok(BlobAccess {
+                blob_id: row.get(0)?,
+                grant: row.get(1)?,
+            })
+        },
     )
     .optional()
     .map_err(db_err("query blob access"))
-}
-
-/// Map a blob_access row (blob_id, recipient_pubkey, ephemeral_pubkey,
-/// wrapped_key) into BlobAccess.
-pub fn row_to_blob_access(row: &rusqlite::Row<'_>) -> Result<BlobAccess, rusqlite::Error> {
-    let recipient: Vec<u8> = row.get(1)?;
-    let ephemeral: Vec<u8> = row.get(2)?;
-    let to_arr = |v: Vec<u8>, idx: usize| -> Result<[u8; 32], rusqlite::Error> {
-        v.try_into().map_err(|_| {
-            rusqlite::Error::FromSqlConversionFailure(
-                idx,
-                rusqlite::types::Type::Blob,
-                "expected 32-byte X25519 key".into(),
-            )
-        })
-    };
-    Ok(BlobAccess {
-        blob_id: row.get(0)?,
-        recipient_pubkey: to_arr(recipient, 1)?,
-        ephemeral_pubkey: to_arr(ephemeral, 2)?,
-        wrapped_key: row.get(3)?,
-    })
 }
 
 /// Blobs never confirmed (`placement_height IS NULL`), ignoring any drain
@@ -1428,8 +1456,8 @@ mod tests {
                 stored_locally INTEGER
             );
             CREATE TABLE blob_access (
-                blob_id TEXT, recipient_pubkey BLOB, ephemeral_pubkey BLOB,
-                wrapped_key BLOB, PRIMARY KEY (blob_id, recipient_pubkey)
+                blob_id TEXT, recipient_key_id BLOB, grant BLOB,
+                PRIMARY KEY (blob_id, recipient_key_id)
             );",
         )
         .unwrap();
@@ -1509,12 +1537,7 @@ mod tests {
                     recovery: true,
                 },
             ],
-            access: vec![BlobAccess {
-                blob_id: blob_id.clone(),
-                recipient_pubkey: [2u8; 32],
-                ephemeral_pubkey: [3u8; 32],
-                wrapped_key: vec![0u8; 48],
-            }],
+            access: vec![access_for(&blob_id, 2, 3)],
         };
 
         let mut conn = test_conn();
@@ -1612,16 +1635,7 @@ mod tests {
             )
             .unwrap();
         }
-        apply_blob_access_add(
-            &tx,
-            &[BlobAccess {
-                blob_id: blob_id.clone(),
-                recipient_pubkey: [2u8; 32],
-                ephemeral_pubkey: [3u8; 32],
-                wrapped_key: vec![0u8; 48],
-            }],
-        )
-        .unwrap();
+        apply_blob_access_add(&tx, &[access_for(&blob_id, 2, 3)]).unwrap();
 
         let manifest = blob_manifest(&tx, &blob_id).unwrap().unwrap();
         assert_eq!(manifest.integrity_hash, Blake3Hash::from_bytes([1u8; 32]));
@@ -1639,11 +1653,151 @@ mod tests {
         let unknown = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a2").unwrap();
         assert!(blob_manifest(&tx, &unknown).unwrap().is_none());
 
-        let wrap = get_blob_access(&tx, &blob_id, &[2u8; 32]).unwrap().unwrap();
-        assert_eq!(wrap.ephemeral_pubkey, [3u8; 32]);
-        assert!(get_blob_access(&tx, &blob_id, &[7u8; 32])
+        let wrap = get_blob_access(&tx, &blob_id, &key_id(2)).unwrap().unwrap();
+        assert_eq!(wrap, access_for(&blob_id, 2, 3));
+        assert!(get_blob_access(&tx, &blob_id, &key_id(7))
             .unwrap()
             .is_none());
+    }
+
+    // Should: keep the first wrap a recipient holds when another arrives
+    // through the if-absent path, and replace it through the plain add.
+    // Should: revoke exactly one recipient's wrap, reporting whether one
+    // went.
+    #[test]
+    fn wrap_writes_are_keyed_by_recipient_key_id() {
+        let mut conn = test_conn();
+        let tx = conn.transaction().unwrap();
+        let blob_id = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
+
+        apply_blob_access_add_if_absent(&tx, &access_for(&blob_id, 2, 3)).unwrap();
+        apply_blob_access_add_if_absent(&tx, &access_for(&blob_id, 2, 4)).unwrap();
+        let kept = get_blob_access(&tx, &blob_id, &key_id(2)).unwrap().unwrap();
+        assert_eq!(kept, access_for(&blob_id, 2, 3));
+
+        apply_blob_access_add(&tx, &[access_for(&blob_id, 2, 4)]).unwrap();
+        let replaced = get_blob_access(&tx, &blob_id, &key_id(2)).unwrap().unwrap();
+        assert_eq!(replaced, access_for(&blob_id, 2, 4));
+
+        apply_blob_access_add(&tx, &[access_for(&blob_id, 5, 3)]).unwrap();
+        assert!(apply_blob_access_remove(&tx, &blob_id, &key_id(2)).unwrap());
+        assert!(!apply_blob_access_remove(&tx, &blob_id, &key_id(2)).unwrap());
+        assert!(get_blob_access(&tx, &blob_id, &key_id(5))
+            .unwrap()
+            .is_some());
+    }
+
+    fn key_id(recipient: u8) -> KeyId {
+        hopnet_crypto::PublicKeyBundle::x25519_v1([recipient; 32]).key_id()
+    }
+
+    // Impact: every mesh crossing the RFC-028 boundary converts its wraps
+    // here; a wrong key id or a re-sealed wrap locks every user out of
+    // every blob and out of the mesh key.
+    // Should: turn each raw X25519 blob and mesh-key wrap into a grant
+    // that still opens for its recipient, found by the recipient's key id.
+    // Should: rewrite the mesh public key as its bundle bytes.
+    #[test]
+    fn step_0008_converts_raw_wraps_into_grants() {
+        use hopnet_crypto::{Custody, MeshCustody, PublicKeyBundle, SymKey, UserCustody};
+
+        let member = UserCustody::from_keychain(&[1; 32]);
+        let blob_id = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
+        let blob_key = SymKey::from_bytes([0x42; 32]);
+        let sealed = crate::crypto::wrap_blob_key(&blob_id, &member.kem_key(), &blob_key).unwrap();
+        let (blob_eph, blob_ct) = sealed.grant.to_x25519_v1().unwrap();
+        let (_mesh, mesh_pub, mesh_grant) =
+            MeshCustody::generate_with_grant(&member.kem_key()).unwrap();
+        let (mesh_eph, mesh_ct) = mesh_grant.to_x25519_v1().unwrap();
+        let member_x = *member.kem_key().as_legacy_bytes().unwrap();
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        hopnet_common::chain::replay(&tx, &CHAIN, 7).unwrap();
+        tx.execute(
+            "INSERT INTO data_blocks (id, file_hash, fragment_count, added_bytes, file_size)
+             VALUES (?, ?, 1, 1, 1)",
+            params![blob_id, Blake3Hash::from_bytes([1; 32])],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO blob_access VALUES (?, ?, ?, ?)",
+            params![blob_id, member_x, blob_eph, blob_ct.to_vec()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO mesh_key_access VALUES (?, ?, ?)",
+            params![member_x, mesh_eph, mesh_ct.to_vec()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO mesh_key (internal_id, pubkey) VALUES (1, ?)",
+            params![mesh_pub.as_legacy_bytes().unwrap()],
+        )
+        .unwrap();
+
+        hopnet_common::chain::advance(&tx, &CHAIN, 7, 8).unwrap();
+
+        let access = get_blob_access(&tx, &blob_id, &member.kem_key().key_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(access, sealed);
+        assert_eq!(
+            crate::crypto::unwrap_blob_key(&access, &member).unwrap(),
+            blob_key
+        );
+
+        let (recipient, grant): (KeyId, hopnet_crypto::Grant) = tx
+            .query_row(
+                "SELECT recipient_key_id, grant FROM mesh_key_access",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(recipient, member.kem_key().key_id());
+        let stored_pub: PublicKeyBundle = tx
+            .query_row("SELECT pubkey FROM mesh_key", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_pub, mesh_pub);
+        assert!(MeshCustody::open(&member, &grant, &stored_pub).is_ok());
+    }
+
+    // Should not: let a wrap that is not a 48-byte wrapped key cross;
+    // the step fails and leaves the v7 rows as they were.
+    #[test]
+    fn step_0008_refuses_a_malformed_wrap() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        hopnet_common::chain::replay(&tx, &CHAIN, 7).unwrap();
+        tx.execute(
+            "INSERT INTO mesh_key_access VALUES (?, ?, ?)",
+            params![[1u8; 32], [2u8; 32], [3u8; 47]],
+        )
+        .unwrap();
+        let err = hopnet_common::chain::advance(&tx, &CHAIN, 7, 8).unwrap_err();
+        assert!(matches!(
+            err,
+            hopnet_common::chain::ChainError::Step { ordinal: 8, .. }
+        ));
+        let wrapped: Vec<u8> = tx
+            .query_row("SELECT wrapped_privkey FROM mesh_key_access", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(wrapped.len(), 47);
+    }
+
+    /// A suite-0 wrap to `[recipient; 32]` with ephemeral `[ephemeral; 32]`.
+    fn access_for(blob_id: &BlobId, recipient: u8, ephemeral: u8) -> BlobAccess {
+        BlobAccess {
+            blob_id: blob_id.clone(),
+            grant: hopnet_crypto::Grant::from_x25519_v1(
+                &[recipient; 32],
+                &[ephemeral; 32],
+                &[0; 48],
+            )
+            .unwrap(),
+        }
     }
 
     /// Insert a bare data_blocks row with the given placement height.

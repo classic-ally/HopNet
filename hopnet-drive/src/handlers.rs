@@ -366,20 +366,30 @@ impl TransactionHandler for AcceptShareHandler {
             return Err(DatabaseError::ConflictError);
         }
 
-        // 1. Deserialize BlobAccess from blob and insert into blob_access table
+        // 1. Deserialize BlobAccess from blob and install it through the
+        // substrate. The sender sealed it, so check it is the recipient's
+        // wrap of this share's blob before it becomes their access.
         let (file_access_entry, _) =
             bincode::serde::decode_from_slice::<hopnet_storage::BlobAccess, _>(
                 &incoming_share.file_access,
                 bincode::config::standard(),
             )
             .map_err(|_| DatabaseError::InvalidPayload)?;
+        let recipient_key = crate::db::users::user_kem_key(db_tx, payload.recipient_id)?
+            .ok_or(DatabaseError::InvalidPayload)?;
+        if file_access_entry.blob_id != incoming_share.data_block_id
+            || file_access_entry.recipient() != recipient_key.key_id()
+        {
+            return Err(DatabaseError::InvalidPayload);
+        }
 
-        db_tx.execute(
-            "INSERT OR REPLACE INTO blob_access (blob_id, recipient_pubkey, ephemeral_pubkey, wrapped_key) VALUES (?, ?, ?, ?)",
-            params![file_access_entry.blob_id, file_access_entry.recipient_pubkey.to_vec(), file_access_entry.ephemeral_pubkey.to_vec(), file_access_entry.wrapped_key]
-        ).map_err(|e| {
+        hopnet_storage::store::apply_blob_access_add(
+            db_tx,
+            std::slice::from_ref(&file_access_entry),
+        )
+        .map_err(|e| {
             tracing::error!("Failed to insert blob_access for share accept: {:?}", e);
-            DatabaseError::classified(&e, DatabaseError::InsertError)
+            DatabaseError::InsertError
         })?;
 
         // 2. Create parent directories from pre-generated folder inodes

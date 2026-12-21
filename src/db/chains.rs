@@ -860,23 +860,34 @@ mod tests {
             other => panic!("module {other} has no folder mapping"),
         };
         for chain in chains() {
-            let mut on_disk: Vec<(u32, String)> = std::fs::read_dir(dir_for(chain.module))
+            // (ordinal, slug, kind): a Rust step's file is NNNN_slug.rs.
+            let mut on_disk: Vec<(u32, String, &str)> = std::fs::read_dir(dir_for(chain.module))
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| n.ends_with(".sql"))
-                .map(|n| {
-                    let (num, rest) = n.split_once('_').expect("NNNN_slug.sql");
-                    (
+                .filter_map(|n| {
+                    let (stem, kind) = n
+                        .strip_suffix(".sql")
+                        .map(|s| (s, "sql"))
+                        .or_else(|| n.strip_suffix(".rs").map(|s| (s, "rs")))?;
+                    let (num, slug) = stem.split_once('_').expect("NNNN_slug");
+                    Some((
                         num.parse::<u32>().expect("numeric ordinal prefix"),
-                        rest.trim_end_matches(".sql").to_string(),
-                    )
+                        slug.to_string(),
+                        kind,
+                    ))
                 })
                 .collect();
             on_disk.sort();
-            let declared: Vec<(u32, String)> = chain
+            let declared: Vec<(u32, String, &str)> = chain
                 .steps
                 .iter()
-                .map(|s| (s.ordinal, s.slug.to_string()))
+                .map(|s| {
+                    let kind = match s.kind {
+                        hopnet_common::StepKind::Sql(_) => "sql",
+                        hopnet_common::StepKind::Rust(_) => "rs",
+                    };
+                    (s.ordinal, s.slug.to_string(), kind)
+                })
                 .collect();
             assert_eq!(
                 on_disk, declared,
@@ -1132,6 +1143,38 @@ mod tests {
     const STEP_FIXTURE_STORAGE_0007_HASH: &str =
         "7544b3d1909c91ef2affda374051f0cc299a5ee55d2c05cc3e514d8e104a6e31";
 
+    // Impact: every node of a crossing mesh converts its own copy of the
+    // wrap tables; they must land byte-identical or the mesh diverges at
+    // its first post-boundary height.
+    // Should: produce the pinned dump hash for storage/0008 over raw
+    // X25519 blob and mesh-key wraps.
+    #[test]
+    fn step_fixture_storage_0008_grants() {
+        let (key, eph, wrapped) = ("bb".repeat(32), "e1".repeat(32), "77".repeat(48));
+        let hash = run_step_fixture(
+            "storage",
+            8,
+            &format!(
+                "INSERT INTO data_blocks (id, file_hash, fragment_count, added_bytes, file_size)
+                 VALUES ('01890a5d-ac96-774b-b9aa-9f8b24f0c9a1', X'00', 1, 0, 1);
+                 INSERT INTO blob_access VALUES
+                     ('01890a5d-ac96-774b-b9aa-9f8b24f0c9a1', X'{key}', X'{eph}', X'{wrapped}');
+                 INSERT INTO mesh_key VALUES (1, X'{}', 1);
+                 INSERT INTO mesh_key_access VALUES (X'{key}', X'{eph}', X'{wrapped}');",
+                "ab".repeat(32)
+            ),
+        );
+        assert_eq!(
+            hash, STEP_FIXTURE_STORAGE_0008_HASH,
+            "storage/0008 output moved — a released step may never change \
+             (contract rules 1-2); if this is an intentional pre-release \
+             redefinition, re-pin in the same commit"
+        );
+    }
+
+    const STEP_FIXTURE_STORAGE_0008_HASH: &str =
+        "1d37827123495b750d5f02cac56123aa40f13956c5e3e73db20e7b1477494adc";
+
     // Should: land the documented backfill values, not just a stable hash.
     #[test]
     fn storage_0002_backfill_values() {
@@ -1278,26 +1321,25 @@ mod tests {
         }
     }
 
-    // Impact: the epoch-10 seal was written by 2026.10.4 binaries at
-    // storage@3; 2026.10.5 rebuilt it with the v4 spec, the hashed
-    // format_version differed, and the macbook's join failed its roundtrip
-    // on every boot. Every format bump needs its frozen predecessor.
-    // Should: resolve a storage@3 artifact to the frozen v3 spec at
-    // ordinal 3, and build and verify it against its own hash.
-    #[test]
-    fn storage_v3_artifact_builds_against_its_own_hash() {
+    /// Seal a seeded database whose storage module sits at `spec`'s
+    /// ordinal (every other module at head), the shape a storage@ordinal
+    /// seal serialized from; resolve the artifact, check it maps back to
+    /// that ordinal, and build it against its own hash. Returns the built
+    /// database, fast-forwarded to head.
+    fn build_storage_artifact(spec: &'static hopnet_common::SectionSpec) -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
+        for chain in chains() {
+            let to = if chain.module == "storage" {
+                spec.format_version
+            } else {
+                chain.head()
+            };
+            hopnet_common::chain::replay(&conn, chain, to).unwrap();
+        }
         crate::db::snapshot::tests::seed(&conn);
         let specs: Vec<&'static hopnet_common::SectionSpec> = crate::db::snapshot::sections()
             .into_iter()
-            .map(|s| {
-                if s.name == "storage" {
-                    &hopnet_storage::store::PRE_SCAN_INDEX_SNAPSHOT_SECTION
-                } else {
-                    s
-                }
-            })
+            .map(|s| if s.name == "storage" { spec } else { s })
             .collect();
         let tx = conn.transaction().unwrap();
         let (artifact, _manifest) =
@@ -1306,47 +1348,7 @@ mod tests {
 
         let headers = hopnet_common::snapshot::read_section_headers(&artifact).unwrap();
         let plan = crate::db::snapshot::resolve_import_plan(&headers).unwrap();
-        assert_eq!(plan.targets.get("storage"), Some(&3));
-
-        let scratch = rusqlite::Connection::open_in_memory().unwrap();
-        build_artifact_db(
-            &scratch,
-            &plan,
-            &artifact,
-            blake3::hash(&artifact).as_bytes(),
-        )
-        .unwrap();
-    }
-
-    // Impact: 2026.10.7 through 2026.10.10 sealed storage@5; the ledger
-    // step moves the hashed format_version to 6, so their seals (and the
-    // previous-release join fixture) need the frozen v5 spec.
-    // Should: resolve a storage@5 artifact to the frozen v5 spec at
-    // ordinal 5, build and verify it against its own hash, and
-    // fast-forward through step 0006.
-    #[test]
-    fn storage_v5_artifact_builds_against_its_own_hash() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
-        crate::db::snapshot::tests::seed(&conn);
-        let specs: Vec<&'static hopnet_common::SectionSpec> = crate::db::snapshot::sections()
-            .into_iter()
-            .map(|s| {
-                if s.name == "storage" {
-                    &hopnet_storage::store::PRE_UPLOAD_LEDGER_SNAPSHOT_SECTION
-                } else {
-                    s
-                }
-            })
-            .collect();
-        let tx = conn.transaction().unwrap();
-        let (artifact, _manifest) =
-            hopnet_common::snapshot::serialize_snapshot(&tx, &specs).unwrap();
-        drop(tx);
-
-        let headers = hopnet_common::snapshot::read_section_headers(&artifact).unwrap();
-        let plan = crate::db::snapshot::resolve_import_plan(&headers).unwrap();
-        assert_eq!(plan.targets.get("storage"), Some(&5));
+        assert_eq!(plan.targets.get("storage"), Some(&spec.format_version));
 
         let scratch = rusqlite::Connection::open_in_memory().unwrap();
         build_artifact_db(
@@ -1357,6 +1359,28 @@ mod tests {
         )
         .unwrap();
         scratch
+    }
+
+    // Impact: the epoch-10 seal was written by 2026.10.4 binaries at
+    // storage@3; 2026.10.5 rebuilt it with the v4 spec, the hashed
+    // format_version differed, and the macbook's join failed its roundtrip
+    // on every boot. Every format bump needs its frozen predecessor.
+    // Should: resolve a storage@3 artifact to the frozen v3 spec at
+    // ordinal 3, and build and verify it against its own hash.
+    #[test]
+    fn storage_v3_artifact_builds_against_its_own_hash() {
+        build_storage_artifact(&hopnet_storage::store::PRE_SCAN_INDEX_SNAPSHOT_SECTION);
+    }
+
+    // Impact: 2026.10.7 through 2026.10.10 sealed storage@5; the ledger
+    // step moves the hashed format_version to 6, so their seals (and the
+    // previous-release join fixture) need the frozen v5 spec.
+    // Should: resolve a storage@5 artifact to the frozen v5 spec at
+    // ordinal 5, build and verify it against its own hash, and
+    // fast-forward through step 0006.
+    #[test]
+    fn storage_v5_artifact_builds_against_its_own_hash() {
+        build_storage_artifact(&hopnet_storage::store::PRE_UPLOAD_LEDGER_SNAPSHOT_SECTION)
             .prepare("SELECT 1 FROM hopnet_storage_local_uploads LIMIT 0")
             .expect("the build fast-forwards through step 0006");
     }
@@ -1369,39 +1393,39 @@ mod tests {
     // fast-forward through step 0007.
     #[test]
     fn storage_v6_artifact_builds_against_its_own_hash() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
-        crate::db::snapshot::tests::seed(&conn);
-        let specs: Vec<&'static hopnet_common::SectionSpec> = crate::db::snapshot::sections()
-            .into_iter()
-            .map(|s| {
-                if s.name == "storage" {
-                    &hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION
-                } else {
-                    s
-                }
-            })
-            .collect();
-        let tx = conn.transaction().unwrap();
-        let (artifact, _manifest) =
-            hopnet_common::snapshot::serialize_snapshot(&tx, &specs).unwrap();
-        drop(tx);
-
-        let headers = hopnet_common::snapshot::read_section_headers(&artifact).unwrap();
-        let plan = crate::db::snapshot::resolve_import_plan(&headers).unwrap();
-        assert_eq!(plan.targets.get("storage"), Some(&6));
-
-        let scratch = rusqlite::Connection::open_in_memory().unwrap();
-        build_artifact_db(
-            &scratch,
-            &plan,
-            &artifact,
-            blake3::hash(&artifact).as_bytes(),
-        )
-        .unwrap();
-        scratch
+        build_storage_artifact(&hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION)
             .prepare("SELECT 1 FROM hopnet_storage_sweep_rotations LIMIT 0")
             .expect("the build fast-forwards through step 0007");
+    }
+
+    // Impact: 2026.10.14 and 2026.10.15 sealed storage@7 with raw X25519
+    // wraps; every mesh crossing the RFC-028 boundary imports through this
+    // path, and its wraps must arrive as grants its users can still find.
+    // Should: resolve a storage@7 artifact to the frozen v7 spec at
+    // ordinal 7, build and verify it against its own hash, and leave every
+    // wrap as a grant keyed by its recipient's key id after step 0008.
+    #[test]
+    fn storage_v7_artifact_builds_against_its_own_hash() {
+        let built = build_storage_artifact(&hopnet_storage::store::PRE_GRANT_SNAPSHOT_SECTION);
+        let user = hopnet_crypto::PublicKeyBundle::x25519_v1([0xBB; 32]).key_id();
+        // The seed's blob id is not a UUID, so read the row directly.
+        let (blob_id, grant): (String, hopnet_crypto::Grant) = built
+            .query_row(
+                "SELECT blob_id, grant FROM blob_access WHERE recipient_key_id = ?1",
+                rusqlite::params![user],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(blob_id, "blob1");
+        assert_eq!(grant.recipient(), user);
+        let mesh_grant = crate::db::mesh::get_mesh_grant(&built, &user)
+            .unwrap()
+            .expect("user 1's mesh grant, found by key id");
+        assert_eq!(mesh_grant.recipient(), user);
+        assert_eq!(
+            crate::db::mesh::get_mesh_pubkey(&built).unwrap(),
+            Some(hopnet_crypto::PublicKeyBundle::x25519_v1([0xAB; 32]))
+        );
     }
 
     // Should: refuse artifact headers this binary cannot place — an

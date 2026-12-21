@@ -10,6 +10,7 @@ description = "HopNet photos projection: encrypted consensus-tracked photo metad
 hopnet-common = { path = "../common", features = ["database"] }
 hopnet-projection = { path = "../hopnet-projection", optional = true }
 hopnet-storage = { path = "../hopnet-storage" }
+hopnet-crypto = { path = "../hopnet-crypto" }
 
 serde = { version = "1.0.219", features = ["derive"] }
 bincode = { version = "2.0.1", features = ["serde"] }
@@ -20,8 +21,6 @@ inventory = { version = "0.3.20", optional = true }
 hex = { version = "0.4.3", optional = true }
 
 [dev-dependencies]
-# content-serving tests wrap/unwrap real per-blob keys (RFC-028)
-hopnet-crypto = { path = "../hopnet-crypto" }
 # the test NoopNotifier satisfies ChangeNotifier::subscribe
 tokio = { version = "1", features = ["sync"] }
 

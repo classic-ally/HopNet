@@ -684,26 +684,11 @@ pub fn get_blob_access_for_user(
     data_block_id: &CustomUUID,
     user_id: i32,
 ) -> Result<Option<hopnet_storage::BlobAccess>, DatabaseError> {
-    // Projection half: user → pubkey; substrate half: pubkey-keyed wrap.
-    // The users table is HOST-owned; photos SQL may READ it (same SQLite DB —
-    // the ownership boundary is code, not schema), so this is a local lookup
-    // rather than a call into the host's users module.
-    use rusqlite::OptionalExtension;
-    let pubkey: Option<[u8; 32]> = conn
-        .query_row(
-            "SELECT x25519_pubkey FROM users WHERE user_id = ?",
-            params![user_id],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?
-        .map(|blob| <[u8; 32]>::try_from(blob).map_err(|_| DatabaseError::RecallError))
-        .transpose()?;
-    let pubkey = match pubkey {
-        Some(pubkey) => pubkey,
-        None => return Ok(None),
+    // Projection half: user → key id; substrate half: key-id-keyed wrap.
+    let Some(key) = crate::db::libraries::user_key_id(conn, user_id)? else {
+        return Ok(None);
     };
-    hopnet_storage::store::get_blob_access(conn, data_block_id, &pubkey)
+    hopnet_storage::store::get_blob_access(conn, data_block_id, &key)
         .map_err(|_| DatabaseError::RecallError)
 }
 

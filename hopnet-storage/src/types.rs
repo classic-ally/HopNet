@@ -1,5 +1,6 @@
 //! Substrate-owned wire/state types.
 
+use hopnet_crypto::{Grant, KeyId};
 use serde::{Deserialize, Serialize};
 
 pub use hopnet_common::{Blake3Hash, CustomUUID};
@@ -9,14 +10,20 @@ pub use hopnet_common::{Blake3Hash, CustomUUID};
 /// the blob's life (rekey mints a NEW blob id).
 pub type BlobId = CustomUUID;
 
-/// One grant of the mesh-wide X25519 private key to a member's pubkey
-/// (v1 wrap with the mesh-key wrap id). Replicated: rides the genesis and
-/// insert_user transactions into the `mesh_key_access` table.
+/// One grant of the mesh private key to a member, sealed under
+/// `WrapDomain::BLOB` bound to the mesh-key wrap id. Replicated: rides the
+/// genesis and insert_user transactions into the `mesh_key_access` table,
+/// keyed by the grant's recipient [`KeyId`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshKeyGrant {
-    pub recipient_pubkey: [u8; 32],
-    pub ephemeral_pubkey: [u8; 32],
-    pub wrapped_privkey: Vec<u8>, // 48 bytes (32 + 16 auth tag)
+    pub grant: Grant,
+}
+
+impl MeshKeyGrant {
+    /// Who can open it.
+    pub fn recipient(&self) -> KeyId {
+        self.grant.recipient()
+    }
 }
 
 /// One blob's placement commit: records the consensus height whose
@@ -85,18 +92,21 @@ impl FragmentAttestation {
     }
 }
 
-/// One wrap of a per-blob key to a recipient X25519 pubkey (v1 format).
-/// Replicated state: rides consensus transactions and lands in the
-/// `blob_access` table. Keyed by pubkey — the substrate is user-agnostic.
+/// One wrap of a per-blob key to one recipient, sealed under
+/// `WrapDomain::BLOB` bound to the blob id. Replicated state: rides
+/// consensus transactions and lands in the `blob_access` table, keyed by
+/// the grant's recipient [`KeyId`] — the substrate is user-agnostic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlobAccess {
     pub blob_id: BlobId,
-    /// Recipient's X25519 public key (a user's derived key or the mesh key).
-    pub recipient_pubkey: [u8; 32],
-    /// Fresh per-wrap ephemeral X25519 public key.
-    pub ephemeral_pubkey: [u8; 32],
-    /// ChaCha20-Poly1305(wrap_key, wrap_nonce, per_blob_key) — 48 bytes.
-    pub wrapped_key: Vec<u8>,
+    pub grant: Grant,
+}
+
+impl BlobAccess {
+    /// Who can open it: a user's key or the mesh key.
+    pub fn recipient(&self) -> KeyId {
+        self.grant.recipient()
+    }
 }
 
 #[cfg(test)]
@@ -115,48 +125,34 @@ mod golden {
     fn access() -> BlobAccess {
         BlobAccess {
             blob_id: blob_id(),
-            recipient_pubkey: [0x11; 32],
-            ephemeral_pubkey: [0x22; 32],
-            wrapped_key: vec![0x33; 48],
+            grant: Grant::from_x25519_v1(&[0x11; 32], &[0x22; 32], &[0x33; 48]).unwrap(),
         }
     }
 
-    // Impact: RFC-028 Phase 2 reshapes this wrap into a Grant; these bytes
-    // are the frozen predecessor that pre-boundary payloads and snapshot
-    // rows still carry.
-    // Should: encode the blob id, the bare recipient and ephemeral keys,
-    // then the length-prefixed wrap.
+    // Impact: rides every blob-creating and sharing transaction (drive
+    // stores it bincoded in incoming_shares.file_access); a change orphans
+    // stored shares.
+    // Should: encode the blob id, then the length-prefixed canonical grant.
     #[test]
-    fn blob_access_v1_golden_bytes() {
-        assert_eq!(
-            encode(&access()),
-            "10000000000000700080000000000000b11111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222230333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
-        );
+    fn blob_access_golden_bytes() {
+        assert_eq!(encode(&access()), "10000000000000700080000000000000b172000073d66a7b8c63f1c69ea96bb378a8a380f20c2de5d69376fceda49651b0ba8b6f2222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333");
     }
 
-    // Impact: rides genesis and insert_user; frozen predecessor of the
-    // Grant-based mesh grant.
-    // Should: encode the bare recipient and ephemeral keys, then the
-    // length-prefixed wrapped private key.
+    // Impact: rides genesis and insert_user into mesh_key_access.
+    // Should: encode the length-prefixed canonical grant.
     #[test]
-    fn mesh_key_grant_v1_golden_bytes() {
+    fn mesh_key_grant_golden_bytes() {
         let grant = MeshKeyGrant {
-            recipient_pubkey: [0x44; 32],
-            ephemeral_pubkey: [0x55; 32],
-            wrapped_privkey: vec![0x66; 48],
+            grant: Grant::from_x25519_v1(&[0x44; 32], &[0x55; 32], &[0x66; 48]).unwrap(),
         };
-        assert_eq!(
-            encode(&grant),
-            "4444444444444444444444444444444444444444444444444444444444444444555555555555555555555555555555555555555555555555555555555555555530666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
-        );
+        assert_eq!(encode(&grant), "7200009c83dcd16e69646e2be9e41453252c4c88c4ce85fef65e3f2ac49438bce5eddc5555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666");
     }
 
-    // Impact: every blob-creating transaction nests this op; frozen
-    // predecessor of the Grant-based access list.
-    // Should: encode the blob, its fragments and its access wraps in
+    // Impact: every blob-creating transaction nests this op.
+    // Should: encode the blob, its fragments and its access grants in
     // field order.
     #[test]
-    fn blob_insert_op_v1_golden_bytes() {
+    fn blob_insert_op_golden_bytes() {
         let op = BlobInsertOp {
             blob_id: blob_id(),
             integrity_hash: Blake3Hash::from_bytes([0x77; 32]),
@@ -174,7 +170,7 @@ mod golden {
         };
         assert_eq!(
             encode(&op),
-            "10000000000000700080000000000000b120777777777777777777777777777777777777777777777777777777777777777703fb00040110000000000000700080000000000000b1000110000000000000700080000000000000f1208888888888888888888888888888888888888888888888888888888888888888010110000000000000700080000000000000b11111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222230333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+            "10000000000000700080000000000000b120777777777777777777777777777777777777777777777777777777777777777703fb00040110000000000000700080000000000000b1000110000000000000700080000000000000f1208888888888888888888888888888888888888888888888888888888888888888010110000000000000700080000000000000b172000073d66a7b8c63f1c69ea96bb378a8a380f20c2de5d69376fceda49651b0ba8b6f2222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
         );
     }
 }

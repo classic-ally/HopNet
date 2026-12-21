@@ -215,14 +215,17 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
             });
         }
 
-        // Blob access wrap for user 0 — recipient pubkey MUST be user 0's
-        // actual x25519 pubkey (reads JOIN users on it).
+        // Blob access wrap for user 0 — the grant MUST name user 0's actual
+        // key (reads look wraps up by the user's key id).
         let user0_x25519 = keys::x25519_pubkey_from_seed(keys::USER_0_X25519_SEED);
         let file_access = vec![BlobAccess {
             blob_id: data_block_id.clone(),
-            recipient_pubkey: *user0_x25519.as_bytes(),
-            ephemeral_pubkey: [41u8 + db_idx as u8; 32],
-            wrapped_key: vec![0u8; 48],
+            grant: hopnet_crypto::Grant::from_x25519_v1(
+                user0_x25519.as_bytes(),
+                &[41u8 + db_idx as u8; 32],
+                &[0u8; 48],
+            )
+            .expect("48-byte wrap"),
         }];
 
         blob_ops.push(hopnet_storage::store::BlobInsertOp {

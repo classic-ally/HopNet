@@ -78,21 +78,27 @@ pub fn blob_access_for_user_with_conn(
     user_id: i32,
     per_blob_key: &hopnet_crypto::SymKey,
 ) -> Result<hopnet_storage::BlobAccess, DatabaseError> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT x25519_pubkey FROM users WHERE user_id = ?",
-            rusqlite::params![user_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-    let pubkey = match blob {
-        Some(blob) => pubkey_from_blob(blob)?,
-        None => return Err(DatabaseError::RecallError), // User not found
-    };
+    // User not found is a recall error, as before.
+    let pubkey = user_kem_key(conn, user_id)?.ok_or(DatabaseError::RecallError)?;
     hopnet_storage::crypto::wrap_blob_key(&blob_id, &pubkey, per_blob_key)
         .map_err(|_| DatabaseError::ProcessingError)
+}
+
+/// A user's key-encapsulation key (generation 0: `users.x25519_pubkey`),
+/// the key grants to them are addressed to. `Ok(None)` = no such user.
+pub fn user_kem_key(
+    conn: &rusqlite::Connection,
+    user_id: i32,
+) -> Result<Option<PublicKeyBundle>, DatabaseError> {
+    conn.query_row(
+        "SELECT x25519_pubkey FROM users WHERE user_id = ?",
+        rusqlite::params![user_id],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?
+    .map(pubkey_from_blob)
+    .transpose()
 }
 
 pub fn blob_access_for_user(

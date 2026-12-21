@@ -27,9 +27,9 @@ impl TransactionHandler for InsertUserHandler {
         >(tx.payload, bincode::config::standard())
         .map_err(|_| DatabaseError::InvalidPayload)?;
 
-        // Grant must target the new user's pubkey — a mismatched grant would
+        // Grant must target the new user's key — a mismatched grant would
         // strand the member outside all-users blobs.
-        if payload.mesh_grant.recipient_pubkey != *payload.user.x25519_pubkey.as_bytes() {
+        if payload.mesh_grant.recipient() != payload.user.x25519_pubkey.kem_key().key_id() {
             return Err(DatabaseError::InvalidPayload);
         }
 
