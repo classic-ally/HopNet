@@ -38,6 +38,18 @@ impl NodePublisher {
             dispatch: HttpDispatch::new(base_url, device_token)?,
         })
     }
+
+    /// As [`Self::new`], on a caller-configured client (see
+    /// [`HttpDispatch::with_client_builder`]).
+    pub fn with_client_builder(
+        base_url: &str,
+        device_token: &str,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            dispatch: HttpDispatch::with_client_builder(base_url, device_token, builder)?,
+        })
+    }
 }
 
 #[async_trait::async_trait]

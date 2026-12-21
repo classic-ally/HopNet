@@ -281,6 +281,7 @@ impl TestScenario for PhotosIngressPublish {
                 base_url(&nodes[0]),
                 "--device-token".into(),
                 token.to_string(),
+                "--insecure-tls".into(),
             ]
         };
         let publish_report = check_or_bail!(

@@ -340,6 +340,7 @@ impl TestScenario for PhotosIngressShared {
                 base_url(&nodes[0]),
                 "--device-token".into(),
                 token.to_string(),
+                "--insecure-tls".into(),
             ]
         };
         step!(

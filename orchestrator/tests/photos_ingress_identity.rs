@@ -70,6 +70,7 @@ fn publish_args(node: &NodeInfo, token: &str) -> Vec<String> {
         base_url(node),
         "--device-token".into(),
         token.to_string(),
+        "--insecure-tls".into(),
     ]
 }
 

@@ -84,6 +84,13 @@ enum Cmd {
         node_url: String,
         #[arg(long)]
         device_token: String,
+        /// Accept the node's self-signed certificate without checking it.
+        /// For orchestrator containers reached over their pinned-HTTPS
+        /// port (the orchestrator's own clients do the same; the
+        /// tls-pinned-https scenario covers real pinning). The daemon
+        /// itself talks loopback HTTP and never sets this.
+        #[arg(long)]
+        insecure_tls: bool,
     },
     /// Clear published_at on every photo (idempotency probe: a re-publish
     /// must confirm-first and report already_published, never re-submit).
@@ -355,9 +362,13 @@ async fn main() {
         Cmd::Publish {
             node_url,
             device_token,
+            insecure_tls,
         } => {
-            let publisher: Arc<dyn ingress_core::publish::Publisher> =
-                Arc::new(NodePublisher::new(&node_url, &device_token).expect("publisher"));
+            let client = reqwest::Client::builder().danger_accept_invalid_certs(insecure_tls);
+            let publisher: Arc<dyn ingress_core::publish::Publisher> = Arc::new(
+                NodePublisher::with_client_builder(&node_url, &device_token, client)
+                    .expect("publisher"),
+            );
             let cfg = ingress_core::publish::PublishConfig::default();
             let spool = data_dir.spool();
             let mut state = PublishState::default();

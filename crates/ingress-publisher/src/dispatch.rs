@@ -73,6 +73,17 @@ pub struct HttpDispatch {
 
 impl HttpDispatch {
     pub fn new(base_url: &str, device_token: &str) -> Result<Self, String> {
+        Self::with_client_builder(base_url, device_token, reqwest::Client::builder())
+    }
+
+    /// As [`Self::new`], on a caller-configured client: TLS trust for a
+    /// node reached other than over loopback HTTP (the e2e driver against
+    /// a container's pinned-HTTPS port).
+    pub fn with_client_builder(
+        base_url: &str,
+        device_token: &str,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, String> {
         // RFC-023: every request carries this build's identity. The
         // ingress crates sit outside the main workspace and cannot
         // inherit its version; hopnet-common is path-depped from the
@@ -83,7 +94,7 @@ impl HttpDispatch {
             hopnet_common::compat::CLIENT_VERSION_HEADER,
             reqwest::header::HeaderValue::from(hopnet_common::version::common_version_code()),
         );
-        let client = reqwest::Client::builder()
+        let client = builder
             .connect_timeout(std::time::Duration::from_secs(10))
             .default_headers(headers)
             .build()

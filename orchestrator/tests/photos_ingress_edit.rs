@@ -247,6 +247,7 @@ impl TestScenario for PhotosIngressEdit {
                 base_url(&nodes[0]),
                 "--device-token".into(),
                 api_key.clone(),
+                "--insecure-tls".into(),
             ]
         };
 
