@@ -184,7 +184,16 @@ impl GitReleaseProvider {
         let Some(release) = self.fetch_release_by_tag(&format!("v{version}")).await? else {
             return Ok(None);
         };
-        let Some((manifest_url, envelope_url)) = release_feed::core_asset_urls(&release, version)
+        self.core_of(&release, version).await
+    }
+
+    /// [`Self::fetch_core`] for a release already in hand.
+    pub async fn core_of(
+        &self,
+        release: &ForgejoRelease,
+        version: &str,
+    ) -> Result<Option<release_feed::manifest::VerifiedCore>, ProviderError> {
+        let Some((manifest_url, envelope_url)) = release_feed::core_asset_urls(release, version)
         else {
             return Ok(None);
         };
@@ -193,6 +202,71 @@ impl GitReleaseProvider {
         release_feed::manifest::verify_core(&manifest, &envelope, version, super::RELEASE_POLICY)
             .map(Some)
             .map_err(|e| ProviderError::Permanent(format!("core manifest of v{version}: {e}")))
+    }
+
+    /// An asset's envelope, verified against its core manifest under
+    /// this release's policy; a failure is `Permanent`.
+    pub async fn fetch_asset_envelope(
+        &self,
+        core: &release_feed::manifest::VerifiedCore,
+        url: &str,
+    ) -> Result<release_feed::manifest::VerifiedAsset, ProviderError> {
+        let envelope = self.fetch_small(url).await?;
+        release_feed::manifest::verify_asset_envelope(core, &envelope, super::RELEASE_POLICY)
+            .map_err(|e| ProviderError::Permanent(format!("{url}: {e}")))
+    }
+
+    /// Stream an asset into `dest`, checked as it arrives: the first byte
+    /// past the envelope's size stops the download (a hostile server can't
+    /// fill the disk), and the exact size and digest must match before
+    /// this returns. A mismatch is `Permanent`; the caller removes `dest`.
+    pub async fn download_checked(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        expected: &release_feed::manifest::VerifiedAsset,
+    ) -> Result<(), ProviderError> {
+        use tokio::io::AsyncWriteExt;
+        let mut response = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(30 * 60))
+            .send()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("request: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError::Transient(format!("{status} from {url}")));
+        }
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| ProviderError::Permanent(format!("create {}: {e}", dest.display())))?;
+        let mut check = release_feed::manifest::AssetCheck::new(expected);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("body: {e}")))?
+        {
+            check
+                .update(&chunk)
+                .map_err(|e| ProviderError::Permanent(format!("{url}: {e}")))?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ProviderError::Permanent(format!("write {}: {e}", dest.display())))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| ProviderError::Permanent(format!("write {}: {e}", dest.display())))?;
+        check.finish().map_err(|e| match e {
+            // A body that ends early is a dropped connection as often as a
+            // lie; the next tick downloads it again.
+            release_feed::manifest::ManifestError::AssetSizeMismatch { size, got }
+                if got < size =>
+            {
+                ProviderError::Transient(format!("{url}: {e}"))
+            }
+            e => ProviderError::Permanent(format!("{url}: {e}")),
+        })
     }
 
     /// A small asset (manifest, envelope), refused past [`SMALL_ASSET_MAX`]

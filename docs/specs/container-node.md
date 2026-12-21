@@ -262,9 +262,15 @@ binary is the unit of truth, and its envelope is its certificate.
 - **What `report()` claims**
   - `staged: X` only when the directory, its provenance, and the
     binary's own `--version` agree, re-checked on every report
+  - never for the version `activation-refused` names: this node can't
+    run it, so it doesn't claim it, and the mesh can't start another
+    attempt at it here until a human clears the file or a newer release
+    supersedes it
 - **Retention**
-  - kept: what `profile` and `profile.prev` point at, and the newest
-    staged version; everything else is deleted after a successful flip
+  - kept: what `profile` and `profile.prev` point at, and every staged
+    version newer than `profile` (a later boundary may require any of
+    them, not only the newest); older generations are deleted after a
+    successful flip; a `.partial-*` staging in progress is left alone
   - a static binary is tens of MB, so a few releases fit well under the
     upload floor's 10 GiB
 - **Fetching from the forge**
@@ -557,9 +563,26 @@ binary is the unit of truth, and its envelope is its certificate.
       manifest's rev. It passes (three nodes stage, record the rev and
       the unsigned policy, cross into epoch 2). In this dev VM the nix
       daemon lacks the `kvm` feature, so the driver ran directly.)*
-- [ ] S5 — the `linux-artifact` provider: staging, `report()`, retention,
+- [x] S5 — the `linux-artifact` provider: staging, `report()`, retention,
       the `ActivationEnv` arm, `activation-refused`; unit-tested against
       a stub feed and stub binaries (the fake-nix pattern).
+      *(As built, 2026-12-22: `src/upgrade/linux_artifact.rs`, the third
+      `ActivationEnv` arm, selected by `HOPNET_UPGRADE_PROVIDER=linux-artifact`
+      plus `HOPNET_LAUNCH_ROOT`; without the root it warns and stays off.
+      Inert until S6/S7 set that env. The download streams through
+      `AssetCheck`, so a body longer than the envelope's `size` stops
+      mid-stream; a short body is transient, anything else permanent.
+      `activation-refused` is read only: such a version is refused at
+      stage, at flip, and never reported staged. Retention changed from
+      the draft ("the newest") to every version newer than `profile`.
+      Exec retries briefly on ETXTBSY: a child forked elsewhere in the
+      process can hold a just-written binary's write descriptor.
+      Verified: unit tests against a stub forge (axum on loopback) with
+      the real producer types: stages and reports, refuses a body one
+      byte long and a tampered byte, waits on a missing envelope, and the
+      activation, refusal, crash-loop, and retention cases; an ignored
+      test staged the real 46 MiB x86_64 binary from `dist/static` with
+      envelopes from `hopnet-release assemble`, and flipped to it.)*
 - [ ] S6 — `hopnet launch` and `hopnet health`: seeding through
       `seed-guard`, `layout`, the lock, the `noexec` check, accounting,
       signal forwarding, `PR_SET_PDEATHSIG`; the node reads

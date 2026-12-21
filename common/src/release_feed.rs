@@ -58,6 +58,20 @@ pub fn app_asset_urls(release: &ForgejoRelease, version: &str) -> Option<(String
     ))
 }
 
+/// Find a release's static binary + envelope URLs for one target
+/// (RFC-029), if both are attached.
+pub fn static_asset_urls(
+    release: &ForgejoRelease,
+    version: &str,
+    target: &str,
+) -> Option<(String, String)> {
+    let asset = manifest::static_asset_name(version, target);
+    Some((
+        asset_url(release, &asset)?,
+        asset_url(release, &manifest::envelope_name(&asset))?,
+    ))
+}
+
 /// Find a release's core manifest + envelope URLs (RFC-029), if both are
 /// attached; a release without them has nothing to stage yet.
 pub fn core_asset_urls(release: &ForgejoRelease, version: &str) -> Option<(String, String)> {
@@ -310,5 +324,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core_asset_urls(&manifest_only, "2026.12.1"), None);
+    }
+
+    // Should: return a target's binary and envelope URLs when both are
+    // attached.
+    // Should not: return another target's binary, or a binary without its
+    // envelope.
+    #[test]
+    fn static_asset_urls_pick_this_target_with_its_envelope() {
+        let release: ForgejoRelease = serde_json::from_str(
+            r#"{"tag_name": "v2026.12.1", "assets": [
+                {"name": "hopnet-v2026.12.1-x86_64-unknown-linux-musl", "browser_download_url": "https://x/b"},
+                {"name": "hopnet-v2026.12.1-x86_64-unknown-linux-musl.sig", "browser_download_url": "https://x/s"},
+                {"name": "hopnet-v2026.12.1-aarch64-unknown-linux-musl", "browser_download_url": "https://x/a"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            static_asset_urls(&release, "2026.12.1", "x86_64-unknown-linux-musl"),
+            Some(("https://x/b".into(), "https://x/s".into()))
+        );
+        assert_eq!(
+            static_asset_urls(&release, "2026.12.1", "aarch64-unknown-linux-musl"),
+            None
+        );
     }
 }

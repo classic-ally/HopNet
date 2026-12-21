@@ -843,7 +843,11 @@ Cross-platform desktop application providing file management and network adminis
       node's nix provider stages the release's core-manifest rev
       (`?ref=refs/tags/vX&rev=…`), checks its narHash before building,
       and waits while a release has no manifest; hopnet-mount stays on
-      tags. S5–S9 not started.
+      tags. S5 shipped 2026-12-22: the `linux-artifact` provider stages
+      the static binary under its envelope into `HOPNET_LAUNCH_ROOT`,
+      flips relative `profile` links at the boundary, and honours
+      `activation-refused`; inert until the launcher (S6) and image (S7)
+      set its env. S6–S9 not started.
 - [ ] Hotfix lane — same-code releases
       ([RFC-021 addendum](specs/nix-upgrade-provider.md#addendum-the-hotfix-lane-same-code-releases),
       Draft 2026-10-01): a `v2026.10.2a` tag carries new bytes under an

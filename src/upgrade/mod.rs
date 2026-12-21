@@ -9,6 +9,7 @@
 pub mod git_release;
 pub mod handlers;
 pub mod jobs;
+pub mod linux_artifact;
 pub mod macos_app;
 pub mod nix_provider;
 pub mod routes;
@@ -45,12 +46,13 @@ pub struct NodeStagedVersion {
 /// rather than a trait: activation must stay synchronously callable from
 /// the seal-work thread and the pre-pool boot path, and there are exactly
 /// as many arms as deployment classes with a wrapper (RFC-021 nix,
-/// RFC-026 macos-app). Report-only deployments resolve to None and keep
+/// RFC-026 macos-app, RFC-029 linux-artifact). Report-only deployments resolve to None and keep
 /// the git-release baseline.
 #[derive(Debug, Clone)]
 pub enum ActivationEnv {
     Nix(nix_provider::NixEnv),
     MacApp(macos_app::MacEnv),
+    LinuxArtifact(linux_artifact::ArtifactEnv),
 }
 
 impl ActivationEnv {
@@ -58,6 +60,9 @@ impl ActivationEnv {
         match std::env::var("HOPNET_UPGRADE_PROVIDER").ok().as_deref() {
             Some("nix") => nix_provider::NixEnv::from_env().map(Self::Nix),
             Some("macos-app") => macos_app::MacEnv::from_env().map(Self::MacApp),
+            Some(linux_artifact::PROVIDER) => {
+                linux_artifact::ArtifactEnv::from_env().map(Self::LinuxArtifact)
+            }
             _ => None,
         }
     }
@@ -66,6 +71,7 @@ impl ActivationEnv {
         match self {
             Self::Nix(_) => "nix",
             Self::MacApp(_) => "macos-app",
+            Self::LinuxArtifact(_) => linux_artifact::PROVIDER,
         }
     }
 
@@ -73,6 +79,7 @@ impl ActivationEnv {
         match self {
             Self::Nix(env) => env.auto_stage,
             Self::MacApp(env) => env.auto_stage,
+            Self::LinuxArtifact(env) => env.auto_stage,
         }
     }
 
@@ -80,6 +87,7 @@ impl ActivationEnv {
         match self {
             Self::Nix(env) => env.auto_activate,
             Self::MacApp(env) => env.auto_activate,
+            Self::LinuxArtifact(env) => env.auto_activate,
         }
     }
 
@@ -90,6 +98,7 @@ impl ActivationEnv {
         match self {
             Self::Nix(env) => nix_provider::try_activate_with(env, required_code),
             Self::MacApp(env) => macos_app::try_activate_with(env, required_code),
+            Self::LinuxArtifact(env) => linux_artifact::try_activate_with(env, required_code),
         }
     }
 }
