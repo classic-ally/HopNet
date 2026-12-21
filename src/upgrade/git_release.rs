@@ -16,9 +16,60 @@ pub struct GitReleaseProvider {
     client: reqwest::Client,
 }
 
+/// TLS for every request to the forge: rustls with the ring provider chosen
+/// explicitly (as `crate::tls::server_config` does), never a process
+/// default, over [`release_root_store`] (RFC-029 S1).
+///
+/// The one place the release client's provider is assembled: RFC-028
+/// points this at its shared hybrid provider.
+pub fn release_tls_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports the default protocol versions")
+    .with_root_certificates(release_root_store())
+    .with_no_client_auth()
+}
+
+/// The bundled webpki roots, so a static binary in an image with no CA
+/// bundle still reaches the forge, plus whatever the host trusts (system
+/// store, `SSL_CERT_FILE`, `SSL_CERT_DIR`), as native-tls did: a
+/// TLS-intercepting proxy's CA keeps working. The host's half is best
+/// effort; certificates it can't parse are skipped.
+fn release_root_store() -> rustls::RootCertStore {
+    let native = rustls_native_certs::load_native_certs();
+    if !native.errors.is_empty() {
+        tracing::debug!(
+            errors = native.errors.len(),
+            "release client: some host roots could not be loaded"
+        );
+    }
+    merge_host_roots(native.certs)
+}
+
+/// The pure half of [`release_root_store`], apart from the environment so
+/// tests never mutate `SSL_CERT_FILE` (every reqwest client in the process
+/// reads it).
+fn merge_host_roots(
+    host: Vec<rustls::pki_types::CertificateDer<'static>>,
+) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let (added, skipped) = roots.add_parsable_certificates(host);
+    tracing::debug!(
+        added,
+        skipped,
+        "release client: host roots merged over webpki"
+    );
+    roots
+}
+
 impl GitReleaseProvider {
     pub fn new(releases_url: String) -> Self {
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(release_tls_config())
             .timeout(std::time::Duration::from_secs(15))
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
@@ -170,6 +221,25 @@ impl UpgradeProvider for GitReleaseProvider {
 mod tests {
     use super::*;
 
+    // Impact: without the host's roots, a node behind a TLS-intercepting
+    // proxy (or a dev VM whose forge traffic is proxied) can't reach the
+    // forge at all; native-tls honoured them, so dropping OpenSSL must too.
+    // Should: trust the bundled webpki roots plus every parsable host root.
+    // Should not: let an unparsable host certificate drop the rest.
+    #[test]
+    fn release_root_store_merges_host_roots_over_webpki() {
+        let proxy_ca = rcgen::generate_simple_self_signed(vec!["forge-proxy.invalid".into()])
+            .unwrap()
+            .cert
+            .der()
+            .clone();
+        let garbage = rustls::pki_types::CertificateDer::from(vec![0u8; 16]);
+
+        let roots = merge_host_roots(vec![garbage, proxy_ca]);
+
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len() + 1);
+    }
+
     // Should: map every feed entry to an unstaged AvailableVersion —
     // staging claims are the nix provider's to make, never the feed's.
     #[test]
@@ -197,6 +267,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // Impact: RFC-028 rewires the forge client's TLS through this one
+    // function; a client that silently fell back to another provider (or
+    // to native-tls) would escape that.
+    // Should: build the release client on the ring provider's cipher suites.
+    #[test]
+    fn release_tls_config_uses_the_ring_provider() {
+        let config = release_tls_config();
+        let suites = |p: &rustls::crypto::CryptoProvider| -> Vec<_> {
+            p.cipher_suites.iter().map(|s| s.suite()).collect()
+        };
+        assert_eq!(
+            suites(config.crypto_provider()),
+            suites(&rustls::crypto::ring::default_provider())
+        );
+        // And reqwest accepts it as a preconfigured backend.
+        GitReleaseProvider::new(GitReleaseProvider::default_releases_url());
     }
 
     // Should: derive the default releases URL from the crate's

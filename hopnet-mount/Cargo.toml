@@ -11,7 +11,9 @@ description = "Linux FUSE mount daemon projecting the HopNet drive (RFC-018)"
 async-stream = "0.3.6"
 hopnet-common = { path = "../common" }
 bytes = "1.10.1"
-reqwest = { version = "0.12.19", features = ["json", "multipart", "stream"] }
+# No default features: `default-tls` links OpenSSL (RFC-029 S1); rustls with
+# the bundled webpki roots plus the host's, the other defaults kept explicitly.
+reqwest = { version = "0.12.19", default-features = false, features = ["json", "multipart", "stream", "charset", "http2", "system-proxy", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0"
 # sync/time/rt only — no IO driver linked; the platform-neutral core
@@ -32,7 +34,7 @@ secret-service = { version = "5.1", features = ["rt-tokio-crypto-rust"] }
 
 [dev-dependencies]
 libc = "0.2"
-reqwest = { version = "0.12.19", features = ["json", "multipart"] }
+reqwest = { version = "0.12.19", default-features = false, features = ["json", "multipart", "charset", "http2", "system-proxy", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 serde_json = "1.0"
 tempfile = "3"
 tokio = { version = "1.45.1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
