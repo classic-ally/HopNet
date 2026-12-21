@@ -207,14 +207,12 @@ pub static HTTPS_KX: hopnet_comms::kx::KxTally = hopnet_comms::kx::KxTally::new(
 /// The last group each paired device connected with: the devices a cut
 /// to hybrid-only would refuse are the ones whose last group is classical.
 /// In memory: it describes the current release's connections only.
-static DEVICE_KX: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            (Option<rustls::NamedGroup>, chrono::DateTime<chrono::Utc>),
-        >,
-    >,
-> = std::sync::LazyLock::new(Default::default);
+static DEVICE_KX: std::sync::LazyLock<std::sync::Mutex<DeviceGroups>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Device id → (last negotiated group, when).
+type DeviceGroups =
+    std::collections::HashMap<String, (Option<rustls::NamedGroup>, chrono::DateTime<chrono::Utc>)>;
 
 /// Record the group a device's request arrived on, if it came over TLS.
 pub fn record_device_group(device_id: &str, group: Option<NegotiatedGroup>) {
