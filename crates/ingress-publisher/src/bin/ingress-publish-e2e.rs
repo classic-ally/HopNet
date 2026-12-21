@@ -356,7 +356,8 @@ async fn main() {
             node_url,
             device_token,
         } => {
-            let publisher = NodePublisher::new(&node_url, &device_token).expect("publisher");
+            let publisher: Arc<dyn ingress_core::publish::Publisher> =
+                Arc::new(NodePublisher::new(&node_url, &device_token).expect("publisher"));
             let cfg = ingress_core::publish::PublishConfig::default();
             let spool = data_dir.spool();
             let mut state = PublishState::default();

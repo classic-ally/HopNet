@@ -1,5 +1,5 @@
-use crate::db::{self, Blake3Hash, CustomUUID, devices::get_device_by_id};
-use crate::{AppState, UserKeys, auth};
+use crate::db::{Blake3Hash, CustomUUID, devices::get_device_by_id};
+use crate::{AppState, auth};
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -114,25 +114,16 @@ pub async fn device_token_auth_middleware(
             status_code: StatusCode::UNAUTHORIZED,
         })?;
 
-        let privkey = auth::unwrap_user_key_from_device(&secret_bytes, &device.wrapped_user_key)
-            .map_err(|_| DeviceTokenAuthError {
-                message: "Failed to unwrap device key".to_string(),
-                status_code: StatusCode::UNAUTHORIZED,
-            })?;
+        let unwrap_failed = |_| DeviceTokenAuthError {
+            message: "Failed to unwrap device key".to_string(),
+            status_code: StatusCode::UNAUTHORIZED,
+        };
+        let custody =
+            hopnet_crypto::UserCustody::from_device_wrap(&secret_bytes, &device.wrapped_user_key)
+                .map_err(unwrap_failed)?;
 
-        let pubkey = db::PubKey(privkey.verifying_key());
-        let (siv_key, siv_nonce) = auth::derive_siv_key_from_user(&privkey, "file_path");
-        let user_keys = UserKeys {
-            private_key: privkey,
-            public_key: pubkey,
-        };
         let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
-        let session = auth::SessionEntry {
-            user_keys,
-            siv_key,
-            siv_nonce,
-            expires_at,
-        };
+        let session = auth::SessionEntry::new(custody, expires_at).map_err(unwrap_failed)?;
 
         let inserted = {
             let mut store = app_state.session_store.write().await;

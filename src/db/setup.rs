@@ -47,6 +47,20 @@ pub fn initialize_sequences_tx(tx: &rusqlite::Transaction) -> Result<(), Databas
     Ok(())
 }
 
+/// Mint the mesh-wide key (RFC-014) and grant it to the founding user:
+/// the mesh public key and user 0's `mesh_key_access` row.
+pub(crate) fn genesis_mesh_key(
+    founder: &crate::db::types::XPubKey,
+) -> Result<([u8; 32], hopnet_storage::MeshKeyGrant), hopnet_crypto::CryptoError> {
+    let founder = founder.kem_key();
+    let (_, mesh_key, grant) = hopnet_crypto::MeshCustody::generate_with_grant(&founder)?;
+    let mesh_pubkey = *mesh_key
+        .as_legacy_bytes()
+        .ok_or(hopnet_crypto::CryptoError::Malformed("mesh public key"))?;
+    let grant = hopnet_storage::MeshKeyGrant::from_grant(&founder, &grant)?;
+    Ok((mesh_pubkey, grant))
+}
+
 /// Initialize a new HopNet network: create the genesis transaction, apply it
 /// through the dispatch table (sequences, user 0, node 0, first validator),
 /// record this node's identity, and install the malachite genesis — the
@@ -70,22 +84,10 @@ pub fn post_initial_setup(
     // Mesh-wide keypair (RFC-014): generated once at genesis; privkey wrapped
     // to user 0's X25519 pubkey. Wrap bytes go INTO the payload so replay is
     // deterministic.
-    let mesh_secret = x25519_dalek::StaticSecret::random_from_rng(chacha20poly1305::aead::OsRng);
-    let mesh_pubkey = x25519_dalek::PublicKey::from(&mesh_secret);
-    let (mesh_eph, mesh_wrapped) = hopnet_storage::crypto::wrap_mesh_privkey(
-        &mesh_pubkey,
-        &mesh_secret,
-        user.x25519_pubkey.as_x25519(),
-    )
-    .map_err(|e| {
+    let (mesh_pubkey, mesh_grant) = genesis_mesh_key(&user.x25519_pubkey).map_err(|e| {
         tracing::error!("post_initial_setup: mesh key wrap failed: {e}");
         DatabaseError::ProcessingError
     })?;
-    let mesh_grant = hopnet_storage::MeshKeyGrant {
-        recipient_pubkey: *user.x25519_pubkey.as_x25519().as_bytes(),
-        ephemeral_pubkey: mesh_eph,
-        wrapped_privkey: mesh_wrapped,
-    };
 
     // Mesh storage policy seed (RFC-STORAGE-002): mesh-creation-time input,
     // NOT runtime config — the rows land in replicated state, so every node
@@ -103,7 +105,7 @@ pub fn post_initial_setup(
     let genesis_payload = GenesisPayload {
         user: user.clone(),
         node: node.clone(),
-        mesh_pubkey: *mesh_pubkey.as_bytes(),
+        mesh_pubkey,
         mesh_grant,
         storage_policy,
         consensus_policy,

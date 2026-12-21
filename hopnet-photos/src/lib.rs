@@ -13,29 +13,10 @@
 //!
 //! The `projection` feature (default-on) gates the server half — handlers,
 //! DB, GC, cron, and the `Projection` trait impl. Without it (photos-core
-//! builds), only the envelope wire types and `METADATA_KEY_WRAP_DOMAIN`
-//! are exported.
+//! builds), only the envelope wire types are exported. The wrap domains are
+//! hopnet-crypto's `WrapDomain::PHOTO_METADATA` and `PHOTO_LIBRARY` (RFC-028).
 
 pub mod envelopes;
-
-/// Domain-separation constant for per-photo metadata key wrapping.
-/// New context strings give clean separation from the substrate's blob-key
-/// domain (BLOB_WRAP_DOMAIN), preventing cross-domain key transplantation.
-pub const METADATA_KEY_WRAP_DOMAIN: hopnet_storage::WrapDomain = hopnet_storage::WrapDomain {
-    key_context: "hopnet-photos metadata_key v1",
-    nonce_context: "hopnet-photos metadata_nonce v1",
-};
-
-/// Domain-separation constant for shared-library key wrapping (the
-/// per-member wrap in `shared_library_keys` / `shared_library_invites`).
-/// The wrap id is the library id's bytes, so a wrap cannot be
-/// transplanted between libraries. The library key encrypts the library
-/// name today and is the seam for the future library-scoped cloud
-/// fingerprint key.
-pub const LIBRARY_KEY_WRAP_DOMAIN: hopnet_storage::WrapDomain = hopnet_storage::WrapDomain {
-    key_context: "hopnet-photos library_key v1",
-    nonce_context: "hopnet-photos library_nonce v1",
-};
 
 #[cfg(feature = "projection")]
 pub mod db;

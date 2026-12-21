@@ -14,7 +14,7 @@ use hopnet_common::Blake3Hash;
 
 /// Maximum accepted fragment wire size: one encrypted max-size fragment.
 pub fn max_fragment_wire_size() -> usize {
-    crate::crypto::calculate_encrypted_chunk_length(crate::rs::MAX_FRAGMENT_SIZE)
+    hopnet_crypto::encrypted_chunk_len(crate::rs::MAX_FRAGMENT_SIZE)
 }
 
 /// Health probe: does this node hold a valid copy of the fragment?

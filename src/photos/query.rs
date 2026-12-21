@@ -553,11 +553,9 @@ pub fn read_photo_library_scopes(
     Ok(rows)
 }
 
-fn pubkey_from_blob(blob: Vec<u8>) -> Result<hopnet_storage::x25519_dalek::PublicKey, String> {
-    let arr: [u8; 32] = blob
-        .try_into()
-        .map_err(|_| "x25519_pubkey not 32 bytes".to_string())?;
-    Ok(hopnet_storage::x25519_dalek::PublicKey::from(arr))
+fn pubkey_from_blob(blob: Vec<u8>) -> Result<[u8; 32], String> {
+    blob.try_into()
+        .map_err(|_| "x25519_pubkey not 32 bytes".to_string())
 }
 
 /// Recipients for a publish by `user_id`. `library_id == None` is the
@@ -661,10 +659,19 @@ mod tests {
         pool
     }
 
+    /// The X25519 public key bytes of the user custody restored from `seed`.
+    fn kem_bytes(seed: &[u8; 32]) -> [u8; 32] {
+        use hopnet_crypto::Custody;
+        *hopnet_crypto::UserCustody::from_keychain(seed)
+            .kem_key()
+            .as_legacy_bytes()
+            .unwrap()
+    }
+
     fn insert_user(
         pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
         user_id: i32,
-        pubkey: &hopnet_storage::x25519_dalek::PublicKey,
+        pubkey: &[u8; 32],
     ) {
         pool.get()
             .unwrap()
@@ -675,7 +682,7 @@ mod tests {
                     user_id,
                     format!("user{user_id}"),
                     vec![0u8; 32],
-                    pubkey.as_bytes().to_vec(),
+                    pubkey.to_vec(),
                     vec![0u8; 32],
                     vec![0u8; 16],
                 ],
@@ -700,17 +707,15 @@ mod tests {
         let fragments_dir = temp_dir.path().to_str().unwrap().to_string();
         let pool = test_pool();
 
-        let owner_secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xD4; 32]);
-        let owner_pubkey = hopnet_storage::x25519_dalek::PublicKey::from(&owner_secret);
-        insert_user(&pool, 7, &owner_pubkey);
-        let bystander_pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0xE5; 32]),
-        );
-        insert_user(&pool, 8, &bystander_pubkey);
+        use hopnet_crypto::Custody;
+        let owner = hopnet_crypto::UserCustody::from_keychain(&[0xD4; 32]);
+        let owner_kem = owner.kem_key();
+        insert_user(&pool, 7, owner_kem.as_legacy_bytes().unwrap());
+        insert_user(&pool, 8, &kem_bytes(&[0xE5; 32]));
 
         let plaintext: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
         let blob_id = hopnet_common::CustomUUID::new(None);
-        let per_blob_key = chacha20poly1305::Key::from([0x55; 32]);
+        let per_blob_key = hopnet_crypto::SymKey::from_bytes([0x55; 32]);
         let mut blob_op = crate::storage_host::routes::process_uploaded_file(
             Cursor::new(plaintext.clone()),
             plaintext.len(),
@@ -722,7 +727,7 @@ mod tests {
         .await
         .unwrap();
         blob_op.access = vec![
-            hopnet_storage::crypto::wrap_blob_key(&blob_id, &owner_pubkey, &per_blob_key).unwrap(),
+            hopnet_storage::crypto::wrap_blob_key(&blob_id, &owner_kem, &per_blob_key).unwrap(),
         ];
 
         let photo_id = hopnet_common::CustomUUID::new(None);
@@ -761,12 +766,8 @@ mod tests {
 
         let grant =
             read_resource_grant(&pool, 7, &photo_id, ResourceKind::Original).expect("owner grant");
-        let key = hopnet_storage::crypto::unwrap_blob_key(
-            &grant.access,
-            &hopnet_storage::StaticRecipient(owner_secret),
-        )
-        .unwrap();
-        assert_eq!(key.as_slice(), per_blob_key.as_slice());
+        let key = hopnet_storage::crypto::unwrap_blob_key(&grant.access, &owner).unwrap();
+        assert_eq!(key.expose_bytes(), per_blob_key.expose_bytes());
 
         let stream =
             hopnet_storage::api::get_local(fragments_dir.clone(), grant.manifest, Some(key), None);
@@ -830,9 +831,7 @@ mod tests {
     #[test]
     fn committed_probe_reports_own_photo() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x11; 32]),
-        );
+        let pubkey = kem_bytes(&[0x11; 32]);
         insert_user(&pool, 7, &pubkey);
         let photo_id = hopnet_common::CustomUUID::new(None);
         insert_photo_row(&pool, &photo_id, 7);
@@ -849,9 +848,7 @@ mod tests {
     #[test]
     fn committed_probe_hides_foreign_and_absent_photos() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x22; 32]),
-        );
+        let pubkey = kem_bytes(&[0x22; 32]);
         insert_user(&pool, 7, &pubkey);
         insert_user(&pool, 8, &pubkey);
         let photo_id = hopnet_common::CustomUUID::new(None);
@@ -892,9 +889,7 @@ mod tests {
     #[test]
     fn fingerprint_probe_matches_and_filters_owner() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x33; 32]),
-        );
+        let pubkey = kem_bytes(&[0x33; 32]);
         insert_user(&pool, 7, &pubkey);
         insert_user(&pool, 8, &pubkey);
         let mine = hopnet_common::CustomUUID::new(None);
@@ -914,9 +909,7 @@ mod tests {
     #[test]
     fn fingerprint_probe_resolves_tombstoned_photo() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x44; 32]),
-        );
+        let pubkey = kem_bytes(&[0x44; 32]);
         insert_user(&pool, 7, &pubkey);
         let photo_id = hopnet_common::CustomUUID::new(None);
         insert_photo_row_with_fp(&pool, &photo_id, 7, "dd44");
@@ -939,9 +932,7 @@ mod tests {
     #[test]
     fn responsibility_read_reports_holder() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x55; 32]),
-        );
+        let pubkey = kem_bytes(&[0x55; 32]);
         insert_user(&pool, 7, &pubkey);
         let device_id = hopnet_common::CustomUUID::new(None);
         {
@@ -1020,9 +1011,7 @@ mod tests {
     #[test]
     fn shared_fingerprint_probe_matches_any_member() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x66; 32]),
-        );
+        let pubkey = kem_bytes(&[0x66; 32]);
         insert_user(&pool, 7, &pubkey);
         insert_user(&pool, 8, &pubkey);
         let lib_a = hopnet_common::CustomUUID::new(None);
@@ -1057,9 +1046,7 @@ mod tests {
     #[test]
     fn shared_fingerprint_probe_resolves_tombstoned() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x77; 32]),
-        );
+        let pubkey = kem_bytes(&[0x77; 32]);
         insert_user(&pool, 7, &pubkey);
         let lib = hopnet_common::CustomUUID::new(None);
         insert_library_with_member(&pool, &lib, 7);
@@ -1084,9 +1071,7 @@ mod tests {
     #[test]
     fn responsibility_reads_are_scoped() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x88; 32]),
-        );
+        let pubkey = kem_bytes(&[0x88; 32]);
         insert_user(&pool, 7, &pubkey);
         let lib = hopnet_common::CustomUUID::new(None);
         insert_library_with_member(&pool, &lib, 7);
@@ -1135,9 +1120,7 @@ mod tests {
     #[test]
     fn photo_scopes_distinct_and_ignore_unknown() {
         let pool = test_pool();
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(
-            &hopnet_storage::x25519_dalek::StaticSecret::from([0x99; 32]),
-        );
+        let pubkey = kem_bytes(&[0x99; 32]);
         insert_user(&pool, 7, &pubkey);
         let lib = hopnet_common::CustomUUID::new(None);
         insert_library_with_member(&pool, &lib, 7);

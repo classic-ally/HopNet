@@ -633,8 +633,7 @@ pub async fn get_file_fragment_distribution(
         Err(e) => return e.into_response(),
     };
 
-    let encrypted_path = match encrypt_path(params.path, &session.siv_key, &session.siv_nonce).await
-    {
+    let encrypted_path = match encrypt_path(params.path, &session.paths).await {
         Ok(path) => path,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };

@@ -1,5 +1,3 @@
-use aes_siv::{Key, Nonce, siv::Aes256Siv};
-use argon2::{Algorithm, Argon2 as Argon2Raw, Params, Version};
 use axum::http;
 use axum::{
     Extension, Json,
@@ -9,31 +7,67 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use chacha20poly1305::{
-    ChaCha20Poly1305,
-    aead::{Aead, KeyInit},
-};
 use chrono::{Duration, TimeDelta, Utc};
+use hopnet_crypto::{CryptoError, Custody, PathCipher, UserCustody};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, decode, encode};
 use jsonwebtoken::{TokenData, Validation};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::AppState;
 use crate::db;
-use crate::db::types::XPubKey;
-use crate::{AppState, PrivKey};
 
+/// A signed-in user: their custody (RFC-028 I3), the drive path cipher it
+/// hands out, and when the session lapses. Cloned per request; the custody
+/// is shared, never copied.
 #[derive(Clone, Debug)]
 pub struct SessionEntry {
-    pub user_keys: crate::UserKeys,
-    pub siv_key: Key<Aes256Siv>,
-    pub siv_nonce: Nonce,
+    pub custody: Arc<UserCustody>,
+    pub paths: PathCipher,
     pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
+impl SessionEntry {
+    pub fn new(
+        custody: UserCustody,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, CryptoError> {
+        Ok(SessionEntry {
+            paths: custody.path_cipher()?,
+            custody: Arc::new(custody),
+            expires_at,
+        })
+    }
+
+    /// What this session grants a projection.
+    pub fn user_session(&self) -> hopnet_projection::host::UserSession {
+        hopnet_projection::host::UserSession {
+            custody: self.custody.clone(),
+            paths: self.paths.clone(),
+        }
+    }
+}
+
 pub type SessionStore = RwLock<HashMap<i32, SessionEntry>>;
+
+/// A new user's public keys as the `users` row stores them: the signing
+/// key (`pubkey`) and the X25519 key grants are sealed to (`x25519_pubkey`).
+pub fn user_public_keys(
+    custody: &UserCustody,
+) -> Result<(db::PubKey, db::types::XPubKey), CryptoError> {
+    let sig_bytes = custody
+        .sig_key()
+        .as_legacy_bytes()
+        .copied()
+        .ok_or(CryptoError::Malformed("ed25519 public key"))?;
+    let pubkey = ed25519_dalek::VerifyingKey::from_bytes(&sig_bytes)
+        .map_err(|_| CryptoError::Malformed("ed25519 public key"))?;
+    let x25519 = db::types::XPubKey::try_from(&custody.kem_key())?;
+    Ok((db::PubKey(pubkey), x25519))
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
@@ -172,8 +206,8 @@ pub async fn sign_in(
     let encrypted_privkey = db_user.encrypted_privkey.clone();
     let key_salt = db_user.key_salt.clone();
     let passphrase = crate::passphrase::normalize_passphrase(&user_data.passphrase);
-    let privkey = tokio::task::spawn_blocking(move || {
-        unwrap_user_privkey(&encrypted_privkey, &key_salt, &passphrase).map_err(|e| e.to_string())
+    let custody = tokio::task::spawn_blocking(move || {
+        UserCustody::from_passphrase(&encrypted_privkey, &key_salt, &passphrase)
     })
     .await
     .map_err(|_| AuthError {
@@ -185,27 +219,14 @@ pub async fn sign_in(
         status_code: StatusCode::UNAUTHORIZED,
     })?;
 
-    // Derive all key material
-    let pubkey = crate::db::PubKey(privkey.verifying_key());
-    let (siv_key, siv_nonce) = derive_siv_key_from_user(&privkey, "file_path");
-
-    // Save bytes before privkey is moved into UserKeys
-    #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
-    let privkey_bytes = privkey.0.to_bytes();
-
-    let user_keys = crate::UserKeys {
-        private_key: privkey,
-        public_key: pubkey,
-    };
-
-    // Build session entry
     let expires_at = Utc::now() + Duration::hours(duration_hours);
-    let session = SessionEntry {
-        user_keys,
-        siv_key,
-        siv_nonce,
-        expires_at,
-    };
+    let session = SessionEntry::new(custody, expires_at).map_err(|_| AuthError {
+        message: "Internal error".into(),
+        status_code: StatusCode::INTERNAL_SERVER_ERROR,
+    })?;
+    // The keychain copy for auto-login (GUI mode, owner only, below).
+    #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
+    let keychain_secret = session.custody.keychain_secret();
 
     // Insert into session store
     {
@@ -227,7 +248,7 @@ pub async fn sign_in(
                 let _ = crate::fileprovider::keychain::store_session_key(
                     crate::fileprovider::keychain::KeychainEnvironment::Production,
                     db_user.user_id,
-                    &privkey_bytes,
+                    keychain_secret.as_slice(),
                 );
 
                 if let Err(e) = crate::devices::routes::ensure_fileprovider_device_token(
@@ -314,344 +335,9 @@ pub async fn sign_out(
     StatusCode::OK
 }
 
-/// Derives SIV key and nonce from user's private key using Blake3 key derivation
-pub fn derive_siv_key_from_user(user_privkey: &PrivKey, context: &str) -> (Key<Aes256Siv>, Nonce) {
-    // Use the user's private key bytes as input key material
-    let ikm = user_privkey.to_bytes();
-
-    // Derive SIV key (64 bytes for AES-256-SIV) using XOF for custom length
-    let mut siv_key_bytes = [0u8; 64];
-    let mut hasher = blake3::Hasher::new_derive_key(&format!("hopnet {} siv_key", context));
-    hasher.update(&ikm);
-    let mut xof = hasher.finalize_xof();
-    xof.fill(&mut siv_key_bytes);
-    let siv_key = Key::<Aes256Siv>::from(siv_key_bytes);
-
-    // Derive SIV nonce (16 bytes) using XOF for custom length
-    let mut siv_nonce_bytes = [0u8; 16];
-    let mut hasher = blake3::Hasher::new_derive_key(&format!("hopnet {} siv_nonce", context));
-    hasher.update(&ikm);
-    let mut xof = hasher.finalize_xof();
-    xof.fill(&mut siv_nonce_bytes);
-    let siv_nonce = Nonce::from(siv_nonce_bytes);
-
-    (siv_key, siv_nonce)
-}
-
-/// Derives X25519 public key from user's Ed25519 private key using Blake3 key derivation
-pub fn derive_x25519_pubkey_from_user(user_privkey: &PrivKey) -> XPubKey {
-    // Use the user's private key bytes as input key material
-    let ikm = user_privkey.to_bytes();
-
-    // Derive X25519 secret key (32 bytes) using Blake3 for deterministic key derivation
-    let mut x25519_secret_bytes = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet x25519_secret");
-    hasher.update(&ikm);
-    let mut xof = hasher.finalize_xof();
-    xof.fill(&mut x25519_secret_bytes);
-
-    // Create X25519 static secret and derive public key
-    let x25519_secret = x25519_dalek::StaticSecret::from(x25519_secret_bytes);
-    let x25519_pubkey = x25519_dalek::PublicKey::from(&x25519_secret);
-    XPubKey::from(x25519_pubkey)
-}
-
-/// Derives X25519 private key from user's Ed25519 private key using Blake3 key derivation
-pub fn derive_x25519_privkey_from_user(user_privkey: &PrivKey) -> x25519_dalek::StaticSecret {
-    // Use the user's private key bytes as input key material
-    let ikm = user_privkey.to_bytes();
-
-    // Derive X25519 secret key (32 bytes) using Blake3 for deterministic key derivation
-    let mut x25519_secret_bytes = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet x25519_secret");
-    hasher.update(&ikm);
-    let mut xof = hasher.finalize_xof();
-    xof.fill(&mut x25519_secret_bytes);
-
-    // Create X25519 static secret
-    x25519_dalek::StaticSecret::from(x25519_secret_bytes)
-}
-
-/// Derives the per-user photo fingerprint key from the user's Ed25519
-/// private key. Fingerprints are `blake3::keyed_hash(&key, cloud_id)` over
-/// the asset's stable cross-device identifier (PHCloudIdentifier), computed
-/// node-side in the resolve route — keyed so replicated state carries no
-/// unkeyed function of the identifier (RFC-014 confirmation-oracle rule).
-///
-/// The context string is FROZEN: changing it orphans every committed
-/// cloud_fingerprint (dedupe silently stops matching existing rows).
-pub fn derive_photo_fingerprint_key(user_privkey: &PrivKey) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet photos cloud fingerprint v1");
-    hasher.update(&user_privkey.to_bytes());
-    hasher.finalize_xof().fill(&mut key);
-    key
-}
-
-/// Wrap a user private key with a password using Argon2id + ChaCha20-Poly1305.
-/// Returns (nonce || ciphertext, salt).
-pub fn wrap_user_privkey(
-    privkey: &PrivKey,
-    password: &str,
-) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
-    // Generate 16-byte random salt
-    let mut salt = [0u8; 16];
-    let mut rng = rand::rng();
-    rng.fill(&mut salt);
-
-    // Derive 32-byte wrapping key using Argon2id (1 GiB memory, 2 iterations, 1 parallelism)
-    let params = Params::new(1_048_576, 2, 1, Some(32))?;
-    let argon2 = Argon2Raw::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key_bytes = [0u8; 32];
-    argon2
-        .hash_password_into(password.as_bytes(), &salt, &mut key_bytes)
-        .map_err(|e| format!("Argon2 key derivation failed: {}", e))?;
-
-    // Generate 12-byte random nonce
-    let mut nonce_bytes = [0u8; 12];
-    rng.fill(&mut nonce_bytes);
-    let nonce = chacha20poly1305::Nonce::from(nonce_bytes);
-
-    // Encrypt the private key
-    let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key_bytes));
-    let ciphertext = cipher
-        .encrypt(&nonce, privkey.0.to_bytes().as_slice())
-        .map_err(|e| format!("Encryption failed: {:?}", e))?;
-
-    // Return nonce || ciphertext, and salt
-    let mut encrypted = Vec::with_capacity(12 + ciphertext.len());
-    encrypted.extend_from_slice(&nonce_bytes);
-    encrypted.extend_from_slice(&ciphertext);
-
-    Ok((encrypted, salt.to_vec()))
-}
-
-/// Unwrap a password-wrapped user private key.
-/// encrypted_privkey is nonce (12 bytes) || ciphertext.
-pub fn unwrap_user_privkey(
-    encrypted_privkey: &[u8],
-    key_salt: &[u8],
-    password: &str,
-) -> Result<PrivKey, Box<dyn std::error::Error>> {
-    if encrypted_privkey.len() < 12 {
-        return Err("Encrypted private key too short".into());
-    }
-
-    let (nonce_bytes, ciphertext) = encrypted_privkey.split_at(12);
-    let nonce = chacha20poly1305::Nonce::from_slice(nonce_bytes);
-
-    // Derive wrapping key with same Argon2id parameters
-    let params = Params::new(1_048_576, 2, 1, Some(32))?;
-    let argon2 = Argon2Raw::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key_bytes = [0u8; 32];
-    argon2
-        .hash_password_into(password.as_bytes(), key_salt, &mut key_bytes)
-        .map_err(|e| format!("Argon2 key derivation failed: {}", e))?;
-
-    // Decrypt
-    let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key_bytes));
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|e| format!("Decryption failed: {:?}", e))?;
-
-    if plaintext.len() != 32 {
-        return Err("Decrypted key is not 32 bytes".into());
-    }
-
-    let mut key_arr = [0u8; 32];
-    key_arr.copy_from_slice(&plaintext);
-    Ok(PrivKey(ed25519_dalek::SigningKey::from_bytes(&key_arr)))
-}
-
-/// Wrap a user private key for storage in a device token.
-/// Uses Blake3 key derivation (device secret has 256-bit entropy, no stretching needed)
-/// followed by ChaCha20-Poly1305 encryption.
-/// Returns nonce (12) || ciphertext (48) = 60 bytes.
-pub fn wrap_user_key_for_device(
-    device_secret: &[u8],
-    privkey: &PrivKey,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    // Derive 32-byte wrapping key from device secret using Blake3
-    let mut key_bytes = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet-device-key-wrap-v1");
-    hasher.update(device_secret);
-    hasher.finalize_xof().fill(&mut key_bytes);
-
-    // Encrypt with ChaCha20-Poly1305 using random 12-byte nonce
-    let mut nonce_bytes = [0u8; 12];
-    rand::rng().fill(&mut nonce_bytes);
-    let nonce = chacha20poly1305::Nonce::from(nonce_bytes);
-
-    let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key_bytes));
-    let ciphertext = cipher
-        .encrypt(&nonce, privkey.0.to_bytes().as_slice())
-        .map_err(|e| format!("Device key wrap encryption failed: {:?}", e))?;
-
-    let mut wrapped = Vec::with_capacity(12 + ciphertext.len());
-    wrapped.extend_from_slice(&nonce_bytes);
-    wrapped.extend_from_slice(&ciphertext);
-
-    Ok(wrapped)
-}
-
-/// Unwrap a user private key from a device token's wrapped blob.
-/// Input: nonce (12) || ciphertext (48) = 60 bytes.
-/// SIV key and nonce are re-derived from the unwrapped privkey via derive_siv_key_from_user.
-pub fn unwrap_user_key_from_device(
-    device_secret: &[u8],
-    wrapped: &[u8],
-) -> Result<PrivKey, Box<dyn std::error::Error>> {
-    if wrapped.len() < 12 {
-        return Err("Wrapped device key too short".into());
-    }
-
-    let (nonce_bytes, ciphertext) = wrapped.split_at(12);
-    let nonce = chacha20poly1305::Nonce::from_slice(nonce_bytes);
-
-    // Derive wrapping key (same Blake3 derivation)
-    let mut key_bytes = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet-device-key-wrap-v1");
-    hasher.update(device_secret);
-    hasher.finalize_xof().fill(&mut key_bytes);
-
-    let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key_bytes));
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|e| format!("Device key unwrap decryption failed: {:?}", e))?;
-
-    if plaintext.len() != 32 {
-        return Err(format!(
-            "Decrypted device key is {} bytes, expected 32",
-            plaintext.len()
-        )
-        .into());
-    }
-
-    let mut key_arr = [0u8; 32];
-    key_arr.copy_from_slice(&plaintext);
-    Ok(PrivKey(ed25519_dalek::SigningKey::from_bytes(&key_arr)))
-}
-
-/// Unwrap a per-blob key via the substrate's v1 wrap, using the session
-/// user's X25519 privkey as the RecipientKey capability. The wrap format is
-/// crate-private to hopnet-storage — this is the only unwrap path.
-pub fn decrypt_wrapped_file_key(
-    blob_access: &crate::db::types::BlobAccess,
-    user_x25519_privkey: &x25519_dalek::StaticSecret,
-) -> Result<chacha20poly1305::Key, Box<dyn std::error::Error>> {
-    let reader = hopnet_storage::crypto::StaticRecipient(user_x25519_privkey.clone());
-    hopnet_storage::crypto::unwrap_blob_key(blob_access, &reader)
-        .map_err(|e| format!("Unwrap failed: {e}").into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
-
-    #[test]
-    fn test_wrap_unwrap_round_trip() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-        let password = "test-password-123";
-
-        let (encrypted, salt) = wrap_user_privkey(&privkey, password).unwrap();
-        let recovered = unwrap_user_privkey(&encrypted, &salt, password).unwrap();
-
-        assert_eq!(privkey.0.to_bytes(), recovered.0.to_bytes());
-    }
-
-    #[test]
-    fn test_unwrap_wrong_password() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-
-        let (encrypted, salt) = wrap_user_privkey(&privkey, "correct-password").unwrap();
-        let result = unwrap_user_privkey(&encrypted, &salt, "wrong-password");
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_wrap_unwrap_with_generated_passphrase() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-        let passphrase = crate::passphrase::generate_passphrase();
-
-        let (encrypted, salt) = wrap_user_privkey(&privkey, &passphrase).unwrap();
-        let recovered = unwrap_user_privkey(&encrypted, &salt, &passphrase).unwrap();
-
-        assert_eq!(privkey.0.to_bytes(), recovered.0.to_bytes());
-    }
-
-    #[test]
-    fn test_wrap_unwrap_with_normalized_passphrase() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-        let passphrase = crate::passphrase::generate_passphrase();
-
-        let (encrypted, salt) = wrap_user_privkey(&privkey, &passphrase).unwrap();
-
-        // Mangle passphrase: uppercase + extra spaces
-        let mangled = passphrase.to_uppercase().replace(' ', "   ");
-        let normalized = crate::passphrase::normalize_passphrase(&mangled);
-        let recovered = unwrap_user_privkey(&encrypted, &salt, &normalized).unwrap();
-
-        assert_eq!(privkey.0.to_bytes(), recovered.0.to_bytes());
-    }
-
-    #[test]
-    fn test_unwrap_corrupted_ciphertext() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-        let password = "test-password";
-
-        let (mut encrypted, salt) = wrap_user_privkey(&privkey, password).unwrap();
-
-        // Corrupt a byte in the ciphertext (after the 12-byte nonce)
-        if encrypted.len() > 14 {
-            encrypted[14] ^= 0xff;
-        }
-
-        let result = unwrap_user_privkey(&encrypted, &salt, password);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_device_key_wrap_unwrap_round_trip() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-        let secret = [0xABu8; 32];
-
-        let wrapped = wrap_user_key_for_device(&secret, &privkey).unwrap();
-        assert_eq!(wrapped.len(), 60); // 12 nonce + 32 plaintext + 16 tag
-
-        let recovered = unwrap_user_key_from_device(&secret, &wrapped).unwrap();
-        assert_eq!(privkey.0.to_bytes(), recovered.0.to_bytes());
-    }
-
-    #[test]
-    fn test_device_key_unwrap_wrong_secret() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-
-        let wrapped = wrap_user_key_for_device(&[0xAAu8; 32], &privkey).unwrap();
-        let result = unwrap_user_key_from_device(&[0xBBu8; 32], &wrapped);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_device_key_unwrap_corrupted_ciphertext() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let privkey = PrivKey(signing_key);
-        let secret = [0xCCu8; 32];
-
-        let mut wrapped = wrap_user_key_for_device(&secret, &privkey).unwrap();
-        wrapped[14] ^= 0xff;
-
-        let result = unwrap_user_key_from_device(&secret, &wrapped);
-        assert!(result.is_err());
-    }
 
     // Impact: the heap debug routes sit behind auth_middleware, which admits
     // any user on the node; this check is what keeps them owner-only.
@@ -667,111 +353,18 @@ mod tests {
         assert_eq!(require_owner(&app_state, 8), Err(StatusCode::FORBIDDEN));
         assert_eq!(require_owner(&app_state, 7), Ok(()));
     }
-}
 
-/// RFC-028 Phase 1a: the user-key derivations, unlock wraps and signing here
-/// against hopnet-crypto's `UserCustody`, which replaces them in Phase 1b.
-#[cfg(test)]
-mod hopnet_crypto_crossover {
-    use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-    use hopnet_crypto::{Custody, FingerprintScope, UserCustody};
-
-    fn privkey() -> PrivKey {
-        PrivKey(SigningKey::from_bytes(&[42u8; 32]))
-    }
-
-    // Impact: every user's X25519 key, drive paths and personal photo
-    // fingerprints hang off these derivations.
-    // Should: derive the same X25519 and Ed25519 public keys.
-    // Should: encrypt drive path segments to the same bytes, and decrypt
-    // each other's.
-    // Should: fingerprint a cloud id exactly as the photo routes do.
-    #[tokio::test]
-    async fn derivations_are_identical() {
-        let old = privkey();
-        let custody = UserCustody::from_keychain(&old.to_bytes());
-
-        assert_eq!(
-            custody.kem_key().as_legacy_bytes(),
-            Some(derive_x25519_pubkey_from_user(&old).as_bytes())
-        );
-        assert_eq!(
-            custody.sig_key().as_legacy_bytes(),
-            Some(old.verifying_key().as_bytes())
-        );
-
-        let (siv_key, siv_nonce) = derive_siv_key_from_user(&old, "file_path");
-        let paths = custody.path_cipher().unwrap();
-        for segment in ["Documents", "tax 2026.pdf", "é"] {
-            let old_part = hopnet_drive::paths::encrypt_part(segment, &siv_key, &siv_nonce)
-                .await
-                .unwrap();
-            let new_part = paths.encrypt_segment(segment).unwrap();
-            assert_eq!(old_part, format!("/{new_part}"));
-            assert_eq!(paths.decrypt_segment(&old_part[1..]).unwrap(), segment);
-            assert_eq!(
-                hopnet_drive::paths::decrypt_part(&new_part, &siv_key, &siv_nonce).unwrap(),
-                segment
-            );
-        }
-
-        let cloud_id = b"8B1F7A2C-0000-4000-8000-000000000001/L0/001";
-        let fingerprint = custody
-            .fingerprint(FingerprintScope::PhotosPersonal)
-            .unwrap();
-        assert_eq!(
-            blake3::keyed_hash(&derive_photo_fingerprint_key(&old), cloud_id).as_bytes(),
-            &fingerprint.hash(cloud_id)
-        );
-    }
-
-    // Impact: every account's key is stored under the passphrase wrap.
-    // Should: unlock custody from an old passphrase wrap.
-    // Should: let the old unwrap read a passphrase wrap made by custody.
+    // Should: hand a projection the session's own custody and path cipher.
     #[test]
-    fn passphrase_wraps_interoperate() {
-        let old = privkey();
-        let (encrypted, salt) = wrap_user_privkey(&old, "correct horse").unwrap();
-        let custody = UserCustody::from_passphrase(&encrypted, &salt, "correct horse").unwrap();
-        assert_eq!(*custody.keychain_secret(), old.to_bytes());
-
-        let wrap = custody.wrap_for_passphrase("correct horse").unwrap();
-        let recovered = unwrap_user_privkey(&wrap.encrypted, &wrap.salt, "correct horse").unwrap();
-        assert_eq!(recovered.to_bytes(), old.to_bytes());
-    }
-
-    // Impact: every device token carries a device wrap of the user's key.
-    // Should: unlock custody from an old device wrap.
-    // Should: let the old unwrap read a device wrap made by custody.
-    #[test]
-    fn device_wraps_interoperate() {
-        let old = privkey();
-        let device_secret = [0xAB; 32];
-        let wrapped = wrap_user_key_for_device(&device_secret, &old).unwrap();
-        let custody = UserCustody::from_device_wrap(&device_secret, &wrapped).unwrap();
-        assert_eq!(*custody.keychain_secret(), old.to_bytes());
-
-        let wrapped = custody.wrap_for_device(&device_secret).unwrap();
-        let recovered = unwrap_user_key_from_device(&device_secret, &wrapped).unwrap();
-        assert_eq!(recovered.to_bytes(), old.to_bytes());
-    }
-
-    // Should: sign to the same bytes as the user's signing key.
-    // Should: verify (strictly) a signature made by the old key.
-    #[test]
-    fn signatures_are_identical() {
-        let old = privkey();
-        let custody = UserCustody::from_keychain(&old.to_bytes());
-        let msg = b"transaction bytes";
-        let old_sig = old.sign(msg);
-        let new_sig = custody.sign(msg).unwrap();
-        assert_eq!(new_sig.as_legacy_bytes(), Some(old_sig.to_bytes()));
-        hopnet_crypto::verify(
-            &custody.sig_key(),
-            msg,
-            &hopnet_crypto::Sig::ed25519_v1(old_sig.to_bytes()),
-        )
-        .unwrap();
+    fn a_session_hands_projections_its_custody() {
+        let custody = UserCustody::from_keychain(&[9; 32]);
+        let kem = custody.kem_key();
+        let session = SessionEntry::new(custody, Utc::now()).unwrap();
+        let granted = session.user_session();
+        assert!(granted.custody.key_ids().contains(&kem.key_id()));
+        assert_eq!(
+            granted.paths.encrypt_segment("Documents").unwrap(),
+            session.paths.encrypt_segment("Documents").unwrap()
+        );
     }
 }

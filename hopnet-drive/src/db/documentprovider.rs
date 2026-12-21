@@ -3,7 +3,7 @@
 //! Moved verbatim from the host's `db::documentprovider`; the host
 //! re-exports this module at its old path.
 
-use aes_siv::{siv::Aes256Siv, Key, Nonce};
+use hopnet_crypto::PathCipher;
 use r2d2::PooledConnection;
 use rusqlite::params;
 
@@ -22,8 +22,7 @@ pub fn get_item(
     db_lock: &PooledConnection<SqliteConnectionManager>,
     inode_id: &CustomUUID,
     user_id: i32,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<DocumentProviderItem, DatabaseError> {
     let query = r#"
         SELECT
@@ -73,8 +72,8 @@ pub fn get_item(
         })?;
 
     // Decrypt path to get filename
-    let decrypted_path = decrypt_path(encrypted_path, siv_key, siv_nonce)
-        .map_err(|_| DatabaseError::ProcessingError)?;
+    let decrypted_path =
+        decrypt_path(encrypted_path, paths).map_err(|_| DatabaseError::ProcessingError)?;
     let name = decrypted_path
         .split('/')
         .next_back()
@@ -161,8 +160,7 @@ pub fn get_children(
     db_lock: &PooledConnection<SqliteConnectionManager>,
     user_id: i32,
     encrypted_parent_path: &str,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
     parent_id: Option<CustomUUID>,
 ) -> Result<Vec<DocumentProviderItem>, DatabaseError> {
     let query = r#"
@@ -201,7 +199,7 @@ pub fn get_children(
             let last_modified: CustomDateTime = row.get(4)?;
 
             // Decrypt path to get filename
-            let decrypted_path = decrypt_path(encrypted_path.clone(), siv_key, siv_nonce)
+            let decrypted_path = decrypt_path(encrypted_path.clone(), paths)
                 .map_err(|e| {
                     tracing::error!("get_children path decryption failed for inode {}: {:?} (encrypted_path len={})", id, e, encrypted_path.len());
                     rusqlite::Error::InvalidColumnType(

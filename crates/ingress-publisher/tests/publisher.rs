@@ -328,7 +328,7 @@ async fn start_stub() -> (Arc<Stub>, String) {
             .unwrap()
             .push(("membership".into(), bearer(&headers)));
         stub.membership_queries.lock().unwrap().push(query);
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from([0x42u8; 32]);
+        let pubkey = [0x42u8; 32];
         axum::Json(LibraryMembership {
             uploaded_by: 7,
             members: vec![LibraryMember { user_id: 7, pubkey }],

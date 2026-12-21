@@ -67,7 +67,7 @@ pub async fn process_uploaded_file<R: AsyncRead + Unpin>(
     source: R,
     file_size: usize,
     dataid: CustomUUID,
-    per_file_key: &chacha20poly1305::Key,
+    per_file_key: &hopnet_crypto::SymKey,
     fragments_dir: &str,
     ledger: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 ) -> Result<hopnet_storage::store::BlobInsertOp, StatusCode> {
@@ -124,7 +124,7 @@ pub fn build_share_propagation(
     inode_id: &CustomUUID,
     user_id: i32,
     new_data_block_id: &CustomUUID,
-    per_file_key: &chacha20poly1305::Key,
+    per_file_key: &hopnet_crypto::SymKey,
 ) -> Result<
     (
         Vec<hopnet_storage::BlobAccess>,
@@ -213,8 +213,6 @@ pub async fn prepare_content_update(
     ),
     StatusCode,
 > {
-    use chacha20poly1305::{aead::KeyInit, aead::OsRng as CryptoOsRng, ChaCha20Poly1305};
-
     let dataid = CustomUUID::new(None);
 
     // Empty content: no blob, no key, nothing to share — the inode's
@@ -224,7 +222,7 @@ pub async fn prepare_content_update(
     }
 
     // Generate new per-file key and the modifier's wrap
-    let per_file_key = ChaCha20Poly1305::generate_key(&mut CryptoOsRng);
+    let per_file_key = hopnet_crypto::SymKey::generate();
     let file_access = db::users::blob_access_for_user(
         state.db_pool.get(),
         dataid.clone(),
@@ -270,16 +268,10 @@ pub async fn get_files(
 ) -> Result<Json<Vec<FileItem>>, StatusCode> {
     let session = session_or_status(&state, user_id).await?;
     // let's encrypt the path so we can search for it
-    let enc_path = encrypt_path(params.path, &session.siv_key, &session.siv_nonce)
+    let enc_path = encrypt_path(params.path, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match db::files::get_files(
-        state.db_pool.get(),
-        enc_path,
-        user_id,
-        &session.siv_key,
-        &session.siv_nonce,
-    ) {
+    match db::files::get_files(state.db_pool.get(), enc_path, user_id, &session.paths) {
         Ok(files) => Ok(Json(files)),
         Err(e) => {
             tracing::error!("Error getting files: {:?}", e);
@@ -300,13 +292,7 @@ pub async fn get_recent_files(
 ) -> Result<Json<Vec<FileItem>>, StatusCode> {
     let session = session_or_status(&state, user_id).await?;
     let limit = params.limit.unwrap_or(50);
-    match db::files::get_recent_files(
-        state.db_pool.get(),
-        user_id,
-        limit,
-        &session.siv_key,
-        &session.siv_nonce,
-    ) {
+    match db::files::get_recent_files(state.db_pool.get(), user_id, limit, &session.paths) {
         Ok(files) => Ok(Json(files)),
         Err(e) => {
             tracing::error!("Error getting recent files: {:?}", e);
@@ -332,7 +318,7 @@ pub async fn get_file_fragments(
 
     let requested_range = super::parse_range(&headers);
 
-    let enc_path = encrypt_path(file_path, &session.siv_key, &session.siv_nonce)
+    let enc_path = encrypt_path(file_path, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -426,7 +412,7 @@ pub async fn post_files(
                         .text()
                         .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                    encrypt_path(unencrypted_path, &session.siv_key, &session.siv_nonce)
+                    encrypt_path(unencrypted_path, &session.paths)
                         .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 }
@@ -445,7 +431,7 @@ pub async fn post_files(
                     // Get parent path and return it encrypted
                     if parent_item_identifier == "NSFileProviderRootContainerItemIdentifier" {
                         tracing::debug!("Handling root container case");
-                        encrypt_path("/".to_string(), &session.siv_key, &session.siv_nonce)
+                        encrypt_path("/".to_string(), &session.paths)
                             .await
                             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                     } else if let Some(inode_id_str) = parent_item_identifier.strip_prefix("item:")
@@ -539,7 +525,7 @@ pub async fn post_files(
         let folder_path = if let Some(folder_name) = folder_name {
             // FileProvider approach - concatenate parent path + folder name (same as file creation)
             tracing::debug!("FOLDER CREATION FILEPROVIDER: '{}'", &folder_name);
-            path + &encrypt_part(&folder_name, &session.siv_key, &session.siv_nonce)
+            path + &encrypt_part(&folder_name, &session.paths)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         } else {
@@ -604,7 +590,7 @@ pub async fn delete_files(
     Query(params): Query<GetQueryParams>,
 ) -> Result<(), StatusCode> {
     let session = session_or_status(&state, user_id).await?;
-    let enc_path = encrypt_path(params.path, &session.siv_key, &session.siv_nonce)
+    let enc_path = encrypt_path(params.path, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

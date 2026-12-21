@@ -5,9 +5,9 @@
 
 use crate::model::CustomDateTime;
 use crate::paths::decrypt_path;
-use aes_siv::{siv::Aes256Siv, Key, Nonce};
 use hopnet_common::height::{height_from_db, height_to_db};
 use hopnet_common::{CustomUUID, InodeType};
+use hopnet_crypto::PathCipher;
 use hopnet_projection::DatabaseError;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
@@ -40,8 +40,7 @@ pub fn get_folder_contents(
     db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
     user_id: i32,
     parent_path_pattern: &str,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<FileProviderEnumerateResult, DatabaseError> {
@@ -121,14 +120,13 @@ pub fn get_folder_contents(
                             row.get::<_, Option<i64>>(7)?.map(height_from_db); // Consensus height when item was last modified
 
                         // Decrypt the full path using the same pattern as get_files
-                        let decrypted_path = decrypt_path(encrypted_path, siv_key, siv_nonce)
-                            .map_err(|_| {
-                                rusqlite::Error::InvalidColumnType(
-                                    2,
-                                    "path_decryption".to_string(),
-                                    rusqlite::types::Type::Text,
-                                )
-                            })?;
+                        let decrypted_path = decrypt_path(encrypted_path, paths).map_err(|_| {
+                            rusqlite::Error::InvalidColumnType(
+                                2,
+                                "path_decryption".to_string(),
+                                rusqlite::types::Type::Text,
+                            )
+                        })?;
 
                         // Extract filename from path (last component after '/')
                         let filename = decrypted_path
@@ -178,8 +176,7 @@ pub fn get_folder_changes_since_height(
     user_id: i32,
     encrypted_parent_path: &str,
     since_height: u64,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<FileProviderEnumerateResult, DatabaseError> {
     match db_connection {
         Ok(db_lock) => {
@@ -358,7 +355,7 @@ pub fn get_folder_changes_since_height(
                 } else {
                     // Item exists - decrypt path and add to items
                     let encrypted_path = encrypted_path.ok_or(DatabaseError::ProcessingError)?;
-                    let decrypted_path = decrypt_path(encrypted_path, siv_key, siv_nonce)
+                    let decrypted_path = decrypt_path(encrypted_path, paths)
                         .map_err(|_| DatabaseError::ProcessingError)?;
 
                     let filename = decrypted_path

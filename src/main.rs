@@ -664,21 +664,16 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                             fileprovider::keychain::KeychainEnvironment::Production,
                         )
                     {
-                        if let Ok(key_bytes) = <[u8; 32]>::try_from(privkey_bytes.as_slice()) {
-                            let privkey =
-                                db::PrivKey(ed25519_dalek::SigningKey::from_bytes(&key_bytes));
-                            let pubkey = db::PubKey(privkey.verifying_key());
-                            let (siv_key, siv_nonce) =
-                                auth::derive_siv_key_from_user(&privkey, "file_path");
-                            let session = auth::SessionEntry {
-                                user_keys: UserKeys {
-                                    private_key: privkey,
-                                    public_key: pubkey,
-                                },
-                                siv_key,
-                                siv_nonce,
-                                expires_at: chrono::Utc::now() + chrono::Duration::hours(876000),
-                            };
+                        let session = <[u8; 32]>::try_from(privkey_bytes.as_slice())
+                            .ok()
+                            .and_then(|key_bytes| {
+                                auth::SessionEntry::new(
+                                    hopnet_crypto::UserCustody::from_keychain(&key_bytes),
+                                    chrono::Utc::now() + chrono::Duration::hours(876000),
+                                )
+                                .ok()
+                            });
+                        if let Some(session) = session {
                             app_state
                                 .session_store
                                 .write()

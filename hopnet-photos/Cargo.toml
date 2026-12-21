@@ -20,8 +20,8 @@ inventory = { version = "0.3.20", optional = true }
 hex = { version = "0.4.3", optional = true }
 
 [dev-dependencies]
-# content-serving tests wrap/unwrap real per-blob keys
-chacha20poly1305 = "0.10.1"
+# content-serving tests wrap/unwrap real per-blob keys (RFC-028)
+hopnet-crypto = { path = "../hopnet-crypto" }
 # the test NoopNotifier satisfies ChangeNotifier::subscribe
 tokio = { version = "1", features = ["sync"] }
 

@@ -6,9 +6,9 @@
 
 use crate::model::{CustomDateTime, FileAccessData, Inode};
 use crate::paths::decrypt_path;
-use aes_siv::{siv::Aes256Siv, Key, Nonce};
 use hopnet_common::height::height_to_db;
 use hopnet_common::{CustomUUID, FileItem};
+use hopnet_crypto::PathCipher;
 use hopnet_projection::DatabaseError;
 use r2d2_sqlite::SqliteConnectionManager;
 
@@ -45,8 +45,7 @@ pub fn get_files(
     db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
     path: String,
     owner_id: i32,
-    key: &Key<Aes256Siv>,
-    nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<Vec<FileItem>, DatabaseError> {
     match db_connection {
         Ok(db_lock) => {
@@ -91,7 +90,7 @@ pub fn get_files(
                     |row| {
                         let id: CustomUUID = row.get(0)?;
                         let encrypted_path: String = row.get(1)?;
-                        let decrypted_path = decrypt_path(encrypted_path, key, nonce)?;
+                        let decrypted_path = decrypt_path(encrypted_path, paths)?;
                         let inode_type: hopnet_common::InodeType = row.get(2)?;
                         let _data_id: Option<CustomUUID> = row.get(3)?; // Not used in FileItem
                         let file_size = row.get::<_, Option<i64>>(4)?.map(|v| v as u64);
@@ -131,8 +130,7 @@ pub fn get_recent_files(
     db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
     owner_id: i32,
     limit: i32,
-    key: &Key<Aes256Siv>,
-    nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<Vec<FileItem>, DatabaseError> {
     match db_connection {
         Ok(db_lock) => {
@@ -174,7 +172,7 @@ pub fn get_recent_files(
                 .query_map(params![owner_id, owner_id, owner_id, limit], |row| {
                     let id: CustomUUID = row.get(0)?;
                     let encrypted_path: String = row.get(1)?;
-                    let decrypted_path = decrypt_path(encrypted_path, key, nonce)?;
+                    let decrypted_path = decrypt_path(encrypted_path, paths)?;
                     let inode_type: hopnet_common::InodeType = row.get(2)?;
                     let _data_id: Option<CustomUUID> = row.get(3)?;
                     let file_size = row.get::<_, Option<i64>>(4)?.map(|v| v as u64);

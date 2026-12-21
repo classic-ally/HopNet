@@ -16,8 +16,14 @@ pub enum FingerprintScope {
 /// Operations on held secrets. Every method that a custody cannot serve
 /// (a mesh key has no path cipher) returns [`CryptoError::NotAvailable`].
 pub trait Custody: Send + Sync {
+    /// The key grants to this custody are sealed to (a user's
+    /// `users.x25519_pubkey`, the mesh key).
+    fn kem_key(&self) -> PublicKeyBundle;
+
     /// The keys this custody can open grants for.
-    fn key_ids(&self) -> Vec<KeyId>;
+    fn key_ids(&self) -> Vec<KeyId> {
+        vec![self.kem_key().key_id()]
+    }
 
     /// Open a grant addressed to one of [`Custody::key_ids`].
     fn open(

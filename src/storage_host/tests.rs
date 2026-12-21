@@ -7,7 +7,7 @@ use crate::storage_host::functions::{
     calculate_chunked_fragments, calculate_padding_and_chunks,
 };
 use crate::storage_host::routes::process_uploaded_file;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::OsRng as ChaChaOsRng};
+
 use hopnet_storage::store::BlobManifest;
 use rand::prelude::*;
 use rusqlite::params;
@@ -225,7 +225,7 @@ async fn run_round_trip(plaintext: Vec<u8>) {
     let temp_dir = TempDir::new().unwrap();
     let fragments_dir = temp_dir.path().to_str().unwrap().to_string();
     let dataid = CustomUUID::new(None);
-    let per_file_key = ChaCha20Poly1305::generate_key(&mut ChaChaOsRng);
+    let per_file_key = hopnet_crypto::SymKey::generate();
     let pool = setup_test_db();
 
     let source = Cursor::new(plaintext.clone());
@@ -252,7 +252,8 @@ async fn run_round_trip(plaintext: Vec<u8>) {
 
     let manifest = build_manifest(plaintext.len(), &blob_op, &dataid);
 
-    let stream = hopnet_storage::api::get_local(fragments_dir, manifest, Some(per_file_key), None);
+    let stream =
+        hopnet_storage::api::get_local(fragments_dir, manifest, Some(per_file_key.clone()), None);
     tokio::pin!(stream);
 
     let mut reconstructed = Vec::with_capacity(plaintext.len());
@@ -282,7 +283,7 @@ async fn process_uploaded_file_records_every_fragment_in_the_upload_ledger() {
     let temp_dir = TempDir::new().unwrap();
     let fragments_dir = temp_dir.path().to_str().unwrap().to_string();
     let dataid = CustomUUID::new(None);
-    let per_file_key = ChaCha20Poly1305::generate_key(&mut ChaChaOsRng);
+    let per_file_key = hopnet_crypto::SymKey::generate();
     let pool = setup_test_db();
     let plaintext = generate_random_data(100 * 1024);
 

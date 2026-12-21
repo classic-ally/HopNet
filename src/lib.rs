@@ -48,12 +48,6 @@ pub mod users;
 pub mod version;
 pub mod views;
 
-#[derive(Clone, Debug)]
-pub struct UserKeys {
-    pub private_key: PrivKey,
-    pub public_key: PubKey,
-}
-
 #[derive(Clone)]
 pub struct AppState {
     pub db_pool: Pool<SqliteConnectionManager>,

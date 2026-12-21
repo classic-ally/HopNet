@@ -15,8 +15,7 @@ pub fn capture(
 ) {
     use hopnet::db::fileprovider;
 
-    let siv_key = ctx.siv_key.as_ref().unwrap();
-    let siv_nonce = ctx.siv_nonce.as_ref().unwrap();
+    let paths = ctx.paths.as_ref().unwrap();
     let encrypted_root = ctx.encrypted_root.as_ref().unwrap();
 
     // get_folder_contents — returns FileProviderEnumerateResult (not Serialize)
@@ -29,8 +28,7 @@ pub fn capture(
                     pool.get(),
                     0,
                     &parent_pattern,
-                    siv_key,
-                    siv_nonce,
+                    paths,
                     None,
                     100,
                 ) {
@@ -94,8 +92,7 @@ pub fn capture(
                     0,
                     encrypted_root,
                     0,
-                    siv_key,
-                    siv_nonce,
+                    paths,
                 ) {
                     Ok(result) => {
                         #[derive(Serialize)]

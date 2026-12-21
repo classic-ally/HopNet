@@ -70,7 +70,7 @@ pub async fn create_signed_user_transaction(
         node_id,
         &app_state.private_key,
         user_id,
-        &session.user_keys.private_key,
+        &*session.custody,
     )
     .map_err(|_| ConsensusError::SigningError)
 }

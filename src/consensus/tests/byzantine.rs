@@ -107,7 +107,8 @@ fn test_forged_user_signature() {
     // Add user1 to the database so pubkey lookup works
     for net_node in &network.nodes {
         let db = net_node.app_state.db_pool.get().expect("Failed to get DB");
-        let x25519_pubkey = crate::auth::derive_x25519_pubkey_from_user(&user1.signing_key);
+        let (_, x25519_pubkey) =
+            crate::auth::user_public_keys(&super::custody_of(&user1.signing_key)).unwrap();
         db.execute(
             "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt) VALUES (?, ?, ?, ?, ?, ?)",
             rusqlite::params![

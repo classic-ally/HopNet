@@ -15,15 +15,14 @@ pub fn capture(
     use hopnet::db::documentprovider;
 
     let conn = pool.get().unwrap();
-    let siv_key = ctx.siv_key.as_ref().unwrap();
-    let siv_nonce = ctx.siv_nonce.as_ref().unwrap();
+    let paths = ctx.paths.as_ref().unwrap();
     let encrypted_root = ctx.encrypted_root.as_ref().unwrap();
 
     // get_item — DocumentProviderItem implements Serialize
     if let Some(file_id) = ctx.file_ids.first() {
         results.insert(
             "db::documentprovider::get_item".into(),
-            wrap(|| documentprovider::get_item(&conn, file_id, 0, siv_key, siv_nonce)),
+            wrap(|| documentprovider::get_item(&conn, file_id, 0, paths)),
         );
     }
 
@@ -52,8 +51,7 @@ pub fn capture(
                     &conn,
                     0,
                     encrypted_root,
-                    siv_key,
-                    siv_nonce,
+                    paths,
                     Some(root_id.clone()),
                 )
             }),

@@ -39,6 +39,21 @@ impl RpcCall {
             .map_err(|_| TransactionError::SigningError)?;
         Ok(signature)
     }
+
+    /// Sign as a user, through their custody: the same 64-byte Ed25519
+    /// signature the untagged transaction format carries.
+    pub fn sign_as_user(
+        &self,
+        custody: &dyn hopnet_crypto::Custody,
+    ) -> Result<Signature, TransactionError> {
+        let sig = custody
+            .sign(&self.encode()?)
+            .map_err(|_| TransactionError::SigningError)?;
+        let bytes = sig
+            .as_legacy_bytes()
+            .ok_or(TransactionError::SigningError)?;
+        Ok(Signature::from_bytes(&bytes))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -85,11 +100,11 @@ impl Transaction {
         submitter_id: i32,
         submitter_key: &PrivKey,
         user_id: i32,
-        user_key: &PrivKey,
+        user_custody: &dyn hopnet_crypto::Custody,
     ) -> Result<Self, TransactionError> {
         let rpc = RpcCall { function, payload };
         let submitter_signature = rpc.sign(submitter_key)?;
-        let user_signature = rpc.sign(user_key)?;
+        let user_signature = rpc.sign_as_user(user_custody)?;
 
         Ok(Transaction {
             rpc,

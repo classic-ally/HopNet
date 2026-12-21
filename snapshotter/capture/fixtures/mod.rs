@@ -1,4 +1,3 @@
-use aes_siv::aead::generic_array::GenericArray;
 use hopnet::db::types::CustomUUID;
 use hopnet::types::Blake3Hash;
 use r2d2::Pool;
@@ -9,10 +8,8 @@ pub mod keys;
 pub mod population;
 
 pub struct FixtureContext {
-    /// SIV key for path encryption/decryption
-    pub siv_key: Option<aes_siv::Key<aes_siv::siv::Aes256Siv>>,
-    /// SIV nonce for path encryption/decryption
-    pub siv_nonce: Option<GenericArray<u8, aes_siv::aead::consts::U16>>,
+    /// Drive path cipher for path encryption/decryption
+    pub paths: Option<hopnet_crypto::PathCipher>,
     /// Data block IDs created during population
     pub data_block_ids: Vec<CustomUUID>,
     /// All fragment hashes created during population
@@ -39,8 +36,7 @@ pub struct FixtureContext {
 
 pub fn seed_all(pool: &Pool<SqliteConnectionManager>) -> FixtureContext {
     let mut ctx = FixtureContext {
-        siv_key: None,
-        siv_nonce: None,
+        paths: None,
         data_block_ids: Vec::new(),
         fragment_hashes: Vec::new(),
         device_ids: Vec::new(),

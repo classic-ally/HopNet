@@ -89,3 +89,11 @@ pub enum PhotosCoreError {
         source: Box<PhotosCoreError>,
     },
 }
+
+/// Every crypto failure is an [`PhotosCoreError::Encryption`], as before
+/// hopnet-crypto.
+impl From<hopnet_crypto::CryptoError> for PhotosCoreError {
+    fn from(_: hopnet_crypto::CryptoError) -> Self {
+        PhotosCoreError::Encryption
+    }
+}

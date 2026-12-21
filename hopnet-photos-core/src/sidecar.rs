@@ -1,5 +1,5 @@
 #[cfg(feature = "sidecar")]
-use crate::crypto::{decrypt_metadata, unwrap_metadata_key};
+use crate::crypto::unwrap_metadata_key;
 #[cfg(feature = "sidecar")]
 use crate::dispatch::{EncryptedPhotoState, PhotoChange, SyncBatch};
 #[cfg(feature = "sidecar")]
@@ -9,7 +9,7 @@ use crate::metadata::PhotoMetadata;
 #[cfg(feature = "sidecar")]
 use hopnet_common::CustomUUID;
 #[cfg(feature = "sidecar")]
-use hopnet_storage::RecipientKey;
+use hopnet_crypto::Custody;
 #[cfg(feature = "sidecar")]
 use rusqlite::Connection;
 #[cfg(feature = "sidecar")]
@@ -434,19 +434,21 @@ pub fn month_histogram(
 // --- SidecarDb ---
 
 /// The local sidecar database holding decrypted photo metadata for gallery
-/// queries. Parametric over `R: RecipientKey` — the host supplies the
-/// user's X25519 static secret at open time; it's used per-photo during
-/// sync to unwrap `photo_metadata_access` wraps.
+/// queries. The host supplies the user's custody at open time; it opens
+/// each photo's `photo_metadata_access` wrap during sync.
 #[cfg(feature = "sidecar")]
-pub struct SidecarDb<R: RecipientKey> {
+pub struct SidecarDb {
     pub(crate) conn: Connection,
-    reader: R,
+    reader: std::sync::Arc<dyn Custody>,
     _path: PathBuf,
 }
 
 #[cfg(feature = "sidecar")]
-impl<R: RecipientKey> SidecarDb<R> {
-    pub fn open<P: AsRef<std::path::Path>>(path: P, reader: R) -> Result<Self, PhotosCoreError> {
+impl SidecarDb {
+    pub fn open<P: AsRef<std::path::Path>>(
+        path: P,
+        reader: std::sync::Arc<dyn Custody>,
+    ) -> Result<Self, PhotosCoreError> {
         let conn = Connection::open(path.as_ref())?;
         hopnet_common::db_impl::register_uuid_extract_timestamp(&conn)
             .map_err(|e| PhotosCoreError::Dispatch(format!("register functions: {e}")))?;
@@ -458,7 +460,7 @@ impl<R: RecipientKey> SidecarDb<R> {
         })
     }
 
-    pub fn open_in_memory(reader: R) -> Result<Self, PhotosCoreError> {
+    pub fn open_in_memory(reader: std::sync::Arc<dyn Custody>) -> Result<Self, PhotosCoreError> {
         let conn = Connection::open_in_memory()?;
         hopnet_common::db_impl::register_uuid_extract_timestamp(&conn)
             .map_err(|e| PhotosCoreError::Dispatch(format!("register functions: {e}")))?;
@@ -603,9 +605,9 @@ impl<R: RecipientKey> SidecarDb<R> {
             (Some(eph), Some(wrapped)) => {
                 // A decrypt failure anywhere in this chain records the photo as
                 // undecryptable until a later change or explicit re-sync retries it.
-                unwrap_metadata_key(photo_id, eph, wrapped, &self.reader)
+                unwrap_metadata_key(photo_id, eph, wrapped, &*self.reader)
                     .and_then(|key| {
-                        decrypt_metadata(&key, &state.metadata_nonce, &state.encrypted_metadata)
+                        Ok(key.decrypt(&state.metadata_nonce, &state.encrypted_metadata)?)
                     })
                     .and_then(|pt| PhotoMetadata::from_json(&pt))
                     .ok()
@@ -716,18 +718,18 @@ impl<R: RecipientKey> SidecarDb<R> {
 #[cfg(all(test, feature = "sidecar"))]
 mod tests {
     use super::*;
-    use crate::crypto::{encrypt_metadata, generate_metadata_key, wrap_metadata_key};
+    use crate::crypto::wrap_metadata_key;
     use crate::metadata::PhotoMetadata;
     use hopnet_common::CustomUUID;
-    use hopnet_storage::StaticRecipient;
+    use hopnet_crypto::{SymKey, UserCustody};
 
-    fn new_reader() -> StaticRecipient {
-        StaticRecipient(hopnet_storage::x25519_dalek::StaticSecret::from([0xAB; 32]))
+    fn new_reader() -> std::sync::Arc<UserCustody> {
+        std::sync::Arc::new(UserCustody::from_keychain(&[0xAB; 32]))
     }
 
     fn make_encrypted_state(
         photo_id: &CustomUUID,
-        reader: &StaticRecipient,
+        reader: &UserCustody,
         deleted_at: Option<&str>,
     ) -> EncryptedPhotoState {
         let meta = PhotoMetadata {
@@ -737,9 +739,9 @@ mod tests {
             height: Some(1080),
             ..Default::default()
         };
-        let key = generate_metadata_key();
-        let (encrypted, nonce) = encrypt_metadata(&key, &meta.to_json().unwrap()).unwrap();
-        let (eph, wrapped) = wrap_metadata_key(photo_id, &reader.pubkey(), &key).unwrap();
+        let key = SymKey::generate();
+        let (nonce, encrypted) = key.encrypt(&meta.to_json().unwrap()).unwrap();
+        let (eph, wrapped) = wrap_metadata_key(photo_id, &reader.kem_key(), &key).unwrap();
         EncryptedPhotoState {
             library_id: None,
             uploaded_by: 1,
@@ -1013,7 +1015,7 @@ mod tests {
 
     fn make_state_with(
         photo_id: &CustomUUID,
-        reader: &StaticRecipient,
+        reader: &UserCustody,
         date_taken: &str,
         media_type: i32,
         resources: Vec<(i32, CustomUUID)>,
@@ -1023,9 +1025,9 @@ mod tests {
             media_type,
             ..Default::default()
         };
-        let key = generate_metadata_key();
-        let (encrypted, nonce) = encrypt_metadata(&key, &meta.to_json().unwrap()).unwrap();
-        let (eph, wrapped) = wrap_metadata_key(photo_id, &reader.pubkey(), &key).unwrap();
+        let key = SymKey::generate();
+        let (nonce, encrypted) = key.encrypt(&meta.to_json().unwrap()).unwrap();
+        let (eph, wrapped) = wrap_metadata_key(photo_id, &reader.kem_key(), &key).unwrap();
         EncryptedPhotoState {
             library_id: None,
             uploaded_by: 1,
@@ -1039,10 +1041,7 @@ mod tests {
         }
     }
 
-    fn hydrate_all(
-        db: &SidecarDb<StaticRecipient>,
-        states: Vec<(CustomUUID, EncryptedPhotoState)>,
-    ) {
+    fn hydrate_all(db: &SidecarDb, states: Vec<(CustomUUID, EncryptedPhotoState)>) {
         db.hydrate(SyncBatch {
             changes: states
                 .into_iter()
@@ -1058,7 +1057,7 @@ mod tests {
     }
 
     fn dated_photos(
-        reader: &StaticRecipient,
+        reader: &UserCustody,
         specs: &[(i64, &str)],
     ) -> Vec<(CustomUUID, EncryptedPhotoState)> {
         specs

@@ -1,7 +1,6 @@
 //! /shares routes — sharing surface (create/accept/decline/unshare + reads).
-//! Moved from the host's `shares::routes` (RFC-015 Stage D4), including the
-//! display-name crypto it used locally (the host re-exports it at the old
-//! path for its unit tests).
+//! Moved from the host's `shares::routes` (RFC-015 Stage D4). Display names
+//! are sealed with hopnet-crypto's frozen `seal_display_name_v0` (RFC-028).
 
 use axum::{
     extract::{Extension, Json, Path, State},
@@ -10,12 +9,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, OsRng},
-    ChaCha20Poly1305,
-};
 use std::str::FromStr;
-use x25519_dalek::PublicKey as X25519PublicKey;
 
 use crate::db;
 use crate::envelopes::{AcceptSharePayload, DeclineSharePayload, ShareFilePayload, UnsharePayload};
@@ -44,77 +38,6 @@ pub fn router<S: Clone + Send + Sync + 'static>(state: DriveState) -> Router<S> 
         ));
 
     reads.merge(writes).with_state(state)
-}
-
-// --- Display name crypto ---
-
-/// Encrypt a display name for a specific recipient using ECDH + Blake3 KDF + ChaCha20-Poly1305.
-/// Returns (ephemeral_pubkey_bytes, ciphertext).
-pub fn encrypt_display_name(
-    plaintext: &str,
-    recipient_x25519_pubkey: &X25519PublicKey,
-) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
-    let ephemeral_secret = x25519_dalek::EphemeralSecret::random_from_rng(OsRng);
-    let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
-
-    let shared_secret = ephemeral_secret.diffie_hellman(recipient_x25519_pubkey);
-
-    // Derive wrapping key
-    let mut wrap_key_bytes = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet display_name_wrap");
-    hasher.update(shared_secret.as_bytes());
-    hasher.finalize_xof().fill(&mut wrap_key_bytes);
-    let key = chacha20poly1305::Key::from(wrap_key_bytes);
-
-    // Derive nonce from ephemeral pubkey
-    let mut nonce_bytes = [0u8; 12];
-    let mut nonce_hasher = blake3::Hasher::new_derive_key("hopnet display_name_nonce");
-    nonce_hasher.update(ephemeral_public.as_bytes());
-    nonce_hasher.finalize_xof().fill(&mut nonce_bytes);
-    let nonce = chacha20poly1305::Nonce::from(nonce_bytes);
-
-    let cipher = ChaCha20Poly1305::new(&key);
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext.as_bytes())
-        .map_err(|e| format!("Display name encryption failed: {:?}", e))?;
-
-    Ok((ephemeral_public.as_bytes().to_vec(), ciphertext))
-}
-
-/// Decrypt a display name using the recipient's X25519 private key.
-pub fn decrypt_display_name(
-    ephemeral_pubkey_bytes: &[u8],
-    ciphertext: &[u8],
-    recipient_x25519_privkey: &x25519_dalek::StaticSecret,
-) -> Result<String, Box<dyn std::error::Error>> {
-    if ephemeral_pubkey_bytes.len() != 32 {
-        return Err("Invalid ephemeral pubkey length".into());
-    }
-
-    let mut pubkey_arr = [0u8; 32];
-    pubkey_arr.copy_from_slice(ephemeral_pubkey_bytes);
-    let ephemeral_pubkey = X25519PublicKey::from(pubkey_arr);
-
-    let shared_secret = recipient_x25519_privkey.diffie_hellman(&ephemeral_pubkey);
-
-    let mut wrap_key_bytes = [0u8; 32];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet display_name_wrap");
-    hasher.update(shared_secret.as_bytes());
-    hasher.finalize_xof().fill(&mut wrap_key_bytes);
-    let key = chacha20poly1305::Key::from(wrap_key_bytes);
-
-    let mut nonce_bytes = [0u8; 12];
-    let mut nonce_hasher = blake3::Hasher::new_derive_key("hopnet display_name_nonce");
-    nonce_hasher.update(ephemeral_pubkey.as_bytes());
-    nonce_hasher.finalize_xof().fill(&mut nonce_bytes);
-    let nonce = chacha20poly1305::Nonce::from(nonce_bytes);
-
-    let cipher = ChaCha20Poly1305::new(&key);
-    let plaintext = cipher
-        .decrypt(&nonce, ciphertext)
-        .map_err(|e| format!("Display name decryption failed: {:?}", e))?;
-
-    String::from_utf8(plaintext).map_err(|e| e.into())
 }
 
 /// POST /shares — share a file with another user
@@ -171,13 +94,11 @@ pub async fn post_share(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    let per_file_key = match hopnet_storage::crypto::unwrap_blob_key(
-        &file_access_entry,
-        &hopnet_storage::crypto::StaticRecipient(session.x25519_privkey.clone()),
-    ) {
-        Ok(key) => key,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+    let per_file_key =
+        match hopnet_storage::crypto::unwrap_blob_key(&file_access_entry, &*session.custody) {
+            Ok(key) => key,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
 
     // Create FileAccess for recipient
     let recipient_file_access = match db::users::blob_access_for_user(
@@ -192,14 +113,14 @@ pub async fn post_share(
 
     // Extract filename: decrypt last path segment
     let last_segment = encrypted_path.rsplit('/').next().unwrap_or("");
-    let filename = match decrypt_part(last_segment, &session.siv_key, &session.siv_nonce) {
+    let filename = match decrypt_part(last_segment, &session.paths) {
         Ok(name) => name,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
     // Encrypt display name for recipient
     let (display_ephemeral_pubkey, encrypted_display_name) =
-        match encrypt_display_name(&filename, &recipient.x25519_pubkey) {
+        match hopnet_crypto::seal_display_name_v0(&filename, &recipient.x25519_pubkey) {
             Ok(result) => result,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
@@ -263,10 +184,9 @@ pub async fn get_incoming_shares(
 
     let mut response = Vec::new();
     for (share, sender_username) in shares {
-        let display_name = match decrypt_display_name(
+        let display_name = match session.custody.open_display_name_v0(
             &share.display_ephemeral_pubkey,
             &share.encrypted_display_name,
-            &session.x25519_privkey,
         ) {
             Ok(name) => name,
             Err(_) => continue,
@@ -318,11 +238,10 @@ pub async fn post_accept_share(
     };
 
     // Encrypt placement path with recipient's SIV key
-    let encrypted_path =
-        match encrypt_path(payload.placement_path, &session.siv_key, &session.siv_nonce).await {
-            Ok(p) => p,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
+    let encrypted_path = match encrypt_path(payload.placement_path, &session.paths).await {
+        Ok(p) => p,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
 
     let parent_folder_inodes: Vec<(CustomUUID, String)> = {
         let conn = match state.db_pool.get() {
@@ -502,43 +421,5 @@ pub async fn delete_unshare(
         }
         Err(TxSubmitError::Unavailable(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-/// RFC-028 Phase 1a: the display-name ECIES against hopnet-crypto's frozen
-/// copy, which replaces it in Phase 1b.
-#[cfg(test)]
-mod hopnet_crypto_crossover {
-    use super::*;
-    use hopnet_crypto::{Custody, UserCustody};
-
-    // Impact: every pending share's display name is sealed this way, and
-    // both sides of a share must read each other's until Phase 2.
-    // Should: open an old display name through the recipient's custody.
-    // Should: let the old decrypt open a display name sealed by hopnet-crypto.
-    #[test]
-    fn display_names_interoperate() {
-        let mut secret = [0u8; 32];
-        let mut hasher = blake3::Hasher::new_derive_key("hopnet x25519_secret");
-        hasher.update(&[4; 32]);
-        hasher.finalize_xof().fill(&mut secret);
-        let secret = x25519_dalek::StaticSecret::from(secret);
-        let custody = UserCustody::from_keychain(&[4; 32]);
-        let public = X25519PublicKey::from(&secret);
-        assert_eq!(custody.kem_key().as_legacy_bytes(), Some(public.as_bytes()));
-
-        let (ephemeral, ct) = encrypt_display_name("Quarterly report.pdf", &public).unwrap();
-        assert_eq!(
-            custody.open_display_name_v0(&ephemeral, &ct).unwrap(),
-            "Quarterly report.pdf"
-        );
-
-        let (ephemeral, ct) =
-            hopnet_crypto::seal_display_name_v0("Quarterly report.pdf", &custody.kem_key())
-                .unwrap();
-        assert_eq!(
-            decrypt_display_name(&ephemeral, &ct, &secret).unwrap(),
-            "Quarterly report.pdf"
-        );
     }
 }

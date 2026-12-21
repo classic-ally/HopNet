@@ -8,17 +8,12 @@ pub struct MyNode {
     pub node_id: i32,
     pub privkey: PrivKey,
 }
-use chacha20poly1305::{
-    ChaCha20Poly1305,
-    aead::{Aead, KeyInit, OsRng},
-};
 use chrono::{DateTime, Utc};
 use either::Either;
 pub use hopnet_common::CustomUUID;
-use r2d2_sqlite::SqliteConnectionManager;
+
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::{Deserialize, Serialize};
-use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 /// Drive-owned (RFC-015): CustomDateTime lives in hopnet-drive's model;
 /// re-exported at the old path so call sites don't churn.
@@ -57,32 +52,42 @@ impl FromSql for ChunkType {
 /// a wire-compatible single-variant enum (see hopnet_drive::model).
 pub use hopnet_drive::{Inode, InodeOwner};
 
+/// A user's X25519 public key (`users.x25519_pubkey`): the 32 bytes, with
+/// the same bincode and JSON encodings as the x25519-dalek newtype it
+/// replaced (pinned by the tests below).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct XPubKey(X25519PublicKey);
+pub struct XPubKey([u8; 32]);
 
 impl XPubKey {
-    pub fn from_x25519(pubkey: X25519PublicKey) -> Self {
-        XPubKey(pubkey)
-    }
-
-    pub fn as_x25519(&self) -> &X25519PublicKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
-    }
-}
-
-impl From<X25519PublicKey> for XPubKey {
-    fn from(pubkey: X25519PublicKey) -> Self {
-        XPubKey(pubkey)
+    /// The key as a suite-tagged recipient for `hopnet_crypto::seal`.
+    pub fn kem_key(&self) -> hopnet_crypto::PublicKeyBundle {
+        hopnet_crypto::PublicKeyBundle::x25519_v1(self.0)
     }
 }
 
 impl From<[u8; 32]> for XPubKey {
     fn from(bytes: [u8; 32]) -> Self {
-        XPubKey(X25519PublicKey::from(bytes))
+        XPubKey(bytes)
+    }
+}
+
+impl TryFrom<&hopnet_crypto::PublicKeyBundle> for XPubKey {
+    type Error = hopnet_crypto::CryptoError;
+
+    fn try_from(bundle: &hopnet_crypto::PublicKeyBundle) -> Result<Self, Self::Error> {
+        if bundle.suite() != hopnet_crypto::Suite::X25519V1 {
+            return Err(hopnet_crypto::CryptoError::WrongSuiteKind(
+                bundle.suite().code(),
+            ));
+        }
+        bundle
+            .as_legacy_bytes()
+            .map(|bytes| XPubKey(*bytes))
+            .ok_or(hopnet_crypto::CryptoError::Malformed("x25519 public key"))
     }
 }
 
@@ -112,35 +117,6 @@ impl FromSql for XPubKey {
 /// per-blob key. The projection maps users to pubkeys at wrap time; nothing
 /// in the substrate knows user ids.
 pub use hopnet_storage::BlobAccess;
-
-/// Wrap the per-blob key to a user's X25519 pubkey — resolves the user's
-/// pubkey from the DB, then delegates to the substrate's v1 wrap.
-pub fn blob_access_for_user_with_conn(
-    conn: &rusqlite::Connection,
-    blob_id: CustomUUID,
-    user_id: i32,
-    per_blob_key: &chacha20poly1305::Key,
-) -> Result<BlobAccess, DatabaseError> {
-    let user = match crate::db::users::get_user_by_userid_conn(conn, user_id) {
-        Ok(Some(user)) => user,
-        Ok(None) => return Err(DatabaseError::RecallError), // User not found
-        Err(e) => return Err(e),
-    };
-    hopnet_storage::crypto::wrap_blob_key(&blob_id, user.x25519_pubkey.as_x25519(), per_blob_key)
-        .map_err(|_| DatabaseError::ProcessingError)
-}
-
-pub fn blob_access_for_user(
-    db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
-    blob_id: CustomUUID,
-    user_id: i32,
-    per_blob_key: &chacha20poly1305::Key,
-) -> Result<BlobAccess, DatabaseError> {
-    match db_connection {
-        Ok(db_lock) => blob_access_for_user_with_conn(&db_lock, blob_id, user_id, per_blob_key),
-        Err(_) => Err(DatabaseError::LockError),
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -104,17 +104,13 @@ impl ProjectionExporter for DriveExporter {
                 .into_iter()
                 .filter(|r| r.is_folder || r.blob_id.is_some())
                 .map(|r| {
-                    let decrypted = decrypt_path(
-                        r.encrypted_path.clone(),
-                        &session.siv_key,
-                        &session.siv_nonce,
-                    )
-                    .map_err(|e| {
-                        ExportError(format!(
-                            "path decryption failed for {}: {:?}",
-                            r.encrypted_path, e
-                        ))
-                    })?;
+                    let decrypted = decrypt_path(r.encrypted_path.clone(), &session.paths)
+                        .map_err(|e| {
+                            ExportError(format!(
+                                "path decryption failed for {}: {:?}",
+                                r.encrypted_path, e
+                            ))
+                        })?;
                     Ok(ExportEntry {
                         logical_path: decrypted.trim_start_matches('/').to_string(),
                         blob_id: if r.is_folder { None } else { r.blob_id },

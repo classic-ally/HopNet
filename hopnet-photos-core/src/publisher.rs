@@ -29,10 +29,7 @@ use hopnet_photos::envelopes::{MetadataAccessEntry, PhotoResourceOp};
 use hopnet_storage::store::BlobInsertOp;
 
 use crate::asset::{PhotoAsset, ResourceKind};
-use crate::crypto::{
-    encrypt_metadata, generate_blob_key, generate_metadata_key, wrap_blob_key_for_recipients,
-    wrap_metadata_key,
-};
+use crate::crypto::{wrap_blob_key_for_recipients, wrap_metadata_key};
 use crate::dispatch::{LibraryMembership, PhotoDispatch, UploadedFragment};
 use crate::error::{PhotosCoreError, PublishValidationError};
 use crate::metadata::PhotoMetadata;
@@ -40,6 +37,7 @@ use crate::payloads::{
     PhotoAddDraft, PhotoEditContentDraft, PhotoEditMetadataDraft, build_photo_add,
     build_photo_edit_content, build_photo_edit_metadata, encode_payload,
 };
+use hopnet_crypto::{PublicKeyBundle, SymKey};
 
 pub enum ByteSource {
     Stream(Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -314,7 +312,7 @@ async fn upload_resource(
     kind: ResourceKind,
     byte_len: u64,
     source: ByteSource,
-    recipients: &[hopnet_storage::x25519_dalek::PublicKey],
+    recipients: &[PublicKeyBundle],
     uploaded: &mut Vec<(ResourceKind, hopnet_storage::BlobId)>,
 ) -> Result<PhotoResourceOp, PhotosCoreError> {
     let ByteSource::Stream(reader) = source;
@@ -327,10 +325,10 @@ async fn upload_resource(
     });
 
     let blob_id = CustomUUID::new(None);
-    let blob_key = generate_blob_key();
+    let blob_key = SymKey::generate();
 
     let outcome = dispatch
-        .upload_data_block(blob_id.clone(), wrapped, upload_len, blob_key)
+        .upload_data_block(blob_id.clone(), wrapped, upload_len, blob_key.clone())
         .await
         .map_err(map_exact_len_error)?;
     uploaded.push((kind, blob_id.clone()));
@@ -366,7 +364,7 @@ pub async fn publish_photo_add(
 
     let membership = dispatch.fetch_library_members(library_id.clone()).await?;
     let uploaded_by = membership.uploaded_by;
-    let recipient_pubkeys: Vec<_> = membership.members.iter().map(|m| m.pubkey).collect();
+    let recipient_pubkeys: Vec<_> = membership.members.iter().map(|m| m.kem_key()).collect();
 
     validate_request(
         req.asset,
@@ -375,9 +373,9 @@ pub async fn publish_photo_add(
         library_id.as_ref(),
     )?;
 
-    let metadata_key = generate_metadata_key();
-    let (encrypted_metadata, metadata_nonce) =
-        encrypt_metadata(&metadata_key, &req.asset.metadata.to_json()?)?;
+    let metadata_key = SymKey::generate();
+    let (metadata_nonce, encrypted_metadata) =
+        metadata_key.encrypt(&req.asset.metadata.to_json()?)?;
 
     let mut resource_ops: Vec<PhotoResourceOp> = Vec::with_capacity(req.byte_sources.len());
     let mut blob_ids: Vec<(ResourceKind, hopnet_storage::BlobId)> =
@@ -417,7 +415,7 @@ pub async fn publish_photo_add(
         .members
         .iter()
         .map(|m| {
-            let (eph, wrapped) = wrap_metadata_key(&photo_id, &m.pubkey, &metadata_key)?;
+            let (eph, wrapped) = wrap_metadata_key(&photo_id, &m.kem_key(), &metadata_key)?;
             Ok(MetadataAccessEntry {
                 user_id: m.user_id,
                 ephemeral_pubkey: eph,
@@ -561,20 +559,20 @@ pub async fn publish_photo_edit(
 
     let membership = dispatch.fetch_library_members(library_id.clone()).await?;
     validate_edit(&req, &membership, library_id.as_ref())?;
-    let recipient_pubkeys: Vec<_> = membership.members.iter().map(|m| m.pubkey).collect();
+    let recipient_pubkeys: Vec<_> = membership.members.iter().map(|m| m.kem_key()).collect();
 
     // Fresh key + fresh wraps, or neither. Replacing the ciphertext while
     // leaving the stored wraps pointing at the old key would make the
     // metadata undecryptable for every member, silently.
     let metadata = match req.metadata {
         Some(metadata) => {
-            let key = generate_metadata_key();
-            let (ciphertext, nonce) = encrypt_metadata(&key, &metadata.to_json()?)?;
+            let key = SymKey::generate();
+            let (nonce, ciphertext) = key.encrypt(&metadata.to_json()?)?;
             let access: Vec<MetadataAccessEntry> = membership
                 .members
                 .iter()
                 .map(|m| {
-                    let (eph, wrapped) = wrap_metadata_key(&photo_id, &m.pubkey, &key)?;
+                    let (eph, wrapped) = wrap_metadata_key(&photo_id, &m.kem_key(), &key)?;
                     Ok(MetadataAccessEntry {
                         user_id: m.user_id,
                         ephemeral_pubkey: eph,
@@ -667,13 +665,13 @@ pub async fn publish_photo_edit(
 mod tests {
     use super::*;
     use crate::asset::{PhotoAsset, PhotoResource, ResourceContent, SourceIdentity};
-    use crate::crypto::{decrypt_metadata, unwrap_metadata_key};
+    use crate::crypto::unwrap_metadata_key;
     use crate::dispatch::{
         LibraryMember, LibraryMembership, PhotoDispatch, SyncBatch, UploadedDataBlock,
         UploadedFragment,
     };
     use crate::metadata::PhotoMetadata;
-    use hopnet_storage::StaticRecipient;
+    use hopnet_crypto::{Custody, UserCustody};
     use std::sync::Mutex;
 
     struct CallLog {
@@ -692,8 +690,10 @@ mod tests {
     }
 
     fn fixed_members() -> Vec<LibraryMember> {
-        let secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xAB; 32]);
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(&secret);
+        let pubkey = *UserCustody::from_keychain(&[0xAB; 32])
+            .kem_key()
+            .as_legacy_bytes()
+            .unwrap();
         vec![LibraryMember { user_id: 1, pubkey }]
     }
 
@@ -756,7 +756,7 @@ mod tests {
             blob_id: hopnet_storage::BlobId,
             source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
             file_size: usize,
-            per_blob_key: chacha20poly1305::Key,
+            per_blob_key: hopnet_crypto::SymKey,
         ) -> Result<UploadedDataBlock, PhotosCoreError> {
             let idx = self.log.lock().unwrap().uploads.len();
             if let Some(n) = self.upload_fail_after
@@ -1073,8 +1073,7 @@ mod tests {
             bincode::serde::decode_from_slice(payload_bytes, bincode::config::standard()).unwrap();
         let entry = &decoded.entries[0];
 
-        let secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xAB; 32]);
-        let recipient = StaticRecipient(secret);
+        let recipient = UserCustody::from_keychain(&[0xAB; 32]);
         let key = unwrap_metadata_key(
             &entry.photo_id,
             &entry.metadata_access[0].ephemeral_pubkey,
@@ -1082,8 +1081,9 @@ mod tests {
             &recipient,
         )
         .unwrap();
-        let decrypted =
-            decrypt_metadata(&key, &entry.metadata_nonce, &entry.encrypted_metadata).unwrap();
+        let decrypted = key
+            .decrypt(&entry.metadata_nonce, &entry.encrypted_metadata)
+            .unwrap();
         let round = PhotoMetadata::from_json(&decrypted).unwrap();
         assert_eq!(round.date_taken, "2025-01-01T00:00:00Z");
         assert_eq!(round.width, Some(640));
@@ -1156,8 +1156,7 @@ mod tests {
         let entry = &decoded.entries[0];
         assert_eq!(entry.metadata_access.len(), 1, "one member, one wrap");
 
-        let secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xAB; 32]);
-        let recipient = StaticRecipient(secret);
+        let recipient = UserCustody::from_keychain(&[0xAB; 32]);
         let key = unwrap_metadata_key(
             &entry.photo_id,
             &entry.metadata_access[0].ephemeral_pubkey,
@@ -1165,12 +1164,12 @@ mod tests {
             &recipient,
         )
         .unwrap();
-        let decrypted = decrypt_metadata(
-            &key,
-            entry.metadata_nonce.as_ref().unwrap(),
-            entry.encrypted_metadata.as_ref().unwrap(),
-        )
-        .unwrap();
+        let decrypted = key
+            .decrypt(
+                entry.metadata_nonce.as_ref().unwrap(),
+                entry.encrypted_metadata.as_ref().unwrap(),
+            )
+            .unwrap();
         let round = PhotoMetadata::from_json(&decrypted).unwrap();
         assert_eq!(round.width, Some(480), "the crop's new dimensions");
     }

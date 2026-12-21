@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
-use aes_siv::{siv::Aes256Siv, Key, Nonce};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::{Extension, Router};
+use hopnet_crypto::{Custody, PathCipher, SymKey, UserCustody};
 use tower::ServiceExt;
 
 use crate::host::DriveState;
@@ -32,20 +32,18 @@ const OTHER_USER_ID: i32 = 2;
 
 // ---------- deterministic fixture keys ----------
 
-fn siv_fixture() -> (Key<Aes256Siv>, Nonce) {
-    let mut key_bytes = [0u8; 64];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet-drive mount tests siv");
-    hasher.update(&[7u8; 32]);
-    hasher.finalize_xof().fill(&mut key_bytes);
-    let mut nonce_bytes = [0u8; 16];
-    let mut hasher = blake3::Hasher::new_derive_key("hopnet-drive mount tests nonce");
-    hasher.update(&[7u8; 32]);
-    hasher.finalize_xof().fill(&mut nonce_bytes);
-    (Key::<Aes256Siv>::from(key_bytes), Nonce::from(nonce_bytes))
+fn custody_fixture() -> UserCustody {
+    UserCustody::from_keychain(&[7u8; 32])
 }
 
-fn x25519_fixture() -> x25519_dalek::StaticSecret {
-    x25519_dalek::StaticSecret::from([3u8; 32])
+fn session_fixture() -> UserSession {
+    let custody = custody_fixture();
+    UserSession {
+        paths: custody
+            .path_cipher()
+            .expect("a user custody has a path cipher"),
+        custody: Arc::new(custody),
+    }
 }
 
 // ---------- seam stubs ----------
@@ -53,14 +51,7 @@ fn x25519_fixture() -> x25519_dalek::StaticSecret {
 struct FixtureSessions;
 impl SessionAccess for FixtureSessions {
     fn user_session(&self, _user_id: i32) -> BoxFuture<'_, Result<UserSession, SessionError>> {
-        Box::pin(async {
-            let (siv_key, siv_nonce) = siv_fixture();
-            Ok(UserSession {
-                siv_key,
-                siv_nonce,
-                x25519_privkey: x25519_fixture(),
-            })
-        })
+        Box::pin(async { Ok(session_fixture()) })
     }
 }
 
@@ -193,7 +184,7 @@ impl BlobStreamer for CannedBlob {
     fn stream(
         &self,
         _manifest: hopnet_storage::store::BlobManifest,
-        _per_blob_key: Option<chacha20poly1305::Key>,
+        _per_blob_key: Option<hopnet_crypto::SymKey>,
         range: Option<(u64, u64)>,
     ) -> ByteStream {
         let bytes = match range {
@@ -261,8 +252,7 @@ fn register_sql_functions(conn: &rusqlite::Connection) -> Result<(), rusqlite::E
 
 struct TestEnv {
     state: DriveState,
-    siv_key: Key<Aes256Siv>,
-    siv_nonce: Nonce,
+    paths: PathCipher,
     // Tempdirs live as long as the env.
     _db_dir: tempfile::TempDir,
     _fragments_dir: tempfile::TempDir,
@@ -294,10 +284,10 @@ fn setup_env(blob_bytes: Vec<u8>) -> TestEnv {
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         crate::db::CHAIN.install(&conn).unwrap();
 
-        let pubkey = x25519_dalek::PublicKey::from(&x25519_fixture());
+        let pubkey = *custody_fixture().kem_key().as_legacy_bytes().unwrap();
         conn.execute(
             "INSERT INTO users (user_id, username, x25519_pubkey) VALUES (?, 'alice', ?)",
-            rusqlite::params![USER_ID, pubkey.as_bytes().as_slice()],
+            rusqlite::params![USER_ID, pubkey.as_slice()],
         )
         .unwrap();
         conn.execute(
@@ -307,7 +297,7 @@ fn setup_env(blob_bytes: Vec<u8>) -> TestEnv {
         .unwrap();
     }
 
-    let (siv_key, siv_nonce) = siv_fixture();
+    let paths = session_fixture().paths;
     let state = DriveState {
         db_pool: pool,
         fragments_dir: fragments_dir.path().to_string_lossy().into_owned(),
@@ -322,8 +312,7 @@ fn setup_env(blob_bytes: Vec<u8>) -> TestEnv {
 
     TestEnv {
         state,
-        siv_key,
-        siv_nonce,
+        paths,
         _db_dir: db_dir,
         _fragments_dir: fragments_dir,
     }
@@ -335,7 +324,7 @@ impl TestEnv {
     }
 
     async fn enc(&self, plain_path: &str) -> String {
-        encrypt_path(plain_path.to_string(), &self.siv_key, &self.siv_nonce)
+        encrypt_path(plain_path.to_string(), &self.paths)
             .await
             .unwrap()
     }
@@ -386,10 +375,10 @@ impl TestEnv {
                 )
                 .unwrap();
 
-                let per_blob_key = chacha20poly1305::Key::from([9u8; 32]);
+                let per_blob_key = SymKey::from_bytes([9u8; 32]);
                 let access = hopnet_storage::crypto::wrap_blob_key(
                     &blob_id,
-                    &x25519_dalek::PublicKey::from(&x25519_fixture()),
+                    &custody_fixture().kem_key(),
                     &per_blob_key,
                 )
                 .unwrap();

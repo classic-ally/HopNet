@@ -18,13 +18,13 @@ use std::sync::{Arc, Mutex};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The key material a user's session grants a projection: path SIV keys and
-/// the derived X25519 private key for blob-key unwrap. The host derives
-/// all of it — ed25519 identity keys never cross this seam.
+/// What a user's session grants a projection (RFC-028 I3): the user's
+/// custody, to open grants and seal to others, and the drive path cipher.
+/// Operations only; no key bytes cross this seam.
+#[derive(Clone)]
 pub struct UserSession {
-    pub siv_key: aes_siv::Key<aes_siv::siv::Aes256Siv>,
-    pub siv_nonce: aes_siv::Nonce,
-    pub x25519_privkey: x25519_dalek::StaticSecret,
+    pub custody: std::sync::Arc<dyn hopnet_crypto::Custody>,
+    pub paths: hopnet_crypto::PathCipher,
 }
 
 #[derive(Debug)]
@@ -123,7 +123,7 @@ pub trait BlobStreamer: Send + Sync {
     fn stream(
         &self,
         manifest: hopnet_storage::store::BlobManifest,
-        per_blob_key: Option<chacha20poly1305::Key>,
+        per_blob_key: Option<hopnet_crypto::SymKey>,
         range: Option<(u64, u64)>,
     ) -> ByteStream;
 }
@@ -192,7 +192,7 @@ pub async fn put_own_upload<R: tokio::io::AsyncRead + Unpin>(
     blob_id: hopnet_storage::BlobId,
     source: R,
     file_size: usize,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
 ) -> Result<hopnet_storage::api::PutOutcome, hopnet_storage::StorageError> {
     let mut guard = UploadGuard::new(pool.clone(), fragments_dir.to_owned(), blob_id.clone());
     let outcome = hopnet_storage::api::put_with(
@@ -704,7 +704,7 @@ mod tests {
         let frags = dir.path().join("fragments").to_string_lossy().into_owned();
         let pool = storage_pool();
         let blob_id = hopnet_storage::BlobId::new(None);
-        let key: chacha20poly1305::Key = [0x42u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x42u8; 32]);
         // One full chunk streams and is encoded, ledgered and written;
         // the source fails inside the second.
         let one_chunk = hopnet_storage::rs::CHUNK_SIZE;
@@ -775,7 +775,7 @@ mod tests {
         let frags = dir.path().join("fragments").to_string_lossy().into_owned();
         let pool = storage_pool();
         let blob_id = hopnet_storage::BlobId::new(None);
-        let key: chacha20poly1305::Key = [0x42u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x42u8; 32]);
         let one_chunk = hopnet_storage::rs::CHUNK_SIZE;
 
         let put = put_own_upload(

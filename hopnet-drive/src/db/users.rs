@@ -8,21 +8,21 @@
 //! `LockError`, wrap failures to `ProcessingError`.
 
 use hopnet_common::CustomUUID;
+use hopnet_crypto::PublicKeyBundle;
 use hopnet_projection::DatabaseError;
 use r2d2::PooledConnection;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::OptionalExtension;
-use x25519_dalek::PublicKey as X25519PublicKey;
 
 /// The recipient fields the share flow needs: id + X25519 pubkey.
 pub struct RecipientUser {
     pub user_id: i32,
-    pub x25519_pubkey: X25519PublicKey,
+    pub x25519_pubkey: PublicKeyBundle,
 }
 
-fn pubkey_from_blob(blob: Vec<u8>) -> Result<X25519PublicKey, DatabaseError> {
+fn pubkey_from_blob(blob: Vec<u8>) -> Result<PublicKeyBundle, DatabaseError> {
     let bytes = <[u8; 32]>::try_from(blob).map_err(|_| DatabaseError::RecallError)?;
-    Ok(X25519PublicKey::from(bytes))
+    Ok(PublicKeyBundle::x25519_v1(bytes))
 }
 
 /// Look up a recipient by username (share flow). `Ok(None)` = no such user.
@@ -76,7 +76,7 @@ pub fn blob_access_for_user_with_conn(
     conn: &rusqlite::Connection,
     blob_id: CustomUUID,
     user_id: i32,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
 ) -> Result<hopnet_storage::BlobAccess, DatabaseError> {
     let blob: Option<Vec<u8>> = conn
         .query_row(
@@ -99,7 +99,7 @@ pub fn blob_access_for_user(
     db_connection: Result<PooledConnection<SqliteConnectionManager>, r2d2::Error>,
     blob_id: CustomUUID,
     user_id: i32,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
 ) -> Result<hopnet_storage::BlobAccess, DatabaseError> {
     match db_connection {
         Ok(db_lock) => blob_access_for_user_with_conn(&db_lock, blob_id, user_id, per_blob_key),

@@ -1835,7 +1835,7 @@ mod tests {
     async fn encoded_blob(
         dir: &str,
     ) -> (BlobId, crate::api::PutOutcome, crate::store::BlobManifest) {
-        let key: chacha20poly1305::Key = [0x55u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x55u8; 32]);
         let blob_id = crate::CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a5").unwrap();
         let plaintext: Vec<u8> = (0..50_000u32).map(|i| (i % 233) as u8).collect();
         let outcome = crate::api::put(

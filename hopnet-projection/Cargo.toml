@@ -17,11 +17,11 @@ hopnet-storage = { path = "../hopnet-storage", features = ["engine"] }
 # read, exposed here so projections dep ONLY hopnet-projection (RFC-017
 # north star) instead of growing their own consensus edges.
 hopnet-consensus = { path = "../hopnet-consensus" }
+# Custody and SymKey cross the session seam (RFC-028).
+hopnet-crypto = { path = "../hopnet-crypto" }
 
-aes-siv = "0.7.0"
 axum = "0.8.4"
 bytes = "1.10.1"
-chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 r2d2 = "0.8.10"
 r2d2_sqlite = "0.32"
 chrono = { version = "0.4.41", features = ["serde"] }
@@ -36,7 +36,6 @@ serde_json = "1.0"
 tokio = { version = "1.45.1", features = ["sync", "rt"] }
 tokio-stream = "0.1.17"
 tracing = "0.1"
-x25519-dalek = { version = "2.0.1", features = ["serde", "static_secrets"] }
 
 [dev-dependencies]
 tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread"] }

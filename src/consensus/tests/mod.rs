@@ -48,6 +48,11 @@ impl MockNode {
     }
 }
 
+/// A user custody holding `key`, for signing transactions as that user.
+pub fn custody_of(key: &crate::db::PrivKey) -> hopnet_crypto::UserCustody {
+    hopnet_crypto::UserCustody::from_keychain(&key.to_bytes())
+}
+
 pub struct MockUser {
     pub user_id: i32,
     pub signing_key: crate::db::PrivKey,
@@ -86,18 +91,19 @@ impl MockNetwork {
 
         // Set up first node using genesis block
         let first_node = MockNode::new(0);
-        let x25519_pubkey = crate::auth::derive_x25519_pubkey_from_user(&users[0].signing_key);
-
-        let (encrypted_privkey, key_salt) =
-            crate::auth::wrap_user_privkey(&users[0].signing_key, "password")
-                .expect("Failed to wrap test user privkey");
+        let custody = custody_of(&users[0].signing_key);
+        let (_, x25519_pubkey) =
+            crate::auth::user_public_keys(&custody).expect("test user public keys");
+        let wrap = custody
+            .wrap_for_passphrase("password")
+            .expect("Failed to wrap test user privkey");
         let user = crate::types::User::new(
             0,
             "test_user".to_string(),
             users[0].verifying_key,
             x25519_pubkey,
-            encrypted_privkey,
-            key_salt,
+            wrap.encrypted,
+            wrap.salt,
         );
 
         let first_db_node = crate::db::Node {

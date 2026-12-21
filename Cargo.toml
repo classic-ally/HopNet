@@ -40,6 +40,8 @@ hopnet-consensus = { path = "hopnet-consensus", features = ["shell"] }
 hopnet-storage = { path = "hopnet-storage", features = ["engine"] }
 hopnet-projection = { path = "hopnet-projection" }
 hopnet-drive = { path = "hopnet-drive" }
+# Every user key, wrap and signature (RFC-028).
+hopnet-crypto = { path = "hopnet-crypto" }
 hopnet-photos = { path = "hopnet-photos" }
 hopnet-photos-core = { path = "hopnet-photos-core", features = ["sidecar"] }
 async-trait = "0.1"
@@ -69,10 +71,8 @@ tower-http = { version = "0.6.6", features = ["add-extension", "cors", "trace"] 
 rusqlite = { version = "0.38", features = ["bundled", "functions", "hooks"] }
 r2d2_sqlite = "0.32"
 r2d2 = "0.8.10"
-argon2 = {version = "0.5.3", features = ["std"] }
 jsonwebtoken = "9.3.1"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "batch", "serde"] }
-x25519-dalek = { version = "2.0.1", features = ["serde", "static_secrets"] }
 hex = "0.4.3"
 mime_guess = "2.0.5"
 blake3 = { version = "1.8.2", features = ["serde", "rayon"] }
@@ -83,8 +83,6 @@ uuid = { version = "1.17.0", features = ["serde", "v4", "v7"] }
 either = { version = "1.15.0", features = ["serde"] }
 reed-solomon-simd = "3.0.1"
 rayon = "1.10.0"
-aes-siv = "0.7.0"
-chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 async-stream = "0.3.6"
 bytes = "1.10.1"
 apalis = "0.7.2"
@@ -147,9 +145,6 @@ tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_mall
 opt-level = 1
 
 [dev-dependencies]
-# RFC-028 Phase 1a: the old crypto against hopnet-crypto, byte for byte
-# (goes with the old code in Phase 1b).
-hopnet-crypto = { path = "hopnet-crypto" }
 # oneshot router tests (RFC-023 client_compat registry test)
 tower = { version = "0.5.2", features = ["util"] }
 

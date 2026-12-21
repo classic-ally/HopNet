@@ -69,7 +69,7 @@ enum PreparedFile {
     Empty,
     Ready {
         manifest: hopnet_storage::store::BlobManifest,
-        per_blob_key: chacha20poly1305::Key,
+        per_blob_key: hopnet_crypto::SymKey,
         file_size: u64,
     },
 }
@@ -109,16 +109,14 @@ async fn prepare_file_data(
         .await
         .map_err(|_| FileReconstructionError::InternalError)?;
 
-    let per_blob_key = match hopnet_storage::crypto::unwrap_blob_key(
-        &file_access_entry,
-        &hopnet_storage::crypto::StaticRecipient(session.x25519_privkey),
-    ) {
-        Ok(key) => key,
-        Err(e) => {
-            tracing::error!("Failed to decrypt file key for {}: {:?}", encrypted_path, e);
-            return Err(FileReconstructionError::KeyDecryptionError);
-        }
-    };
+    let per_blob_key =
+        match hopnet_storage::crypto::unwrap_blob_key(&file_access_entry, &*session.custody) {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::error!("Failed to decrypt file key for {}: {:?}", encrypted_path, e);
+                return Err(FileReconstructionError::KeyDecryptionError);
+            }
+        };
 
     Ok(PreparedFile::Ready {
         manifest,
@@ -132,7 +130,7 @@ async fn prepare_file_data(
 fn reconstruct_stream(
     state: &DriveState,
     manifest: hopnet_storage::store::BlobManifest,
-    per_blob_key: chacha20poly1305::Key,
+    per_blob_key: hopnet_crypto::SymKey,
     range: Option<(u64, u64)>,
 ) -> impl tokio_stream::Stream<Item = Result<bytes::Bytes, FileError>> {
     use tokio_stream::StreamExt;
@@ -210,14 +208,13 @@ async fn prepare_blob_data(
         .await
         .map_err(|_| FileReconstructionError::InternalError)?;
 
-    let per_blob_key = hopnet_storage::crypto::unwrap_blob_key(
-        &file_access_entry,
-        &hopnet_storage::crypto::StaticRecipient(session.x25519_privkey),
-    )
-    .map_err(|e| {
-        tracing::error!("Failed to decrypt blob key for {}: {:?}", blob_id, e);
-        FileReconstructionError::KeyDecryptionError
-    })?;
+    let per_blob_key =
+        hopnet_storage::crypto::unwrap_blob_key(&file_access_entry, &*session.custody).map_err(
+            |e| {
+                tracing::error!("Failed to decrypt blob key for {}: {:?}", blob_id, e);
+                FileReconstructionError::KeyDecryptionError
+            },
+        )?;
 
     let file_size = manifest.file_size;
     Ok(PreparedFile::Ready {

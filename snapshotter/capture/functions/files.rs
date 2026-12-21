@@ -14,29 +14,18 @@ pub fn capture(
 ) {
     use hopnet::db::files;
 
-    let siv_key = ctx.siv_key.as_ref().unwrap();
-    let siv_nonce = ctx.siv_nonce.as_ref().unwrap();
+    let paths = ctx.paths.as_ref().unwrap();
 
     // get_files for root path, user 0
-    let encrypted_root = {
-        use aes_siv::{
-            Aes256SivAead,
-            aead::{Aead, KeyInit},
-        };
-        let cipher = Aes256SivAead::new(siv_key);
-        let enc = cipher.encrypt(siv_nonce, b"root".as_slice()).unwrap();
-        format!("/{}", hex::encode(enc))
-    };
+    let encrypted_root = format!("/{}", paths.encrypt_segment("root").unwrap());
 
     results.insert(
         "db::files::get_files(user=0,path=/root)".into(),
         wrap(|| {
-            files::get_files(pool.get(), encrypted_root.clone(), 0, siv_key, siv_nonce).map(
-                |mut items| {
-                    items.sort_by(|a, b| a.path.cmp(&b.path));
-                    items
-                },
-            )
+            files::get_files(pool.get(), encrypted_root.clone(), 0, paths).map(|mut items| {
+                items.sort_by(|a, b| a.path.cmp(&b.path));
+                items
+            })
         }),
     );
 

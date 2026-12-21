@@ -31,7 +31,6 @@ use hopnet_photos::envelopes::{
     LibraryAccessGrantPayload, LibraryAccessRevokePayload, LibraryBlobGrant, LibraryMetadataGrant,
 };
 use hopnet_photos_core::dispatch::PhotoDispatch;
-use hopnet_storage::crypto::StaticRecipient;
 
 use super::dispatch_local::Submitter;
 
@@ -51,13 +50,13 @@ const MAX_ROUNDS: usize = 200;
 
 pub(super) async fn converge_worker(
     user_id: i32,
-    recipient: StaticRecipient,
+    recipient: Arc<dyn hopnet_crypto::Custody>,
     app_state: crate::AppState,
     notify: Arc<tokio::sync::Notify>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
     // Immediate first pass — a fresh enable may already owe grants.
-    run_passes(user_id, &recipient, &app_state).await;
+    run_passes(user_id, &*recipient, &app_state).await;
 
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -66,13 +65,17 @@ pub(super) async fn converge_worker(
     loop {
         tokio::select! {
             _ = &mut shutdown => return,
-            _ = notify.notified() => run_passes(user_id, &recipient, &app_state).await,
-            _ = interval.tick() => run_passes(user_id, &recipient, &app_state).await,
+            _ = notify.notified() => run_passes(user_id, &*recipient, &app_state).await,
+            _ = interval.tick() => run_passes(user_id, &*recipient, &app_state).await,
         }
     }
 }
 
-async fn run_passes(user_id: i32, recipient: &StaticRecipient, app_state: &crate::AppState) {
+async fn run_passes(
+    user_id: i32,
+    recipient: &dyn hopnet_crypto::Custody,
+    app_state: &crate::AppState,
+) {
     for lane in LANES {
         match lane {
             ConvergeLane::Access => {
@@ -116,7 +119,7 @@ pub(crate) struct RevokeWork {
 /// submitted (true = run another round).
 async fn access_pass(
     user_id: i32,
-    recipient: &StaticRecipient,
+    recipient: &dyn hopnet_crypto::Custody,
     app_state: &crate::AppState,
 ) -> Result<bool, String> {
     let pool = app_state.db_pool.clone();
@@ -133,7 +136,7 @@ async fn access_pass(
     let mut submitted = false;
 
     for work in grants {
-        let target_pk = hopnet_storage::x25519_dalek::PublicKey::from(work.target_pubkey);
+        let target_pk = hopnet_crypto::PublicKeyBundle::x25519_v1(work.target_pubkey);
         let mut entries = Vec::with_capacity(work.meta.len());
         for (photo_id, eph, wrapped) in &work.meta {
             match hopnet_photos_core::crypto::rewrap_metadata_key(

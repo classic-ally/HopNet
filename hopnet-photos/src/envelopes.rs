@@ -279,7 +279,7 @@ pub struct PhotoCleanupExpiredPayload {
 
 // --- shared-library membership lifecycle ---
 
-/// One user's X25519 ECDH wrap of a library key (LIBRARY_KEY_WRAP_DOMAIN,
+/// One user's X25519 ECDH wrap of a library key (`WrapDomain::PHOTO_LIBRARY`,
 /// wrap id = library id bytes). Rides create (creator) and invite
 /// (invitee) payloads; lands in `shared_library_keys` /
 /// `shared_library_invites`.

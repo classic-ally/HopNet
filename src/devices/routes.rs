@@ -56,12 +56,14 @@ pub async fn register_device_internal(
 
     // Encrypt device name with user's SIV key
     let session = app_state.get_session(user_id).await?;
-    let encrypted_device_name = encrypt_part(device_name, &session.siv_key, &session.siv_nonce)
+    let encrypted_device_name = encrypt_part(device_name, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Wrap user private key for device token session bootstrap
-    let wrapped_user_key = auth::wrap_user_key_for_device(&secret, &session.user_keys.private_key)
+    let wrapped_user_key = session
+        .custody
+        .wrap_for_device(&secret)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Build consensus payload
@@ -206,7 +208,7 @@ async fn get_devices(
     for record in records {
         // Decrypt device name (strip leading / from encrypt_part format)
         let encrypted_name = record.encrypted_device_name.trim_start_matches('/');
-        let device_name = decrypt_part(encrypted_name, &session.siv_key, &session.siv_nonce)
+        let device_name = decrypt_part(encrypted_name, &session.paths)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         // Extract timestamp from UUIDv7

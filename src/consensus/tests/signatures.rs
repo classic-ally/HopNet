@@ -59,7 +59,7 @@ mod signature_tests {
             node.node_id,
             &node.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -120,8 +120,8 @@ mod signature_tests {
             payload,
             node.node_id,
             &node.signing_key,
-            user2.user_id,      // Claims to be user2
-            &user1.signing_key, // But signed with user1's key (forgery)
+            user2.user_id,                   // Claims to be user2
+            &custody_of(&user1.signing_key), // But signed with user1's key (forgery)
         )
         .expect("Failed to create transaction");
 

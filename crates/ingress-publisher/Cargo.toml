@@ -14,9 +14,10 @@ ingress-core = { path = "../ingress-core" }
 hopnet-photos-core = { path = "../../hopnet-photos-core" }
 hopnet-common = { path = "../../common" }
 hopnet-storage = { path = "../../hopnet-storage" }
+# The per-blob key sent in the x-hopnet-blob-key header (RFC-028).
+hopnet-crypto = { path = "../../hopnet-crypto" }
 
 async-trait = "0.1"
-chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 chrono = { version = "0.4.41", features = ["serde"] }
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = [

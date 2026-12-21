@@ -1235,6 +1235,7 @@ mod tests {
     use super::*;
     use crate::envelopes::{PhotoAddEntry, PhotoResourceOp};
     use hopnet_common::Blake3Hash;
+    use hopnet_crypto::Custody;
     use rusqlite::Connection;
 
     /// The substrate apply context every blob-writing test hands down
@@ -1837,11 +1838,11 @@ mod tests {
     fn insert_user_with_pubkey(
         conn: &Connection,
         user_id: i32,
-        pubkey: &hopnet_storage::x25519_dalek::PublicKey,
+        pubkey: &hopnet_crypto::PublicKeyBundle,
     ) {
         conn.execute(
             "INSERT INTO users (user_id, x25519_pubkey) VALUES (?1, ?2)",
-            rusqlite::params![user_id, pubkey.as_bytes().to_vec()],
+            rusqlite::params![user_id, pubkey.as_legacy_bytes().unwrap().to_vec()],
         )
         .unwrap();
     }
@@ -1987,16 +1988,14 @@ mod tests {
     #[test]
     fn blob_access_lookup_gates_on_wrap() {
         let conn = fixture();
-        let granted_secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xA1; 32]);
-        let granted_pubkey = hopnet_storage::x25519_dalek::PublicKey::from(&granted_secret);
-        let bystander_secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xB2; 32]);
-        let bystander_pubkey = hopnet_storage::x25519_dalek::PublicKey::from(&bystander_secret);
+        let granted_pubkey = hopnet_crypto::UserCustody::from_keychain(&[0xA1; 32]).kem_key();
+        let bystander_pubkey = hopnet_crypto::UserCustody::from_keychain(&[0xB2; 32]).kem_key();
         insert_user_with_pubkey(&conn, 2, &granted_pubkey);
         insert_user_with_pubkey(&conn, 3, &bystander_pubkey);
 
         let photo_id = CustomUUID::retention_cutoff(30);
         let blob_id = CustomUUID::retention_cutoff(31);
-        let per_blob_key = chacha20poly1305::Key::from([0x11; 32]);
+        let per_blob_key = hopnet_crypto::SymKey::from_bytes([0x11; 32]);
         let wrap = hopnet_storage::crypto::wrap_blob_key(&blob_id, &granted_pubkey, &per_blob_key)
             .unwrap();
         insert_photo_with_access(&conn, &photo_id, &blob_id, vec![wrap]);
@@ -2023,24 +2022,20 @@ mod tests {
     #[test]
     fn blob_access_round_trips_through_unwrap() {
         let conn = fixture();
-        let secret = hopnet_storage::x25519_dalek::StaticSecret::from([0xC3; 32]);
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from(&secret);
+        let reader = hopnet_crypto::UserCustody::from_keychain(&[0xC3; 32]);
+        let pubkey = reader.kem_key();
         insert_user_with_pubkey(&conn, 2, &pubkey);
 
         let photo_id = CustomUUID::retention_cutoff(40);
         let blob_id = CustomUUID::retention_cutoff(41);
-        let per_blob_key = chacha20poly1305::Key::from([0x77; 32]);
+        let per_blob_key = hopnet_crypto::SymKey::from_bytes([0x77; 32]);
         let wrap = hopnet_storage::crypto::wrap_blob_key(&blob_id, &pubkey, &per_blob_key).unwrap();
         insert_photo_with_access(&conn, &photo_id, &blob_id, vec![wrap]);
 
         let access = get_blob_access_for_user(&conn, &blob_id, 2)
             .unwrap()
             .unwrap();
-        let unwrapped = hopnet_storage::crypto::unwrap_blob_key(
-            &access,
-            &hopnet_storage::StaticRecipient(secret),
-        )
-        .unwrap();
-        assert_eq!(unwrapped.as_slice(), per_blob_key.as_slice());
+        let unwrapped = hopnet_storage::crypto::unwrap_blob_key(&access, &reader).unwrap();
+        assert_eq!(unwrapped, per_blob_key);
     }
 }

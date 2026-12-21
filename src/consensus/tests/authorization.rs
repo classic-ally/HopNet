@@ -48,7 +48,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -97,7 +97,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -142,7 +142,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -198,7 +198,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user1.user_id,
-            &user1.signing_key,
+            &custody_of(&user1.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -246,7 +246,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user1.user_id,
-            &user1.signing_key,
+            &custody_of(&user1.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -293,7 +293,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user1.user_id,
-            &user1.signing_key,
+            &custody_of(&user1.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -434,7 +434,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -485,7 +485,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user1.user_id,
-            &user1.signing_key,
+            &custody_of(&user1.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -537,7 +537,7 @@ mod authorization_tests {
             node1.node_id,
             &node1.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -586,7 +586,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -635,7 +635,7 @@ mod authorization_tests {
             node.node_id,
             &node.signing_key,
             user1.user_id,
-            &user1.signing_key,
+            &custody_of(&user1.signing_key),
         )
         .expect("Failed to create transaction");
 
@@ -685,7 +685,7 @@ mod authorization_tests {
             node1.node_id,
             &node1.signing_key,
             user.user_id,
-            &user.signing_key,
+            &custody_of(&user.signing_key),
         )
         .expect("Failed to create transaction");
 

@@ -256,7 +256,7 @@ impl PhotoDispatch for HttpDispatch {
         blob_id: hopnet_storage::BlobId,
         source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         file_size: usize,
-        per_blob_key: chacha20poly1305::Key,
+        per_blob_key: hopnet_crypto::SymKey,
     ) -> Result<UploadedDataBlock, PhotosCoreError> {
         let started = Instant::now();
         let result = self
@@ -310,14 +310,17 @@ impl HttpDispatch {
         blob_id: hopnet_storage::BlobId,
         source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         file_size: usize,
-        per_blob_key: chacha20poly1305::Key,
+        per_blob_key: hopnet_crypto::SymKey,
     ) -> Result<UploadedDataBlock, PhotosCoreError> {
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(source));
         let response = self
             .client
             .post(self.url(&format!("/data-block/{blob_id}")))
             .bearer_auth(&self.device_token)
-            .header("x-hopnet-blob-key", hex::encode(per_blob_key))
+            .header(
+                "x-hopnet-blob-key",
+                hex::encode(per_blob_key.expose_bytes()),
+            )
             .header("x-hopnet-file-size", file_size.to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(body)

@@ -61,7 +61,7 @@ impl Submitter {
         blob_id: hopnet_storage::BlobId,
         source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         file_size: usize,
-        per_blob_key: chacha20poly1305::Key,
+        per_blob_key: hopnet_crypto::SymKey,
     ) -> Result<(UploadedDataBlock, PutTimings), PhotosCoreError> {
         // The fragments are on disk long before the photo transaction is
         // signed; each batch is ledgered before its files are written, so
@@ -119,7 +119,7 @@ impl PhotoDispatch for Submitter {
         blob_id: hopnet_storage::BlobId,
         source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         file_size: usize,
-        per_blob_key: chacha20poly1305::Key,
+        per_blob_key: hopnet_crypto::SymKey,
     ) -> Result<UploadedDataBlock, PhotosCoreError> {
         self.upload_data_block_timed(blob_id, source, file_size, per_blob_key)
             .await

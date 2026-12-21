@@ -1166,16 +1166,16 @@ fn regenesis_transition_restarts_into_epoch_2() {
         node_keys.verifying_key,
         &db_path,
     );
-    let x25519 = crate::auth::derive_x25519_pubkey_from_user(&user_keys.signing_key);
-    let (encrypted_privkey, key_salt) =
-        crate::auth::wrap_user_privkey(&user_keys.signing_key, "password").unwrap();
+    let custody = super::custody_of(&user_keys.signing_key);
+    let (_, x25519) = crate::auth::user_public_keys(&custody).unwrap();
+    let wrap = custody.wrap_for_passphrase("password").unwrap();
     let user = crate::types::User::new(
         0,
         "test_user".to_string(),
         user_keys.verifying_key,
         x25519,
-        encrypted_privkey,
-        key_salt,
+        wrap.encrypted,
+        wrap.salt,
     );
     let db_node = crate::db::Node {
         node_id: 0,
@@ -1445,16 +1445,16 @@ fn straggler_rejoins_across_an_epoch_boundary() {
         node_keys.verifying_key,
         &db_path,
     );
-    let x25519 = crate::auth::derive_x25519_pubkey_from_user(&user_keys.signing_key);
-    let (encrypted_privkey, key_salt) =
-        crate::auth::wrap_user_privkey(&user_keys.signing_key, "password").unwrap();
+    let custody = super::custody_of(&user_keys.signing_key);
+    let (_, x25519) = crate::auth::user_public_keys(&custody).unwrap();
+    let wrap = custody.wrap_for_passphrase("password").unwrap();
     let user = crate::types::User::new(
         0,
         "test_user".to_string(),
         user_keys.verifying_key,
         x25519,
-        encrypted_privkey,
-        key_salt,
+        wrap.encrypted,
+        wrap.salt,
     );
     let db_node = crate::db::Node {
         node_id: 0,

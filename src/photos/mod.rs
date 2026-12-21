@@ -7,14 +7,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hopnet_photos_core::sidecar::SidecarDb;
-use hopnet_storage::crypto::StaticRecipient;
 
 pub(crate) fn sidecar_db_path(user_id: i32) -> std::path::PathBuf {
     crate::paths::data_dir().join(format!("photos_sidecar_{}.sqlite", user_id))
 }
 
 pub struct UserSidecarState {
-    pub db: Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>,
+    pub db: Arc<tokio::sync::Mutex<SidecarDb>>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     handle: tokio::task::JoinHandle<()>,
     converge_shutdown: tokio::sync::oneshot::Sender<()>,
@@ -48,7 +47,7 @@ impl PhotosHost {
     pub async fn enable(
         &self,
         user_id: i32,
-        recipient: StaticRecipient,
+        recipient: Arc<dyn hopnet_crypto::Custody>,
         app_state: crate::AppState,
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -94,17 +93,14 @@ impl PhotosHost {
         }
     }
 
-    pub async fn get_db(
-        &self,
-        user_id: i32,
-    ) -> Option<Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>> {
+    pub async fn get_db(&self, user_id: i32) -> Option<Arc<tokio::sync::Mutex<SidecarDb>>> {
         self.states.read().await.get(&user_id).map(|s| s.db.clone())
     }
 
     pub async fn reinit(
         &self,
         user_id: i32,
-        recipient: StaticRecipient,
+        recipient: Arc<dyn hopnet_crypto::Custody>,
         app_state: crate::AppState,
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -124,7 +120,7 @@ impl PhotosHost {
 
 fn open_sidecar_state(
     user_id: i32,
-    recipient: StaticRecipient,
+    recipient: Arc<dyn hopnet_crypto::Custody>,
     app_state: crate::AppState,
 ) -> Result<UserSidecarState, String> {
     let path = sidecar_db_path(user_id);
@@ -132,10 +128,7 @@ fn open_sidecar_state(
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
 
-    // StaticRecipient is deliberately not Clone; duplicate via its inner
-    // secret for the second worker.
-    let converge_recipient = StaticRecipient(recipient.0.clone());
-    let db = SidecarDb::open(&path, recipient).map_err(|e| format!("sidecar open: {e}"))?;
+    let db = SidecarDb::open(&path, recipient.clone()).map_err(|e| format!("sidecar open: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -154,7 +147,7 @@ fn open_sidecar_state(
     let (converge_shutdown, converge_shutdown_rx) = tokio::sync::oneshot::channel();
     let converge_handle = tokio::spawn(converge::converge_worker(
         user_id,
-        converge_recipient,
+        recipient,
         app_state,
         converge_notify.clone(),
         converge_shutdown_rx,
@@ -186,7 +179,7 @@ async fn stop_sidecar_state(state: UserSidecarState) {
 
 async fn sync_worker(
     user_id: i32,
-    db: Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>,
+    db: Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -222,7 +215,7 @@ async fn sync_worker(
 /// (the client half of kick; the mesh read gate already closed).
 async fn membership_sync(
     user_id: i32,
-    db: &Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>,
+    db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 ) {
     let node_state = tokio::task::spawn_blocking({
@@ -352,7 +345,7 @@ async fn membership_sync(
 /// enable time so the gallery is fully populated before the first 30 s tick.
 async fn drain_sync(
     user_id: i32,
-    db: &Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>,
+    db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> bool {
@@ -382,7 +375,7 @@ async fn drain_sync(
 /// if it was empty or under the cap, `Err(())` on any error.
 async fn do_sync(
     user_id: i32,
-    db: &Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>,
+    db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> bool {
@@ -404,7 +397,7 @@ async fn do_sync(
 
 async fn run_one_sync(
     user_id: i32,
-    db: &Arc<tokio::sync::Mutex<SidecarDb<StaticRecipient>>>,
+    db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     cursor: u64,
 ) -> Result<bool, ()> {

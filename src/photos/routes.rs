@@ -8,8 +8,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::auth::derive_x25519_privkey_from_user;
-use hopnet_storage::crypto::StaticRecipient;
+use hopnet_crypto::Custody;
 
 use super::dispatch_local::Submitter;
 use hopnet_photos_core::dispatch::PhotoDispatch;
@@ -125,8 +124,7 @@ async fn post_sidecar_enable(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let x25519 = derive_x25519_privkey_from_user(&session.user_keys.private_key);
-    let recipient = StaticRecipient(x25519);
+    let recipient: std::sync::Arc<dyn hopnet_crypto::Custody> = session.custody.clone();
     state
         .photos_host
         .enable(uid, recipient, state.clone())
@@ -151,8 +149,7 @@ async fn post_sidecar_reinit(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let x25519 = derive_x25519_privkey_from_user(&session.user_keys.private_key);
-    let recipient = StaticRecipient(x25519);
+    let recipient: std::sync::Arc<dyn hopnet_crypto::Custody> = session.custody.clone();
     state
         .photos_host
         .reinit(uid, recipient, state.clone())
@@ -624,14 +621,6 @@ async fn submit_library_tx(
         })
 }
 
-fn session_recipient(
-    session: &crate::auth::SessionEntry,
-) -> hopnet_storage::crypto::StaticRecipient {
-    StaticRecipient(derive_x25519_privkey_from_user(
-        &session.user_keys.private_key,
-    ))
-}
-
 async fn post_create_library(
     State(state): State<AppState>,
     Extension(uid): Extension<i32>,
@@ -641,16 +630,14 @@ async fn post_create_library(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let recipient = session_recipient(&session);
-
     let library_id = hopnet_common::CustomUUID::new(None);
-    let library_key = hopnet_photos_core::crypto::generate_library_key();
-    let (encrypted_name, name_nonce) =
-        hopnet_photos_core::crypto::encrypt_metadata(&library_key, body.name.as_bytes())
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encrypt: {e}")))?;
+    let library_key = hopnet_crypto::SymKey::generate();
+    let (name_nonce, encrypted_name) = library_key
+        .encrypt(body.name.as_bytes())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encrypt: {e}")))?;
     let (ephemeral_pubkey, wrapped_key) = hopnet_photos_core::crypto::wrap_library_key(
         &library_id,
-        &hopnet_storage::RecipientKey::pubkey(&recipient),
+        &session.custody.kem_key(),
         &library_key,
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("wrap: {e}")))?;
@@ -686,8 +673,6 @@ async fn get_libraries(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let recipient = session_recipient(&session);
-
     let pool = state.db_pool.clone();
     let rows = tokio::task::spawn_blocking(move || super::query::read_user_libraries(&pool, uid))
         .await
@@ -703,17 +688,10 @@ async fn get_libraries(
                 &row.library_id,
                 &row.ephemeral_pubkey,
                 &row.wrapped_key,
-                &recipient,
+                &*session.custody,
             )
             .ok()
-            .and_then(|key| {
-                hopnet_photos_core::crypto::decrypt_metadata(
-                    &key,
-                    &row.name_nonce,
-                    &row.encrypted_name,
-                )
-                .ok()
-            })
+            .and_then(|key| key.decrypt(&row.name_nonce, &row.encrypted_name).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok());
             LibraryEntry {
                 library_id: row.library_id.to_string(),
@@ -740,8 +718,6 @@ async fn post_library_invite(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let recipient = session_recipient(&session);
-
     // Friendly pre-checks; the handler re-validates deterministically.
     let pool = state.db_pool.clone();
     let lib = library_id.clone();
@@ -770,12 +746,12 @@ async fn post_library_invite(
         &library_id,
         &own_wrap.0,
         &own_wrap.1,
-        &recipient,
+        &*session.custody,
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("unwrap: {e}")))?;
     let (ephemeral_pubkey, wrapped_key) = hopnet_photos_core::crypto::wrap_library_key(
         &library_id,
-        &hopnet_storage::x25519_dalek::PublicKey::from(invitee_pubkey),
+        &hopnet_crypto::PublicKeyBundle::x25519_v1(invitee_pubkey),
         &library_key,
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("wrap: {e}")))?;
@@ -881,7 +857,7 @@ async fn get_sync_feed(
 const BLOB_KEY_HEADER: &str = "x-hopnet-blob-key";
 const FILE_SIZE_HEADER: &str = "x-hopnet-file-size";
 
-fn parse_blob_key_header(headers: &axum::http::HeaderMap) -> Result<chacha20poly1305::Key, String> {
+fn parse_blob_key_header(headers: &axum::http::HeaderMap) -> Result<hopnet_crypto::SymKey, String> {
     let raw = headers
         .get(BLOB_KEY_HEADER)
         .ok_or_else(|| format!("missing {BLOB_KEY_HEADER} header"))?
@@ -891,7 +867,7 @@ fn parse_blob_key_header(headers: &axum::http::HeaderMap) -> Result<chacha20poly
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| format!("{BLOB_KEY_HEADER} must be 32 bytes (64 hex chars)"))?;
-    Ok(chacha20poly1305::Key::from(arr))
+    Ok(hopnet_crypto::SymKey::from_bytes(arr))
 }
 
 /// The declared plaintext length travels as a header because streaming
@@ -1271,7 +1247,15 @@ async fn post_client_resolve(
     let pool = state.db_pool.clone();
     let library_id = body.library_id.clone();
     let fp_key = match &library_id {
-        None => crate::auth::derive_photo_fingerprint_key(&session.user_keys.private_key),
+        None => session
+            .custody
+            .fingerprint(hopnet_crypto::FingerprintScope::PhotosPersonal)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("fingerprint key: {e}"),
+                )
+            })?,
         Some(lib) => {
             let member_pool = state.db_pool.clone();
             let (member_uid, member_lib) = (uid, lib.clone());
@@ -1301,7 +1285,7 @@ async fn post_client_resolve(
                 lib,
                 &eph,
                 &wrapped,
-                &session_recipient(&session),
+                &*session.custody,
             )
             .map_err(|e| {
                 (
@@ -1309,7 +1293,7 @@ async fn post_client_resolve(
                     format!("library key: {e}"),
                 )
             })?;
-            hopnet_photos_core::crypto::derive_library_fingerprint_key(&library_key)
+            hopnet_crypto::FingerprintKey::for_library(&library_key)
         }
     };
 
@@ -1323,8 +1307,7 @@ async fn post_client_resolve(
 
         let mut entries = Vec::with_capacity(body.cloud_ids.len());
         for cloud_id in body.cloud_ids {
-            let fingerprint =
-                hex::encode(blake3::keyed_hash(&fp_key, cloud_id.as_bytes()).as_bytes());
+            let fingerprint = hex::encode(fp_key.hash(cloud_id.as_bytes()));
             let photo_id = match &library_id {
                 None => super::query::read_photo_by_fingerprint(&pool, uid, &fingerprint)?,
                 Some(lib) => {
@@ -1588,10 +1571,8 @@ async fn get_photo_resource(
     }
 
     let session = state.get_session(uid).await?;
-    let x25519 = derive_x25519_privkey_from_user(&session.user_keys.private_key);
-    let per_blob_key =
-        hopnet_storage::crypto::unwrap_blob_key(&grant.access, &StaticRecipient(x25519))
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+    let per_blob_key = hopnet_storage::crypto::unwrap_blob_key(&grant.access, &*session.custody)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
 
     let file_size = grant.manifest.file_size;
     let resolved = match requested_range {
@@ -1892,7 +1873,7 @@ mod tests {
     fn blob_key_header_parses_64_hex_chars() {
         let hex_key = "ab".repeat(32);
         let key = parse_blob_key_header(&key_headers(&hex_key)).unwrap();
-        assert_eq!(key.as_slice(), &[0xABu8; 32]);
+        assert_eq!(key.expose_bytes(), &[0xABu8; 32]);
     }
 
     // Should not: accept a missing, short, overlong, or non-hex key header.

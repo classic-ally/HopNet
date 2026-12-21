@@ -128,17 +128,15 @@ pub async fn get_test(State(app_state): State<AppState>) -> Result<Json<TestResp
     let secret_hex = hex::encode(&secret);
     let api_key_hash = crate::db::Blake3Hash::new(blake3::hash(secret_hex.as_bytes()));
 
-    let encrypted_device_name = crate::storage_host::functions::encrypt_part(
-        "test-fileprovider",
-        &session.siv_key,
-        &session.siv_nonce,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let wrapped_user_key =
-        crate::auth::wrap_user_key_for_device(&secret, &session.user_keys.private_key)
+    let encrypted_device_name =
+        crate::storage_host::functions::encrypt_part("test-fileprovider", &session.paths)
+            .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let wrapped_user_key = session
+        .custody
+        .wrap_for_device(&secret)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Submit through consensus
     let payload = crate::devices::types::RegisterDevicePayload {

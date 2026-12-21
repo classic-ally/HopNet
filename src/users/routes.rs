@@ -10,11 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::helpers::submit_onboarding_update;
 use super::types::UpdateUserProfilePayload;
-use crate::{
-    AppState,
-    db::{PrivKey, PubKey, users},
-    types::User,
-};
+use crate::{AppState, db::users, types::User};
 use hopnet_common::{OnboardingFlag, OnboardingFlags, PublicUserInfo, SelfUserInfo};
 
 pub fn router() -> Router<AppState> {
@@ -212,29 +208,43 @@ pub struct UserRequest {
     username: String,
 }
 
+/// Rewrap the mesh key from the creator's own grant to a new member.
+fn grant_mesh_key(
+    creator: &dyn hopnet_crypto::Custody,
+    mesh_pubkey: &[u8; 32],
+    creator_grant: &hopnet_storage::MeshKeyGrant,
+    member: &hopnet_crypto::PublicKeyBundle,
+) -> Result<hopnet_storage::MeshKeyGrant, hopnet_crypto::CryptoError> {
+    let mesh_key = hopnet_crypto::PublicKeyBundle::x25519_v1(*mesh_pubkey);
+    let grant = creator.rewrap(
+        &creator_grant.grant()?,
+        &hopnet_crypto::WrapDomain::BLOB,
+        &hopnet_crypto::mesh_grant_id(&mesh_key),
+        member,
+    )?;
+    hopnet_storage::MeshKeyGrant::from_grant(member, &grant)
+}
+
 pub async fn post_users(
     State(app_state): State<AppState>,
     Extension(user_id): Extension<i32>,
     Json(payload): Json<UserRequest>,
 ) -> impl IntoResponse {
     // Server generates all key material
-    let (user_priv_key, user_pub_key) = crate::consensus::dispatch::generate_ed25519_key();
-    let privkey = PrivKey(user_priv_key);
-    let pubkey = PubKey(user_pub_key);
-    let x25519_pubkey = crate::auth::derive_x25519_pubkey_from_user(&privkey);
-
     // Generate passphrase server-side
     let passphrase = crate::passphrase::generate_passphrase();
 
-    // Wrap the user private key with the passphrase (3-5s Argon2id)
+    // Wrap the new identity key with the passphrase (3-5s Argon2id)
     let passphrase_clone = passphrase.clone();
-    let privkey_clone = privkey.clone();
     let wrap_result = tokio::task::spawn_blocking(move || {
-        crate::auth::wrap_user_privkey(&privkey_clone, &passphrase_clone).map_err(|e| e.to_string())
+        let custody = hopnet_crypto::UserCustody::generate();
+        let wrap = custody.wrap_for_passphrase(&passphrase_clone)?;
+        let (pubkey, x25519_pubkey) = crate::auth::user_public_keys(&custody)?;
+        Ok::<_, hopnet_crypto::CryptoError>((pubkey, x25519_pubkey, wrap))
     })
     .await;
 
-    let (encrypted_privkey, key_salt) = match wrap_result {
+    let (pubkey, x25519_pubkey, wrap) = match wrap_result {
         Ok(Ok(result)) => result,
         _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -244,22 +254,20 @@ pub async fn post_users(
         payload.username,
         pubkey,
         x25519_pubkey,
-        encrypted_privkey,
-        key_salt,
+        wrap.encrypted,
+        wrap.salt,
     );
 
     // Mesh-key grant for the new member (RFC-014 induction from genesis):
-    // the creating user's session unwraps the mesh privkey via its own
-    // grant, then wraps it to the new user's pubkey. Rides the insert_user
-    // tx so every node installs the grant atomically with the user row.
+    // the creating user's custody rewraps the mesh key from its own grant
+    // to the new user's pubkey; the key never leaves custody. Rides the
+    // insert_user tx so every node installs the grant atomically with the
+    // user row.
     let mesh_grant = {
         let session = match app_state.get_session(user_id).await {
             Ok(s) => s,
             Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
         };
-        let creator_x25519 =
-            crate::auth::derive_x25519_privkey_from_user(&session.user_keys.private_key);
-        let creator_reader = hopnet_storage::crypto::StaticRecipient(creator_x25519);
         let conn = match app_state.db_pool.get() {
             Ok(c) => c,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -268,36 +276,23 @@ pub async fn post_users(
             Ok(Some(p)) => p,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        use hopnet_storage::crypto::RecipientKey;
-        let creator_pub = *creator_reader.pubkey().as_bytes();
-        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, &creator_pub) {
+        let creator_kem = hopnet_crypto::Custody::kem_key(&*session.custody);
+        let Some(creator_pub) = creator_kem.as_legacy_bytes() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, creator_pub) {
             Ok(Some(g)) => g,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         drop(conn);
-        let mesh_pub = x25519_dalek::PublicKey::from(mesh_pub_bytes);
-        let mesh_priv = match hopnet_storage::crypto::unwrap_mesh_privkey(
-            &mesh_pub,
-            &creator_grant.recipient_pubkey,
-            &creator_grant.ephemeral_pubkey,
-            &creator_grant.wrapped_privkey,
-            &creator_reader,
+        match grant_mesh_key(
+            &*session.custody,
+            &mesh_pub_bytes,
+            &creator_grant,
+            &user.x25519_pubkey.kem_key(),
         ) {
-            Ok(k) => k,
+            Ok(grant) => grant,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let (eph, wrapped) = match hopnet_storage::crypto::wrap_mesh_privkey(
-            &mesh_pub,
-            &mesh_priv,
-            user.x25519_pubkey.as_x25519(),
-        ) {
-            Ok(w) => w,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        hopnet_storage::MeshKeyGrant {
-            recipient_pubkey: *user.x25519_pubkey.as_x25519().as_bytes(),
-            ephemeral_pubkey: eph,
-            wrapped_privkey: wrapped,
         }
     };
 

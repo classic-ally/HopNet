@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::custody::{Custody, FingerprintScope};
 use crate::grant::{open_display_name, open_x25519};
 use crate::{
-    CryptoError, FingerprintKey, Grant, KeyId, PathCipher, PublicKeyBundle, Sig, SymKey, WrapDomain,
+    CryptoError, FingerprintKey, Grant, PathCipher, PublicKeyBundle, Sig, SymKey, WrapDomain,
 };
 
 const X25519_CONTEXT: &str = "hopnet x25519_secret";
@@ -136,11 +136,6 @@ impl UserCustody {
         Zeroizing::new(self.signing.to_bytes())
     }
 
-    /// The key grants are sealed to (`users.x25519_pubkey`).
-    pub fn kem_key(&self) -> PublicKeyBundle {
-        PublicKeyBundle::x25519_v1(*X25519Public::from(&self.x25519).as_bytes())
-    }
-
     /// The key signatures verify under (`users.pubkey`).
     pub fn sig_key(&self) -> PublicKeyBundle {
         PublicKeyBundle::ed25519_v1(self.signing.verifying_key().to_bytes())
@@ -148,8 +143,9 @@ impl UserCustody {
 }
 
 impl Custody for UserCustody {
-    fn key_ids(&self) -> Vec<KeyId> {
-        vec![self.kem_key().key_id()]
+    /// `users.x25519_pubkey`.
+    fn kem_key(&self) -> PublicKeyBundle {
+        PublicKeyBundle::x25519_v1(*X25519Public::from(&self.x25519).as_bytes())
     }
 
     fn open(

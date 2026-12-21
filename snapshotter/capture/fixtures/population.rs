@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use aes_siv::aead::OsRng;
 use chrono::{Duration, Utc};
 use either::Either;
 use hopnet::db;
@@ -174,21 +173,15 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
     }
 
     // === Insert file data ===
-    let (siv_key, siv_nonce) = keys::siv_from_seed(keys::SIV_SEED);
+    let paths = keys::paths_from_seed(keys::SIV_SEED);
 
-    // Encrypt paths with AES-SIV to match what the read functions expect
+    // Encrypt paths to match what the read functions expect
     let encrypt_path = |path: &str| -> String {
-        use aes_siv::{
-            Aes256SivAead,
-            aead::{Aead, KeyInit},
-        };
-        let cipher = Aes256SivAead::new(&siv_key);
         // Encrypt each segment individually, prefixed with / (matching HopNet encrypt_part)
         let mut output = String::new();
         for segment in path.split('/').filter(|s| !s.is_empty()) {
-            let encrypted = cipher.encrypt(&siv_nonce, segment.as_bytes()).unwrap();
             output.push('/');
-            output.push_str(&hex::encode(encrypted));
+            output.push_str(&paths.encrypt_segment(segment).unwrap());
         }
         output
     };
@@ -227,7 +220,7 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
         let user0_x25519 = keys::x25519_pubkey_from_seed(keys::USER_0_X25519_SEED);
         let file_access = vec![BlobAccess {
             blob_id: data_block_id.clone(),
-            recipient_pubkey: *user0_x25519.as_x25519().as_bytes(),
+            recipient_pubkey: *user0_x25519.as_bytes(),
             ephemeral_pubkey: [41u8 + db_idx as u8; 32],
             wrapped_key: vec![0u8; 48],
         }];
@@ -242,8 +235,7 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
         });
     }
 
-    ctx.siv_key = Some(siv_key);
-    ctx.siv_nonce = Some(siv_nonce);
+    ctx.paths = Some(paths.clone());
     ctx.data_block_ids = data_block_ids.clone();
     ctx.fragment_hashes = all_fragment_hashes.clone();
     ctx.root_folder_id = Some(root_folder_id.clone());

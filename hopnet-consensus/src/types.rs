@@ -428,48 +428,11 @@ impl Transaction {
         })
     }
 
-    pub fn new_with_user(
-        function: String,
-        payload: Vec<u8>,
-        submitter_id: i32,
-        submitter_key: &PrivKey,
-        user_id: i32,
-        user_key: &PrivKey,
-    ) -> Result<Self, TransactionError> {
-        let rpc = RpcCall { function, payload };
-        let submitter_signature = rpc.sign(submitter_key)?;
-        let user_signature = rpc.sign(user_key)?;
-
-        Ok(Transaction {
-            rpc,
-            submitter: SignedIdentity {
-                id: submitter_id,
-                signature: submitter_signature,
-            },
-            user: Some(SignedIdentity {
-                id: user_id,
-                signature: user_signature,
-            }),
-            nonce: CustomUUID::new(None),
-        })
-    }
-
     pub fn verify_signature(&self, submitter_pubkey: &PubKey) -> Result<(), TransactionError> {
         let message = self.rpc.encode()?;
         submitter_pubkey
             .verify_strict(&message, &self.submitter.signature)
             .map_err(|_| TransactionError::InvalidSignature)
-    }
-
-    pub fn verify_user_signature(&self, user_pubkey: &PubKey) -> Result<(), TransactionError> {
-        if let Some(user) = &self.user {
-            let message = self.rpc.encode()?;
-            user_pubkey
-                .verify_strict(&message, &user.signature)
-                .map_err(|_| TransactionError::InvalidSignature)
-        } else {
-            Err(TransactionError::InvalidSignature)
-        }
     }
 }
 

@@ -9,7 +9,6 @@
 //! The host maps [`PutOutcome`] into its own record shapes and rides the
 //! result through its consensus transaction; distribution kicks post-decide.
 
-use crate::crypto;
 use crate::error::StorageError;
 use crate::fragstore;
 use crate::rs::{
@@ -80,7 +79,7 @@ pub async fn put<R: AsyncRead + Unpin>(
     source: R,
     file_size: usize,
     blob_id: BlobId,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
     fragments_dir: &str,
 ) -> Result<PutOutcome, StorageError> {
     put_with(
@@ -105,7 +104,7 @@ pub async fn put_with<R, F>(
     mut source: R,
     file_size: usize,
     blob_id: BlobId,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
     fragments_dir: &str,
     mut before_store: F,
 ) -> Result<PutOutcome, StorageError>
@@ -135,7 +134,7 @@ where
     let mut fragments = Vec::new();
     // Keyed whole-blob integrity hash (RFC-014): verifiable only by key
     // holders — replicated state carries no unkeyed function of plaintext.
-    let mut full_hasher = crypto::integrity_hasher(per_blob_key);
+    let mut full_hasher = hopnet_crypto::integrity_hasher(per_blob_key);
 
     let (num_chunks, total_original, total_recovery) = calculate_chunked_fragments(file_size);
     tracing::debug!(
@@ -212,7 +211,7 @@ where
         last_chunk_padding = padding;
     }
 
-    let integrity_hash = Blake3Hash::new(full_hasher.finalize());
+    let integrity_hash = Blake3Hash::from_bytes(full_hasher.finalize());
     tracing::debug!(
         "put: blob {} complete — {} chunks, {} fragments, {} bytes last-chunk padding",
         blob_id,
@@ -241,14 +240,14 @@ async fn process_chunk_blocking<F>(
     mut before_store: F,
     chunk_data: Vec<u8>,
     chunk_number: u32,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
     fragments_dir: &str,
     timings: &mut PutTimings,
 ) -> Result<(ReedSolomonEncoder, F, Vec<PutFragment>, usize), StorageError>
 where
     F: FnMut(&[Blake3Hash]) -> Result<(), StorageError> + Send + 'static,
 {
-    let key = *per_blob_key;
+    let key = per_blob_key.clone();
     let dir = fragments_dir.to_owned();
     let started = Instant::now();
     let (encoder, before_store, fragments, padding, chunk) =
@@ -300,7 +299,7 @@ fn process_logical_chunk(
     before_store: &mut dyn FnMut(&[Blake3Hash]) -> Result<(), StorageError>,
     chunk_data: &[u8],
     chunk_number: u32,
-    per_blob_key: &chacha20poly1305::Key,
+    per_blob_key: &hopnet_crypto::SymKey,
     fragments_dir: &str,
     fragments: &mut Vec<PutFragment>,
 ) -> Result<(usize, PutTimings), StorageError> {
@@ -328,7 +327,8 @@ fn process_logical_chunk(
     let mut encrypted_fragments = Vec::new();
     for fragment_data in fragment_chunks.into_iter() {
         let fragment_id = CustomUUID::new(None);
-        let encrypted_fragment = crypto::encrypt_chunk(fragment_data, per_blob_key, &fragment_id)?;
+        let encrypted_fragment =
+            hopnet_crypto::encrypt_chunk(fragment_data, per_blob_key, fragment_id.as_bytes())?;
         let fragment_hash = Blake3Hash::new(blake3::hash(&encrypted_fragment));
         encrypted_fragments.push((fragment_id, encrypted_fragment, fragment_hash));
     }
@@ -455,7 +455,7 @@ pub fn get<T, S, L>(
     net: Option<GetNet<T, S, L>>,
     fragments_dir: String,
     mut manifest: BlobManifest,
-    per_blob_key: Option<chacha20poly1305::Key>,
+    per_blob_key: Option<hopnet_crypto::SymKey>,
     range: Option<(u64, u64)>,
 ) -> impl tokio_stream::Stream<Item = Result<bytes::Bytes, StorageError>>
 where
@@ -490,7 +490,7 @@ where
         let mut hasher = if is_range {
             None
         } else {
-            per_blob_key.as_ref().map(crypto::integrity_hasher)
+            per_blob_key.as_ref().map(hopnet_crypto::integrity_hasher)
         };
 
         // Process chunks in order (streaming with per-chunk discovery for
@@ -560,7 +560,7 @@ where
         // Verify final keyed hash after all chunks processed (full downloads
         // with a key; keyless reads have nothing to verify)
         if let Some(hasher) = hasher {
-            let computed_hash = Blake3Hash::from(hasher.finalize());
+            let computed_hash = Blake3Hash::from_bytes(hasher.finalize());
             if computed_hash != manifest.integrity_hash {
                 tracing::error!(
                     "Hash mismatch for blob {}: expected {}, got {}",
@@ -663,7 +663,7 @@ impl LocalStateSink for NullNet {
 pub fn get_local(
     fragments_dir: String,
     manifest: BlobManifest,
-    per_blob_key: Option<chacha20poly1305::Key>,
+    per_blob_key: Option<hopnet_crypto::SymKey>,
     range: Option<(u64, u64)>,
 ) -> impl tokio_stream::Stream<Item = Result<bytes::Bytes, StorageError>> {
     get(
@@ -1053,7 +1053,7 @@ fn reconstruct_single_chunk(
     originals: &HashMap<usize, crate::store::FragmentEntry>,
     recovery: &HashMap<usize, crate::store::FragmentEntry>,
     fragments_dir: &str,
-    per_blob_key: &Option<chacha20poly1305::Key>,
+    per_blob_key: &Option<hopnet_crypto::SymKey>,
 ) -> Result<Vec<u8>, StorageError> {
     // Check if all original fragments are available locally (fast path)
     let all_originals_local = originals
@@ -1073,7 +1073,7 @@ fn reconstruct_single_chunk(
             };
             let fragment_data = fragstore::fetch_and_verify_fragment(hash, fragments_dir)?;
             let decrypted = if let Some(key) = per_blob_key {
-                crypto::decrypt_chunk(&fragment_data, key, fragment_id)?
+                hopnet_crypto::decrypt_chunk(&fragment_data, key, fragment_id.as_bytes())?
             } else {
                 fragment_data
             };
@@ -1194,7 +1194,8 @@ fn reconstruct_single_chunk(
             let Some((_, fragment_id, _)) = originals.get(&i) else {
                 return Err(StorageError::Rs);
             };
-            let decrypted = crypto::decrypt_chunk(encrypted_fragment, key, fragment_id)?;
+            let decrypted =
+                hopnet_crypto::decrypt_chunk(encrypted_fragment, key, fragment_id.as_bytes())?;
             chunk_data.extend_from_slice(&decrypted);
         } else {
             chunk_data.extend_from_slice(encrypted_fragment);
@@ -1221,7 +1222,7 @@ mod tests {
         // Impact: this IS the write path for every projection.
         let dir = std::env::temp_dir().join(format!("hopnet-put-test-{}", std::process::id()));
         let dir = dir.to_str().unwrap().to_string();
-        let key: chacha20poly1305::Key = [0x42u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x42u8; 32]);
         let blob_id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
 
         let plaintext: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
@@ -1238,7 +1239,7 @@ mod tests {
         assert_eq!(outcome.fragments.len(), 30);
         assert_eq!(
             outcome.integrity_hash,
-            crypto::integrity_hash(&key, &plaintext)
+            Blake3Hash::from_bytes(hopnet_crypto::integrity_hash(&key, &plaintext))
         );
 
         // Reassemble from originals
@@ -1247,7 +1248,7 @@ mod tests {
         originals.sort_by_key(|f| f.local_index);
         for f in originals {
             let ct = fragstore::fetch_and_verify_fragment(&f.fragment_hash, &dir).unwrap();
-            let pt = crypto::decrypt_chunk(&ct, &key, &f.fragment_id).unwrap();
+            let pt = hopnet_crypto::decrypt_chunk(&ct, &key, f.fragment_id.as_bytes()).unwrap();
             reassembled.extend_from_slice(&pt);
         }
         reassembled.truncate(reassembled.len() - outcome.added_bytes as usize);
@@ -1271,7 +1272,7 @@ mod tests {
     async fn put_with_runs_the_hook_before_each_fragment_is_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().to_str().unwrap().to_string();
-        let key: chacha20poly1305::Key = [0x42u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x42u8; 32]);
         let blob_id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
         let plaintext: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
 
@@ -1332,7 +1333,7 @@ mod tests {
     async fn put_with_reports_where_the_put_spent_its_time() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().to_str().unwrap().to_string();
-        let key: chacha20poly1305::Key = [0x42u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x42u8; 32]);
         let blob_id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a2").unwrap();
         let plaintext: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
 
@@ -1536,7 +1537,7 @@ mod tests {
         // possible moment (origin offline).
         let base = std::env::temp_dir().join(format!("hopnet-get-test-{}", std::process::id()));
         let dir_a = base.join("a").to_str().unwrap().to_string();
-        let key: chacha20poly1305::Key = [0x21u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x21u8; 32]);
         let blob_id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a3").unwrap();
         let plaintext: Vec<u8> = (0..120_000u32).map(|i| (i % 241) as u8).collect();
 
@@ -1552,7 +1553,7 @@ mod tests {
 
         // (a) fast path: everything local
         let manifest = manifest_from_outcome(&blob_id, &outcome, plaintext.len() as u64, |_| true);
-        let got = collect_stream(get_local(dir_a.clone(), manifest, Some(key), None))
+        let got = collect_stream(get_local(dir_a.clone(), manifest, Some(key.clone()), None))
             .await
             .unwrap();
         assert_eq!(got, plaintext);
@@ -1570,7 +1571,7 @@ mod tests {
         let manifest = manifest_from_outcome(&blob_id, &outcome, plaintext.len() as u64, |f| {
             !dropped.contains(&f.fragment_hash)
         });
-        let got = collect_stream(get_local(dir_a.clone(), manifest, Some(key), None))
+        let got = collect_stream(get_local(dir_a.clone(), manifest, Some(key.clone()), None))
             .await
             .unwrap();
         assert_eq!(got, plaintext, "RS path must reproduce the plaintext");
@@ -1600,9 +1601,15 @@ mod tests {
             state: net_peer.clone(),
             local_state: net_peer.clone(),
         };
-        let got = collect_stream(get(Some(net), dir_c.clone(), manifest, Some(key), None))
-            .await
-            .unwrap();
+        let got = collect_stream(get(
+            Some(net),
+            dir_c.clone(),
+            manifest,
+            Some(key.clone()),
+            None,
+        ))
+        .await
+        .unwrap();
         assert_eq!(
             got, plaintext,
             "discovery + RS must reproduce the plaintext"
@@ -1641,7 +1648,7 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("hopnet-get-range-test-{}", std::process::id()));
         let dir = base.to_str().unwrap().to_string();
-        let key: chacha20poly1305::Key = [0x33u8; 32].into();
+        let key = hopnet_crypto::SymKey::from_bytes([0x33u8; 32]);
         let blob_id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a4").unwrap();
         let plaintext: Vec<u8> = (0..90_000u32).map(|i| (i % 239) as u8).collect();
 
@@ -1735,7 +1742,7 @@ mod tests {
             };
             let dir = dir.clone();
             tasks.push(tokio::spawn(async move {
-                let key: chacha20poly1305::Key = [0x11u8; 32].into();
+                let key = hopnet_crypto::SymKey::from_bytes([0x11u8; 32]);
                 put(source, size, CustomUUID::new(None), &key, &dir).await
             }));
         }

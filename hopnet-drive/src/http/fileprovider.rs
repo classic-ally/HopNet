@@ -69,20 +69,19 @@ pub async fn get_enumerate(
     Query(query): Query<EnumerateQuery>,
 ) -> Result<Json<EnumerateResponse>, StatusCode> {
     let session = session_or_status(&state, user_id).await?;
-    let siv_key = &session.siv_key;
-    let siv_nonce = &session.siv_nonce;
+    let paths = &session.paths;
 
     // Handle both parent_path and parent_item_identifier approaches
     let (_parent_path, encrypted_parent_path) = if let Some(path) = query.parent_path {
         // Legacy path approach - encrypt the decrypted path
-        let encrypted = encrypt_path(path.clone(), siv_key, siv_nonce)
+        let encrypted = encrypt_path(path.clone(), paths)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         (path, encrypted)
     } else if let Some(identifier) = query.parent_item_identifier {
         // New identifier approach
         if identifier == "NSFileProviderRootContainerItemIdentifier" {
-            let encrypted = encrypt_path("/".to_string(), siv_key, siv_nonce)
+            let encrypted = encrypt_path("/".to_string(), paths)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             ("/".to_string(), encrypted)
@@ -97,7 +96,7 @@ pub async fn get_enumerate(
             ) {
                 Ok((encrypted_path, _, _, _, _, _)) => {
                     // Decrypt for response construction, but use encrypted for database query
-                    let decrypted = decrypt_path(encrypted_path.clone(), siv_key, siv_nonce)
+                    let decrypted = decrypt_path(encrypted_path.clone(), paths)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     (decrypted, encrypted_path)
                 }
@@ -108,7 +107,7 @@ pub async fn get_enumerate(
         }
     } else {
         // Neither provided - default to root
-        let encrypted = encrypt_path("/".to_string(), siv_key, siv_nonce)
+        let encrypted = encrypt_path("/".to_string(), paths)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         ("/".to_string(), encrypted)
@@ -131,8 +130,7 @@ pub async fn get_enumerate(
         state.db_pool.get(),
         user_id,
         &parent_path_pattern,
-        siv_key,
-        siv_nonce,
+        paths,
         cursor.as_deref(),
         limit,
     ) {
@@ -192,12 +190,11 @@ pub async fn get_changes(
     Query(query): Query<ChangesQuery>,
 ) -> Result<Json<ChangesResponse>, StatusCode> {
     let session = session_or_status(&state, user_id).await?;
-    let siv_key = &session.siv_key;
-    let siv_nonce = &session.siv_nonce;
+    let paths = &session.paths;
 
     // Encrypt the parent path since FileProvider sends decrypted paths but database stores encrypted paths
     let parent_path = query.parent_path.unwrap_or_else(|| "/".to_string());
-    let encrypted_parent_path = encrypt_path(parent_path.clone(), siv_key, siv_nonce)
+    let encrypted_parent_path = encrypt_path(parent_path.clone(), paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -209,8 +206,7 @@ pub async fn get_changes(
         user_id,
         &encrypted_parent_path,
         since_height,
-        siv_key,
-        siv_nonce,
+        paths,
     ) {
         Ok(result) => {
             let items = result.items;
@@ -390,8 +386,7 @@ pub async fn download_file(
         Ok(s) => s,
         Err(_) => return axum::http::StatusCode::PRECONDITION_REQUIRED.into_response(),
     };
-    let siv_key = &session.siv_key;
-    let siv_nonce = &session.siv_nonce;
+    let paths = &session.paths;
 
     // Extract inode_id from unified identifier
     let inode_id_str = &query.identifier[5..]; // Skip "item:" prefix
@@ -420,7 +415,7 @@ pub async fn download_file(
     }
 
     // Decrypt path to get the route path format
-    let decrypted_path = match decrypt_path(encrypted_path, siv_key, siv_nonce) {
+    let decrypted_path = match decrypt_path(encrypted_path, paths) {
         Ok(path) => path,
         Err(_) => return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -471,8 +466,7 @@ pub async fn get_item(
     Query(query): Query<ItemQuery>,
 ) -> Result<Json<FileProviderItem>, StatusCode> {
     let session = session_or_status(&state, user_id).await?;
-    let siv_key = &session.siv_key;
-    let siv_nonce = &session.siv_nonce;
+    let paths = &session.paths;
 
     // Handle special root container case
     if query.identifier == "NSFileProviderRootContainerItemIdentifier" {
@@ -519,7 +513,7 @@ pub async fn get_item(
     };
 
     // Decrypt path to get filename and parent
-    let decrypted_path = match decrypt_path(encrypted_path.clone(), siv_key, siv_nonce) {
+    let decrypted_path = match decrypt_path(encrypted_path.clone(), paths) {
         Ok(path) => path,
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -705,8 +699,7 @@ pub async fn modify_item(
     // Build new encrypted path if changes requested using per-segment AES-SIV encryption
     let new_encrypted_path = if new_filename.is_some() || new_parent_item_identifier.is_some() {
         let session = session_or_status(&state, user_id).await?;
-        let siv_key = &session.siv_key;
-        let siv_nonce = &session.siv_nonce;
+        let paths = &session.paths;
 
         // Get current item metadata once (if needed for parent or filename extraction)
         let current_item_metadata =
@@ -797,7 +790,7 @@ pub async fn modify_item(
         let filename_encrypted_segment = if let Some(filename) = new_filename {
             // Encrypt new filename as a segment
             tracing::debug!("modify_item: Encrypting new filename: '{}'", filename);
-            let encrypted = encrypt_part(&filename, siv_key, siv_nonce)
+            let encrypted = encrypt_part(&filename, paths)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             tracing::debug!(

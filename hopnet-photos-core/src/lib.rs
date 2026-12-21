@@ -16,24 +16,8 @@ pub mod publisher;
 #[cfg(feature = "sidecar")]
 pub mod sidecar;
 
-use hopnet_storage::WrapDomain;
-
-/// Domain-separation constant for per-photo metadata key wrapping.
-/// New context strings give clean separation from the substrate's blob-key
-/// domain (BLOB_WRAP_DOMAIN), preventing cross-domain key transplantation.
-pub const METADATA_KEY_WRAP_DOMAIN: WrapDomain = WrapDomain {
-    key_context: "hopnet-photos metadata_key v1",
-    nonce_context: "hopnet-photos metadata_nonce v1",
-};
-
-/// Domain-separation constant for shared-library key wrapping. Must
-/// byte-match the copy in hopnet-photos/src/lib.rs (same duplication
-/// convention as METADATA_KEY_WRAP_DOMAIN — the two crates share no dep).
-/// Wrap id = library id bytes, so a wrap cannot move between libraries.
-pub const LIBRARY_KEY_WRAP_DOMAIN: WrapDomain = WrapDomain {
-    key_context: "hopnet-photos library_key v1",
-    nonce_context: "hopnet-photos library_nonce v1",
-};
+// The metadata-key and library-key wrap domains are hopnet-crypto's
+// `WrapDomain::PHOTO_METADATA` and `WrapDomain::PHOTO_LIBRARY` (RFC-028).
 
 pub use asset::{
     AssetValidationError, PhotoAsset, PhotoResource, ResourceContent, ResourceKind, SourceIdentity,

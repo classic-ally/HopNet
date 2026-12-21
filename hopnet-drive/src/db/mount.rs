@@ -8,7 +8,7 @@
 //! is a stable walk; readdir snapshots need stability, not any particular
 //! ordering.
 
-use aes_siv::{siv::Aes256Siv, Key, Nonce};
+use hopnet_crypto::PathCipher;
 use r2d2::PooledConnection;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
@@ -50,11 +50,7 @@ const ITEM_SELECT: &str = r#"
         AND parent.owner_id = i.owner_id
 "#;
 
-fn row_to_item(
-    row: &rusqlite::Row<'_>,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
-) -> rusqlite::Result<MountItem> {
+fn row_to_item(row: &rusqlite::Row<'_>, paths: &PathCipher) -> rusqlite::Result<MountItem> {
     let id: CustomUUID = row.get(0)?;
     let item_type: InodeType = row.get(1)?;
     let encrypted_path: String = row.get(2)?;
@@ -67,7 +63,7 @@ fn row_to_item(
         .map(hopnet_common::height::height_from_db);
     let parent_id: Option<CustomUUID> = row.get(8)?;
 
-    let decrypted_path = decrypt_path(encrypted_path, siv_key, siv_nonce).map_err(|_| {
+    let decrypted_path = decrypt_path(encrypted_path, paths).map_err(|_| {
         rusqlite::Error::InvalidColumnType(
             2,
             "path_decryption".to_string(),
@@ -107,8 +103,7 @@ pub fn children_page(
     encrypted_parent_path: &str,
     cursor: Option<&str>,
     limit: u32,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<Vec<MountItem>, DatabaseError> {
     let query = format!(
         "{ITEM_SELECT}
@@ -131,7 +126,7 @@ pub fn children_page(
     let rows = stmt
         .query_map(
             params![user_id, like_pattern, not_like_pattern, cursor, limit],
-            |row| row_to_item(row, siv_key, siv_nonce),
+            |row| row_to_item(row, paths),
         )
         .map_err(|e| {
             tracing::error!("children_page query failed: {e:?}");
@@ -147,20 +142,17 @@ pub fn item_by_id(
     db_lock: &PooledConnection<SqliteConnectionManager>,
     user_id: i32,
     inode_id: &CustomUUID,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<MountItem, DatabaseError> {
     let query = format!("{ITEM_SELECT} WHERE i.id = ?2 AND i.owner_id = ?1 LIMIT 1");
     let mut stmt = db_lock
         .prepare(&query)
         .map_err(|_| DatabaseError::ProcessingError)?;
-    stmt.query_row(params![user_id, inode_id], |row| {
-        row_to_item(row, siv_key, siv_nonce)
-    })
-    .map_err(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => DatabaseError::NotFound,
-        _ => DatabaseError::RecallError,
-    })
+    stmt.query_row(params![user_id, inode_id], |row| row_to_item(row, paths))
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => DatabaseError::NotFound,
+            _ => DatabaseError::RecallError,
+        })
 }
 
 /// Single item by exact encrypted path — the /lookup hot path. PK
@@ -169,15 +161,14 @@ pub fn item_by_exact_path(
     db_lock: &PooledConnection<SqliteConnectionManager>,
     user_id: i32,
     encrypted_path: &str,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<MountItem, DatabaseError> {
     let query = format!("{ITEM_SELECT} WHERE i.path = ?2 AND i.owner_id = ?1 LIMIT 1");
     let mut stmt = db_lock
         .prepare(&query)
         .map_err(|_| DatabaseError::ProcessingError)?;
     stmt.query_row(params![user_id, encrypted_path], |row| {
-        row_to_item(row, siv_key, siv_nonce)
+        row_to_item(row, paths)
     })
     .map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => DatabaseError::NotFound,
@@ -194,8 +185,7 @@ pub fn changes_since(
     db_lock: &rusqlite::Connection,
     user_id: i32,
     since_height: u64,
-    siv_key: &Key<Aes256Siv>,
-    siv_nonce: &Nonce,
+    paths: &PathCipher,
 ) -> Result<(Vec<MountItem>, Vec<CustomUUID>), DatabaseError> {
     let query = r#"
         SELECT
@@ -252,14 +242,13 @@ pub fn changes_since(
                     .map(hopnet_common::height::height_from_db);
                 let parent_id: Option<CustomUUID> = row.get(9)?;
 
-                let decrypted_path =
-                    decrypt_path(encrypted_path, siv_key, siv_nonce).map_err(|_| {
-                        rusqlite::Error::InvalidColumnType(
-                            3,
-                            "path_decryption".to_string(),
-                            rusqlite::types::Type::Text,
-                        )
-                    })?;
+                let decrypted_path = decrypt_path(encrypted_path, paths).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        3,
+                        "path_decryption".to_string(),
+                        rusqlite::types::Type::Text,
+                    )
+                })?;
                 let name = decrypted_path
                     .split('/')
                     .next_back()

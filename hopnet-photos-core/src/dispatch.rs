@@ -47,7 +47,7 @@ pub trait PhotoDispatch: Send + Sync {
         blob_id: hopnet_storage::BlobId,
         source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         file_size: usize,
-        per_blob_key: chacha20poly1305::Key,
+        per_blob_key: hopnet_crypto::SymKey,
     ) -> Result<UploadedDataBlock, PhotosCoreError>;
 
     /// Resolve the recipients of a publish. The dispatch derives the acting
@@ -87,7 +87,15 @@ pub struct UploadedDataBlock {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LibraryMember {
     pub user_id: i32,
-    pub pubkey: hopnet_storage::x25519_dalek::PublicKey,
+    /// `users.x25519_pubkey`; on the wire as an array of its 32 bytes.
+    pub pubkey: [u8; 32],
+}
+
+impl LibraryMember {
+    /// The key this member's grants are sealed to.
+    pub fn kem_key(&self) -> hopnet_crypto::PublicKeyBundle {
+        hopnet_crypto::PublicKeyBundle::x25519_v1(self.pubkey)
+    }
 }
 
 /// Recipients of a publish plus the dispatch-derived acting user.
@@ -207,7 +215,7 @@ mod tests {
     // bytes and the dispatch-derived uploader intact.
     #[test]
     fn library_membership_round_trips_through_json() {
-        let pubkey = hopnet_storage::x25519_dalek::PublicKey::from([0x42u8; 32]);
+        let pubkey = [0x42u8; 32];
         let membership = LibraryMembership {
             uploaded_by: 7,
             members: vec![LibraryMember { user_id: 7, pubkey }],
@@ -219,7 +227,7 @@ mod tests {
         assert_eq!(back.uploaded_by, 7);
         assert_eq!(back.members.len(), 1);
         assert_eq!(back.members[0].user_id, 7);
-        assert_eq!(back.members[0].pubkey.as_bytes(), pubkey.as_bytes());
+        assert_eq!(back.members[0].pubkey, pubkey);
     }
 
     // Impact: the ingress daemon on the previous release parses this JSON
@@ -230,7 +238,7 @@ mod tests {
     fn library_member_json_is_frozen() {
         let member = LibraryMember {
             user_id: 7,
-            pubkey: hopnet_storage::x25519_dalek::PublicKey::from([3u8; 32]),
+            pubkey: [3u8; 32],
         };
         let expected = format!("{{\"user_id\":7,\"pubkey\":[{}]}}", ["3"; 32].join(","));
         assert_eq!(serde_json::to_string(&member).unwrap(), expected);

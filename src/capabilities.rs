@@ -4,7 +4,7 @@
 //! One `CapabilityHost` implements the GENERIC hopnet-projection host
 //! capabilities every projection consumes (pattern:
 //! `storage_host::substrate_host::SubstrateHost` for the RFC-014 seams):
-//! sessions with host-side key derivation, consensus submission with
+//! sessions handing out the host-held custody, consensus submission with
 //! host-side signing, blob reconstruction over the substrate seams, and
 //! the takeout import gate as write admission. `build_capabilities`
 //! assembles the [`HostCapabilities`] bundle handed to every projection's
@@ -38,16 +38,9 @@ impl SessionAccess for CapabilityHost {
                         _ => SessionError::PreconditionRequired,
                     })?;
 
-            // Derive the drive-facing key material host-side — the ed25519
-            // identity key never crosses the seam.
-            let x25519_privkey =
-                crate::auth::derive_x25519_privkey_from_user(&entry.user_keys.private_key);
-
-            Ok(UserSession {
-                siv_key: entry.siv_key,
-                siv_nonce: entry.siv_nonce,
-                x25519_privkey,
-            })
+            // The session's custody crosses the seam as an opaque handle;
+            // no key bytes leave the host.
+            Ok(entry.user_session())
         })
     }
 }
@@ -138,7 +131,7 @@ impl BlobStreamer for CapabilityHost {
     fn stream(
         &self,
         manifest: hopnet_storage::store::BlobManifest,
-        per_blob_key: Option<chacha20poly1305::Key>,
+        per_blob_key: Option<hopnet_crypto::SymKey>,
         range: Option<(u64, u64)>,
     ) -> ByteStream {
         Box::pin(hopnet_storage::api::get(

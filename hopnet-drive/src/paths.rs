@@ -1,46 +1,19 @@
-//! Deterministic path encryption (RFC-015).
-//!
-//! AES-SIV per-segment path crypto — moved verbatim from the host's
-//! `files::functions`; the host re-exports these at their old paths.
+//! Deterministic path encryption (RFC-015): each segment through the user's
+//! [`PathCipher`] (AES-SIV, hex), held by hopnet-crypto (RFC-028).
 
 use crate::error::FileError;
-use aes_siv::{
-    aead::{Aead, OsRng},
-    siv::Aes256Siv,
-    Aes256SivAead, Key, KeyInit, Nonce,
-};
-use rand::RngExt;
+use hopnet_crypto::PathCipher;
 
-pub fn generate_siv_nonce() -> Nonce {
-    // we generate this SIV nonce once for each user
-    // it's stored for the user forever + synced between nodes
-    // probably not needed for security, but defence-in-depth?
-    let mut rng = rand::rng();
-
-    let random_value: u128 = rng.random();
-    let random_bytes = random_value.to_be_bytes();
-
-    *Nonce::from_slice(&random_bytes)
-}
-
-pub fn generate_siv_key() -> Key<Aes256Siv> {
-    let key: Key<Aes256Siv> = Aes256SivAead::generate_key(&mut OsRng);
-    key
-}
-
-pub async fn encrypt_path(
-    path: String,
-    key: &Key<Aes256Siv>,
-    nonce: &Nonce,
-) -> Result<String, FileError> {
-    let mut output_path: String = "".to_string();
+/// Encrypt a whole path segment by segment: `/a/b` becomes `/<hex>/<hex>`;
+/// a path with no `/` is the root, `/`.
+pub async fn encrypt_path(path: String, paths: &PathCipher) -> Result<String, FileError> {
+    let mut output_path = String::new();
 
     let split_path = path.split('/').collect::<Vec<&str>>();
     if split_path.len() > 1 {
         for part in split_path {
             if !part.is_empty() {
-                let encrypted_part = encrypt_part(part, key, nonce).await?;
-                output_path = output_path + &encrypted_part;
+                output_path += &encrypt_part(part, paths).await?;
             }
         }
     } else {
@@ -52,35 +25,24 @@ pub async fn encrypt_path(
     Ok(output_path)
 }
 
-pub async fn encrypt_part(
-    part: &str,
-    key: &Key<Aes256Siv>,
-    nonce: &Nonce,
-) -> Result<String, FileError> {
-    let cipher = Aes256SivAead::new(key);
-    let ciphertext = cipher
-        .encrypt(nonce, part.as_bytes())
+/// Encrypt one segment, with its leading `/`.
+pub async fn encrypt_part(part: &str, paths: &PathCipher) -> Result<String, FileError> {
+    // Hex, not base64, so a segment never contains `/`.
+    let hex = paths
+        .encrypt_segment(part)
         .map_err(|_| FileError::EncryptionError)?;
-    // we encode as hex to enable splitting by /
-    // base64 more space efficient but collisions
-    let base64_str = hex::encode(ciphertext);
-    let this_part = "/".to_string() + &base64_str;
-    Ok(this_part)
+    Ok(format!("/{hex}"))
 }
 
-pub fn decrypt_path(
-    enc_path: String,
-    key: &Key<Aes256Siv>,
-    nonce: &Nonce,
-) -> Result<String, FileError> {
-    let mut output_path: String = "".to_string();
+/// Decrypt a path made by [`encrypt_path`].
+pub fn decrypt_path(enc_path: String, paths: &PathCipher) -> Result<String, FileError> {
+    let mut output_path = String::new();
 
     let split_path = enc_path.split('/').collect::<Vec<&str>>();
     if split_path.len() > 1 {
         for part in split_path {
             if !part.is_empty() {
-                let decrypted_part = decrypt_part(part, key, nonce)?;
-                output_path = output_path + "/" + &decrypted_part;
+                output_path = output_path + "/" + &decrypt_part(part, paths)?;
             }
         }
     } else {
@@ -90,18 +52,11 @@ pub fn decrypt_path(
     Ok(output_path)
 }
 
-pub fn decrypt_part(part: &str, key: &Key<Aes256Siv>, nonce: &Nonce) -> Result<String, FileError> {
-    let cipher = Aes256SivAead::new(key);
-    match hex::decode(part) {
-        Ok(binary) => match cipher.decrypt(nonce, binary.as_slice()) {
-            Ok(bytes) => {
-                let string = String::from_utf8(bytes).map_err(|_| FileError::EncryptionError)?;
-                Ok(string)
-            }
-            Err(_) => Err(FileError::EncryptionError),
-        },
-        Err(_) => Err(FileError::EncryptionError),
-    }
+/// Decrypt one hex segment (without its leading `/`).
+pub fn decrypt_part(part: &str, paths: &PathCipher) -> Result<String, FileError> {
+    paths
+        .decrypt_segment(part)
+        .map_err(|_| FileError::EncryptionError)
 }
 
 /// Construct an encrypted path from parent path and filename segment.

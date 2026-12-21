@@ -1607,7 +1607,6 @@ dependencies = [
  "curve25519-dalek-derive",
  "fiat-crypto 0.2.9",
  "rustc_version",
- "serde",
  "subtle",
  "zeroize",
 ]
@@ -2958,11 +2957,9 @@ dependencies = [
 name = "hopnet"
 version = "2026.10.15"
 dependencies = [
- "aes-siv",
  "anyhow",
  "apalis",
  "apalis-cron",
- "argon2",
  "async-stream",
  "async-trait",
  "axum",
@@ -2973,7 +2970,6 @@ dependencies = [
  "block2 0.6.1",
  "bollard",
  "bytes",
- "chacha20poly1305",
  "chrono",
  "clap",
  "cocoa",
@@ -3039,7 +3035,6 @@ dependencies = [
  "urlencoding",
  "uuid",
  "webpki-roots",
- "x25519-dalek",
  "x509-parser",
 ]
 
@@ -3115,13 +3110,10 @@ dependencies = [
 name = "hopnet-drive"
 version = "2026.10.15"
 dependencies = [
- "aes-siv",
  "async-stream",
  "axum",
  "bincode",
- "blake3",
  "bytes",
- "chacha20poly1305",
  "chrono",
  "hex",
  "hopnet-common",
@@ -3134,7 +3126,6 @@ dependencies = [
  "once_cell",
  "r2d2",
  "r2d2_sqlite",
- "rand 0.10.1",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3146,7 +3137,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -3176,10 +3166,10 @@ name = "hopnet-photos"
 version = "2026.10.15"
 dependencies = [
  "bincode",
- "chacha20poly1305",
  "chrono",
  "hex",
  "hopnet-common",
+ "hopnet-crypto",
  "hopnet-projection",
  "hopnet-storage",
  "inventory",
@@ -3195,8 +3185,6 @@ version = "2026.10.15"
 dependencies = [
  "async-trait",
  "bincode",
- "blake3",
- "chacha20poly1305",
  "hopnet-common",
  "hopnet-crypto",
  "hopnet-photos",
@@ -3213,14 +3201,13 @@ dependencies = [
 name = "hopnet-projection"
 version = "2026.10.15"
 dependencies = [
- "aes-siv",
  "axum",
  "bytes",
- "chacha20poly1305",
  "chrono",
  "hdrhistogram",
  "hopnet-common",
  "hopnet-consensus",
+ "hopnet-crypto",
  "hopnet-storage",
  "inventory",
  "once_cell",
@@ -3234,7 +3221,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -3245,7 +3231,6 @@ dependencies = [
  "bincode",
  "blake3",
  "bytes",
- "chacha20poly1305",
  "fs4",
  "hdrhistogram",
  "hex",
@@ -3262,7 +3247,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -3768,11 +3752,11 @@ dependencies = [
  "async-trait",
  "axum",
  "bincode",
- "chacha20poly1305",
  "chrono",
  "clap",
  "hex",
  "hopnet-common",
+ "hopnet-crypto",
  "hopnet-photos",
  "hopnet-photos-core",
  "hopnet-storage",

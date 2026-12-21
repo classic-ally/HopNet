@@ -9,8 +9,7 @@ use std::io;
 /// don't churn.
 pub use hopnet_drive::error::FileError;
 pub use hopnet_drive::paths::{
-    build_encrypted_path, decrypt_part, decrypt_path, encrypt_part, encrypt_path, generate_siv_key,
-    generate_siv_nonce,
+    build_encrypted_path, decrypt_part, decrypt_path, encrypt_part, encrypt_path,
 };
 
 // Chunk/padding math and format constants live in the substrate crate
@@ -165,29 +164,6 @@ pub fn fragment_exists_and_valid(fragments_dir: &str, fragment_hash: &Blake3Hash
 // Drive-owned (RFC-015, Stage D4): shared content-update preparation
 // (`prepare_content_update`) lives in hopnet_drive::http::files alongside
 // its only callers (PATCH /files and FileProvider modify_item).
-
-// Fragment cipher primitives live in the substrate crate
-// (hopnet-storage::crypto, format-frozen with golden-vector tests).
-pub use hopnet_storage::crypto::{
-    calculate_encrypted_chunk_length, derive_chunk_key, derive_chunk_nonce,
-};
-
-pub fn encrypt_chunk(
-    chunk: Vec<u8>,
-    per_file_key: &chacha20poly1305::Key,
-    fragment_id: &crate::db::CustomUUID,
-) -> Result<Vec<u8>, FileError> {
-    hopnet_storage::crypto::encrypt_chunk(chunk, per_file_key, fragment_id).map_err(FileError::from)
-}
-
-pub fn decrypt_chunk(
-    encrypted_chunk: &[u8],
-    per_file_key: &chacha20poly1305::Key,
-    fragment_id: &crate::db::CustomUUID,
-) -> Result<Vec<u8>, FileError> {
-    hopnet_storage::crypto::decrypt_chunk(encrypted_chunk, per_file_key, fragment_id)
-        .map_err(FileError::from)
-}
 
 #[cfg(test)]
 mod tests {

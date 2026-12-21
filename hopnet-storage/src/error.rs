@@ -67,3 +67,11 @@ impl From<std::io::Error> for StorageError {
         StorageError::Io(e)
     }
 }
+
+/// Every crypto failure (a tampered segment, a wrong reader, a malformed
+/// row) is an [`StorageError::Encryption`], as it was before hopnet-crypto.
+impl From<hopnet_crypto::CryptoError> for StorageError {
+    fn from(_: hopnet_crypto::CryptoError) -> Self {
+        StorageError::Encryption
+    }
+}

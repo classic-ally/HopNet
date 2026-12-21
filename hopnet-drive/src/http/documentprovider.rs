@@ -81,7 +81,7 @@ pub async fn get_enumerate(
         }
         None => {
             // Root
-            let path = encrypt_path("/".to_string(), &session.siv_key, &session.siv_nonce)
+            let path = encrypt_path("/".to_string(), &session.paths)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (path, None)
@@ -100,8 +100,7 @@ pub async fn get_enumerate(
         &db_lock,
         user_id,
         &encrypted_parent_path,
-        &session.siv_key,
-        &session.siv_nonce,
+        &session.paths,
         parent_uuid,
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -133,17 +132,11 @@ pub async fn get_item(
         .get()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let item = db::documentprovider::get_item(
-        &db_lock,
-        &inode_id,
-        user_id,
-        &session.siv_key,
-        &session.siv_nonce,
-    )
-    .map_err(|e| match e {
-        DatabaseError::NotFound => StatusCode::NOT_FOUND,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    })?;
+    let item = db::documentprovider::get_item(&db_lock, &inode_id, user_id, &session.paths)
+        .map_err(|e| match e {
+            DatabaseError::NotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
 
     Ok(Json(item))
 }
@@ -187,7 +180,7 @@ pub async fn get_download(
         .rsplit('/')
         .next()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let filename = decrypt_part(encrypted_filename, &session.siv_key, &session.siv_nonce)
+    let filename = decrypt_part(encrypted_filename, &session.paths)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Derive MIME type from filename
@@ -353,7 +346,7 @@ pub async fn patch_item(
         } else {
             ""
         };
-        let encrypted_name = encrypt_part(new_name, &session.siv_key, &session.siv_nonce)
+        let encrypted_name = encrypt_part(new_name, &session.paths)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         build_encrypted_path(parent_path, &encrypted_name)

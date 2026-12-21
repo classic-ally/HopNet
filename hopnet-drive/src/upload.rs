@@ -6,7 +6,6 @@
 //! via `TxGateway` (signing stays host-side).
 
 use axum::http::StatusCode;
-use chacha20poly1305::{aead::OsRng, ChaCha20Poly1305, KeyInit};
 use rusqlite::Transaction as RusqliteTransaction;
 use tokio::io::AsyncRead;
 
@@ -104,7 +103,7 @@ pub async fn assemble_file_inode<R: AsyncRead + Unpin>(
     ),
     StatusCode,
 > {
-    let encrypted_filename = encrypt_part(filename, &session.siv_key, &session.siv_nonce)
+    let encrypted_filename = encrypt_part(filename, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let encrypted_path = encrypted_parent_path.to_string() + &encrypted_filename;
@@ -124,7 +123,7 @@ pub async fn assemble_file_inode<R: AsyncRead + Unpin>(
         return Ok((inode, dataid, None));
     }
 
-    let per_file_key = ChaCha20Poly1305::generate_key(&mut OsRng);
+    let per_file_key = hopnet_crypto::SymKey::generate();
 
     let file_access = crate::db::users::blob_access_for_user(
         state.db_pool.get(),
@@ -308,13 +307,9 @@ pub async fn create_file_with_fragments<R: AsyncRead + Unpin>(
     file_size: usize,
 ) -> Result<CustomUUID, StatusCode> {
     let session = session_or_status(state, user_id).await?;
-    let encrypted_parent = encrypt_path(
-        plaintext_parent_path.to_string(),
-        &session.siv_key,
-        &session.siv_nonce,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let encrypted_parent = encrypt_path(plaintext_parent_path.to_string(), &session.paths)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let (inode, dataid, blob_op) = assemble_file_inode(
         state,
@@ -377,13 +372,9 @@ pub async fn create_folder(
     plaintext_path: &str,
 ) -> Result<(), StatusCode> {
     let session = session_or_status(state, user_id).await?;
-    let encrypted_path = encrypt_path(
-        plaintext_path.to_string(),
-        &session.siv_key,
-        &session.siv_nonce,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let encrypted_path = encrypt_path(plaintext_path.to_string(), &session.paths)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let folder_inode = Inode {
         id: CustomUUID::new(None),

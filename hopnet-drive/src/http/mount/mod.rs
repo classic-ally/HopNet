@@ -91,14 +91,13 @@ fn read_back_item(
     state: &DriveState,
     user_id: i32,
     inode_id: &CustomUUID,
-    siv_key: &aes_siv::Key<aes_siv::siv::Aes256Siv>,
-    siv_nonce: &aes_siv::Nonce,
+    paths: &hopnet_crypto::PathCipher,
 ) -> Result<MountItem, StatusCode> {
     let db_lock = state
         .db_pool
         .get()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db::mount::item_by_id(&db_lock, user_id, inode_id, siv_key, siv_nonce).map_err(status_of)
+    db::mount::item_by_id(&db_lock, user_id, inode_id, paths).map_err(status_of)
 }
 
 /// SSE heartbeat interval; the daemon treats ~3 missed heartbeats as a
@@ -197,8 +196,7 @@ pub async fn get_enumerate(
         &parent_path,
         query.cursor.as_deref(),
         PAGE_SIZE + 1,
-        &session.siv_key,
-        &session.siv_nonce,
+        &session.paths,
     )
     .map_err(status_of)?;
 
@@ -241,7 +239,7 @@ pub async fn get_lookup(
     let session = session_or_status(&state, user_id).await?;
     let (parent_path, _) = resolve_parent_path(&state, user_id, &query.parent_id).await?;
 
-    let segment = encrypt_part(&query.name, &session.siv_key, &session.siv_nonce)
+    let segment = encrypt_part(&query.name, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let encrypted_path = build_encrypted_path(&parent_path, &segment);
@@ -251,14 +249,8 @@ pub async fn get_lookup(
         .get()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let item = db::mount::item_by_exact_path(
-        &db_lock,
-        user_id,
-        &encrypted_path,
-        &session.siv_key,
-        &session.siv_nonce,
-    )
-    .map_err(status_of)?;
+    let item = db::mount::item_by_exact_path(&db_lock, user_id, &encrypted_path, &session.paths)
+        .map_err(status_of)?;
 
     Ok(Json(item))
 }
@@ -299,14 +291,8 @@ pub async fn get_item(
         .get()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let item = db::mount::item_by_id(
-        &db_lock,
-        user_id,
-        &inode_id,
-        &session.siv_key,
-        &session.siv_nonce,
-    )
-    .map_err(status_of)?;
+    let item =
+        db::mount::item_by_id(&db_lock, user_id, &inode_id, &session.paths).map_err(status_of)?;
 
     Ok(Json(item))
 }
@@ -340,8 +326,7 @@ pub async fn get_changes(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let (items, deleted_ids) =
-        db::mount::changes_since(&tx, user_id, since, &session.siv_key, &session.siv_nonce)
-            .map_err(status_of)?;
+        db::mount::changes_since(&tx, user_id, since, &session.paths).map_err(status_of)?;
 
     let height = db::current_height(&tx).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -389,7 +374,7 @@ pub async fn post_create(
                 }
                 let parent =
                     ensure_parent_path(&state, user_id, &parent_id, &mut parent_path).await?;
-                let segment = encrypt_part(&folder_name, &session.siv_key, &session.siv_nonce)
+                let segment = encrypt_part(&folder_name, &session.paths)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 let path = build_encrypted_path(&parent, &segment);
@@ -419,7 +404,7 @@ pub async fn post_create(
                 }
                 let parent =
                     ensure_parent_path(&state, user_id, &parent_id, &mut parent_path).await?;
-                let segment = encrypt_part(&filename, &session.siv_key, &session.siv_nonce)
+                let segment = encrypt_part(&filename, &session.paths)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 ensure_vacant(
@@ -460,13 +445,7 @@ pub async fn post_create(
     let height =
         crate::upload::submit_inodes(&state, user_id, blob_ops, vec![inode], attestation).await?;
 
-    let item = read_back_item(
-        &state,
-        user_id,
-        &inode_id,
-        &session.siv_key,
-        &session.siv_nonce,
-    )?;
+    let item = read_back_item(&state, user_id, &inode_id, &session.paths)?;
     Ok((
         StatusCode::CREATED,
         Json(MountMutationResponse {
@@ -502,13 +481,7 @@ fn ensure_vacant(
         .db_pool
         .get()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match db::mount::item_by_exact_path(
-        &db_lock,
-        user_id,
-        encrypted_path,
-        &session.siv_key,
-        &session.siv_nonce,
-    ) {
+    match db::mount::item_by_exact_path(&db_lock, user_id, encrypted_path, &session.paths) {
         Ok(_) => {
             // Genuine destination-occupied 409 — distinct from the
             // consensus-rejection 409 in tx_error_status. (create/mkdir
@@ -565,17 +538,13 @@ fn check_destination(
         .db_pool
         .get()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let dest = match db::mount::item_by_exact_path(
-        &db_lock,
-        user_id,
-        dest_encrypted_path,
-        &session.siv_key,
-        &session.siv_nonce,
-    ) {
-        Ok(dest) => dest,
-        Err(DatabaseError::NotFound) => return Ok(()),
-        Err(_) => return Err(ModifyError::Status(StatusCode::INTERNAL_SERVER_ERROR)),
-    };
+    let dest =
+        match db::mount::item_by_exact_path(&db_lock, user_id, dest_encrypted_path, &session.paths)
+        {
+            Ok(dest) => dest,
+            Err(DatabaseError::NotFound) => return Ok(()),
+            Err(_) => return Err(ModifyError::Status(StatusCode::INTERNAL_SERVER_ERROR)),
+        };
     if !replace {
         // Genuine destination-occupied 409 — distinct from the
         // consensus-rejection 409 in tx_error_status by its body.
@@ -663,7 +632,7 @@ pub async fn patch_modify(
     // Target name segment: re-encrypt a new name, or reuse the existing
     // encrypted segment (deterministic SIV — identical either way).
     let segment = match &request.new_name {
-        Some(name) => encrypt_part(name, &session.siv_key, &session.siv_nonce)
+        Some(name) => encrypt_part(name, &session.paths)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         None => current_path
@@ -747,13 +716,7 @@ pub async fn patch_modify(
         .await
         .map_err(|e| tx_error_status(&e))?;
 
-    let item = read_back_item(
-        &state,
-        user_id,
-        &request.id,
-        &session.siv_key,
-        &session.siv_nonce,
-    )?;
+    let item = read_back_item(&state, user_id, &request.id, &session.paths)?;
     Ok(Json(MountMutationResponse {
         item: Some(item),
         height,
@@ -818,13 +781,7 @@ pub async fn put_content(
         .await
         .map_err(|e| tx_error_status(&e))?;
 
-    let item = read_back_item(
-        &state,
-        user_id,
-        &inode_id,
-        &session.siv_key,
-        &session.siv_nonce,
-    )?;
+    let item = read_back_item(&state, user_id, &inode_id, &session.paths)?;
     Ok(Json(MountMutationResponse {
         item: Some(item),
         height,

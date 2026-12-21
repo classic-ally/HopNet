@@ -7,7 +7,7 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 use crate::custody::{Custody, FingerprintScope};
 use crate::grant::open_x25519;
 use crate::{
-    CryptoError, FingerprintKey, Grant, KeyId, PathCipher, PublicKeyBundle, Sig, SymKey, WrapDomain,
+    CryptoError, FingerprintKey, Grant, PathCipher, PublicKeyBundle, Sig, SymKey, WrapDomain,
 };
 
 const MESH_KEY_ID_CONTEXT: &str = "hopnet-storage mesh_key id v1";
@@ -68,8 +68,8 @@ impl MeshCustody {
 }
 
 impl Custody for MeshCustody {
-    fn key_ids(&self) -> Vec<KeyId> {
-        vec![self.public_key().key_id()]
+    fn kem_key(&self) -> PublicKeyBundle {
+        self.public_key()
     }
 
     fn open(
