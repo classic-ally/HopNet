@@ -144,18 +144,17 @@ retired (RFC-028 Phase 0): a node key authorises no HTTP request.
 
 #### FileAccess Management
 ```sql
-CREATE TABLE file_access_entries (
-    data_block_id UUID NOT NULL,
-    user_id INTEGER NOT NULL,
-    ephemeral_pubkey BLOB NOT NULL,    -- X25519 public key for ECDH
-    encrypted_file_key BLOB NOT NULL,  -- ChaCha20-Poly1305 encrypted file key
-    PRIMARY KEY (data_block_id, user_id)
+CREATE TABLE blob_access (
+    blob_id TEXT NOT NULL,
+    recipient_key_id BLOB NOT NULL,  -- KeyId of the recipient (a user or the mesh key)
+    grant BLOB NOT NULL,             -- canonical Grant of the per-file key (RFC-028)
+    PRIMARY KEY (blob_id, recipient_key_id)
 );
 ```
 
 #### Access Control Enforcement
-1. **File Access Check**: Verify FileAccess entry exists for user and file
-2. **Key Recovery**: Perform ECDH with user's X25519 key to derive wrapping key
+1. **File Access Check**: Verify a grant exists for the file and the user's key
+2. **Key Recovery**: The user's custody derives the wrapping key from the grant (X25519 on suite 0)
 3. **File Key Decryption**: Decrypt per-file key using derived wrapping key
 4. **Content Decryption**: Use per-file key to derive chunk keys and decrypt content
 

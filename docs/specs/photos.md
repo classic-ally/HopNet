@@ -194,12 +194,11 @@ A photo not part of any group has `group_id = NULL` (inside the encrypted blob).
 ```sql
 -- Per-user metadata decryption keys, following the file_access pattern.
 -- Each photo's metadata has a symmetric key; this table wraps that key
--- per-user via ECDH so any user with access can decrypt the metadata blob.
+-- per-user as a grant (RFC-028) so any user with access can decrypt the metadata blob.
 CREATE TABLE photo_metadata_access (
     photo_id               TEXT NOT NULL,
     user_id                INTEGER NOT NULL,
-    ephemeral_pubkey       BLOB NOT NULL,     -- 32-byte X25519 ephemeral pubkey
-    encrypted_metadata_key BLOB NOT NULL,     -- 48 bytes (32 key + 16 auth tag)
+    grant                  BLOB NOT NULL,     -- canonical Grant of the metadata key
 
     PRIMARY KEY (photo_id, user_id),
     FOREIGN KEY (photo_id) REFERENCES photos(id),
@@ -270,14 +269,13 @@ CREATE TABLE shared_library_members (
     FOREIGN KEY (user_id) REFERENCES users(user_id)
 );
 
--- Per-member wrapped LIBRARY key (X25519 ECDH, LIBRARY_KEY_WRAP_DOMAIN,
+-- Per-member LIBRARY key grant (RFC-028; WrapDomain for library keys,
 -- wrap id = library id). Decrypts the library name today; the designed
 -- seam for the future library-scoped cloud-fingerprint key.
 CREATE TABLE shared_library_keys (
     library_id       TEXT NOT NULL,
     user_id          INTEGER NOT NULL,
-    ephemeral_pubkey BLOB NOT NULL,
-    wrapped_key      BLOB NOT NULL,
+    grant            BLOB NOT NULL,        -- canonical Grant of the library key
     PRIMARY KEY (library_id, user_id),
     FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
     FOREIGN KEY (user_id) REFERENCES users(user_id)
@@ -291,8 +289,7 @@ CREATE TABLE shared_library_invites (
     user_id          INTEGER NOT NULL,     -- invitee
     invited_by       INTEGER NOT NULL,
     operation_id     TEXT NOT NULL,
-    ephemeral_pubkey BLOB NOT NULL,
-    wrapped_key      BLOB NOT NULL,
+    grant            BLOB NOT NULL,        -- canonical Grant of the library key
     PRIMARY KEY (library_id, user_id),
     FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
     FOREIGN KEY (user_id) REFERENCES users(user_id),

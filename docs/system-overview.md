@@ -911,8 +911,9 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       `crates/` workspace rejoined the root) [x]; Phase 1b call sites move
       onto it (sessions hold a `UserCustody`, projections get
       `Arc<dyn Custody>`), old code deleted, tripwire on (cargo-deny
-      `bans` + clippy `disallowed-methods`) [x]; Phase 2 format
-      boundary [ ]; Phase 3 classical rotation [ ];
+      `bans` + clippy `disallowed-methods`) [x]; Phase 2 format boundary
+      [~]: grants in every wrap table, envelope and client DTO [x],
+      transaction v2 and node keys [ ]; Phase 3 classical rotation [ ];
       Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)

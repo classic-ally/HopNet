@@ -192,8 +192,9 @@ incoming_shares (
     sender_id                INTEGER NOT NULL,
     recipient_id             INTEGER NOT NULL,
     file_access              BLOB NOT NULL,           -- pre-computed FileAccess for recipient (updated on modify)
-    display_ephemeral_pubkey BLOB NOT NULL,           -- X25519 ephemeral key for display_name decryption
+    display_ephemeral_pubkey BLOB,                    -- v0 display names only (before RFC-028 Phase 2)
     encrypted_display_name   BLOB NOT NULL,           -- filename encrypted for recipient only
+    display_name_grant       BLOB,                    -- Grant of the display-name key; exactly one of this and the v0 key is set
 
     FOREIGN KEY (data_block_id) REFERENCES data_blocks(id),
     FOREIGN KEY (sender_id) REFERENCES users(user_id),
@@ -204,7 +205,7 @@ incoming_shares (
 Key design decisions:
 - **References `data_block_id` directly**: Both `shares` and `incoming_shares` use the same lookup pattern (`WHERE data_block_id = ?`). The `data_block_id` changes on every content modification, but the modify path already updates `incoming_shares` on every edit (to re-compute the `file_access` blob), so updating `data_block_id` in the same atomic operation costs nothing. This avoids JOIN-through-inodes indirection.
 - **`file_access` blob + `data_block_id` updated atomically on modify**: When any sharer edits a file with pending incoming shares, the consensus handler updates both fields in the same transaction. The route handler (where the modifier's keys are in session) pre-computes the new `FileAccess` for each pending recipient.
-- **`encrypted_display_name` uses a separate ephemeral key**: Independent from the `FileAccess` ECDH, so it doesn't need updating when the file key changes. Only the recipient can decrypt it. Other node operators see opaque ciphertext.
+- **`encrypted_display_name` uses its own key, granted to the recipient**: Independent from the `FileAccess` grant, so it doesn't need updating when the file key changes. Only the recipient can decrypt it. Other node operators see opaque ciphertext.
 - **No `created_at` column**: The UUIDv7 `id` encodes the creation timestamp.
 
 **`shares`** (new) — live-link membership layer. Tracks which users are in a live-link group for a given `data_block`. Only has rows when a file is actively shared between 2+ users. Unshared files have zero rows.

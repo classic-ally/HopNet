@@ -235,7 +235,8 @@ Leans on I1, I2, I3, I4.
     `path_cipher() -> PathCipher`, `fingerprint(scope) -> FingerprintKey`
   - `open_display_name_v0`: drive's display-name ECIES cannot be a
     `Grant` (no id binding, ciphertext of any length); frozen here byte
-    for byte and removed in Phase 2 with the format it reads
+    for byte; nothing seals it since Phase 2, but it opens names sealed
+    before, until Phase 7
   - implementations: `UserCustody` (today: the node's session; generation
     0, unlocked from the passphrase wrap, a device wrap, or the keychain),
     `MeshCustody`; `LibraryCustody` arrives in Phase 3, when libraries get
@@ -333,7 +334,7 @@ Leans on I3, I5, I6, I7.
   - `commit_pq_keys { subject, generation, commitment }`, signed with the
     subject's current Ed25519 key
   - `commitment`: BLAKE3 over the subject's ML-DSA-65 and X-Wing public keys
-  - nodes: committed at the format boundary (Phase 2), from the node
+  - nodes: committed in Phase 4, with the suite it commits to, from the node
     key, which never leaves its machine
   - users: committed in `create_root_generation`, from generation 1 on;
     a generation 0 commitment would be reachable through a harvested
@@ -471,8 +472,8 @@ Leans on I1, I2, I4, I6.
 
 Leans on I1, I3. Amends RFC-016.
 
-Status: every item below is done in Phase 1b [x] except those marked
-Phase 2 (the format boundary).
+Status: every item below is done [x]: in Phase 1b, or in Phase 2 where
+marked (the format boundary).
 
 - **`SessionAccess` hands out custody, not keys**
   - `UserSession { custody: Arc<dyn Custody>, paths: PathCipher }`
@@ -483,16 +484,19 @@ Phase 2 (the format boundary).
     a `SymKey`, not a `chacha20poly1305::Key`
 - **Photos**
   - `hopnet-photos-core/src/crypto.rs`: wrap, unwrap, and rewrap are
-    thin domain-named wrappers over `seal` and `Custody`; rows still
-    carry `(ephemeral, wrapped)` until Phase 2 stores `Grant`s
+    thin domain-named wrappers over `seal` and `Custody`; since Phase 2
+    rows store `Grant`s, still keyed by `user_id` (photos step 2)
   - metadata and library names use `SymKey::encrypt`/`decrypt`
     (byte-identical to the old `encrypt_metadata`)
   - `SidecarDb` holds an `Arc<dyn Custody>`; the convergence worker
     shares it (no copied secret)
-  - thin-client DTOs (`dispatch.rs`): `LibraryMember.pubkey` is a bare
-    `[u8; 32]` in Phase 1 (same JSON, golden-pinned); `LibraryMember`
-    carrying a `PublicKeyBundle` and `EncryptedPhotoState` a `Grant`,
-    versioned under RFC-023, is a JSON change, so Phase 2
+  - thin-client DTOs (`dispatch.rs`), Phase 2: `LibraryMember` carries a
+    `PublicKeyBundle` (`kem_key`) and `EncryptedPhotoState` a `Grant`, as
+    hex of their canonical bytes; a JSON change, so the RFC-023 client
+    floor rises with it
+  - a handler checks that each metadata grant and library key is
+    addressed to the key of the user it names, and that blob grants go
+    only to the metadata's recipients
   - `src/photos/routes.rs` no longer derives X25519 from the identity
     key; fingerprints come from `Custody::fingerprint` or
     `FingerprintKey::for_library`
@@ -501,9 +505,9 @@ Phase 2 (the format boundary).
     `db/fileprovider.rs`, `db/documentprovider.rs`, `http/mount/mod.rs`)
     take `&PathCipher`
   - `RecipientUser.x25519_pubkey` (`db/users.rs`) is a `PublicKeyBundle`
-  - share display names go through `seal_display_name_v0` and
-    `Custody::open_display_name_v0` (frozen format); the `SymKey`-sealed
-    replacement is Phase 2
+  - share display names, Phase 2: a fresh `SymKey` seals the name and is
+    granted to the recipient (`display_name.rs`); shares pending from
+    before stay readable through `Custody::open_display_name_v0`
 - **Host**
   - `src/auth.rs`'s `derive_*`, wrap and unwrap functions are gone:
     sessions hold a `UserCustody` built from the passphrase, a device
@@ -519,22 +523,23 @@ Phase 2 (the format boundary).
 - **Storage substrate**
   - `pub use x25519_dalek`, `RecipientKey`, `StaticRecipient`, the
     storage `WrapDomain`, the chunk cipher and mesh wrap functions are
-    gone; `BlobAccess` and `MeshKeyGrant` convert to and from `Grant`
-    (`grant()`, `from_grant`) and keep today's bytes until Phase 2
+    gone; since Phase 2 `BlobAccess` and `MeshKeyGrant` hold a `Grant`,
+    their tables are keyed by `KeyId` (storage step 8), and a blob insert
+    carrying another blob's rows is refused
   - the dead `wrap_file_key_legacy` is deleted
 - **Envelopes**
   - photos (`MetadataAccessEntry`, `LibraryKeyWrap`,
     `CreateSharedLibraryPayload`, the grant payloads) and drive
     (`ShareFilePayload`, `IncomingShareUpdate`) store `Grant`s
   - lands under the RFC-025 regime: at a regenesis boundary, golden
-    tests updated against a frozen predecessor; Phase 2
+    tests updated against a frozen predecessor; done in Phase 2
 - **Migrated on suite 0 first**
   - every call site moves while only `X25519V1` and `Ed25519V1` exist
-  - in Phase 1 the new types live in memory only: built from today's
+  - in Phase 1 the new types lived in memory only: built from the old
     `(ephemeral, 48-byte wrap)` pairs and 32-byte keys at the edges, never
-    persisted or sent; no `serde` impls, so persisting one is a deliberate
-    Phase 2 act
-  - nothing on disk or on the wire changes in Phase 1; the DTO and
+    persisted or sent; Phase 2 added their persisted forms (canonical
+    bytes in SQL and bincode, hex in JSON)
+  - nothing on disk or on the wire changed in Phase 1; the DTO and
     envelope items above are Phase 2's format boundary; the seam is
     proven before a second suite is introduced
 - **Tripwire** (on since Phase 1b)
@@ -799,26 +804,34 @@ three consecutive releases.
     onto it (§The Projection Seam, minus its Phase 2 items); the old code
     is deleted; the CI tripwire turns on (cargo-deny and clippy,
     §The Projection Seam)
-- **Phase 2: the format boundary** (one regenesis)
-  - transaction v2, tagged `WireSig`
-  - `Grant`s in envelopes, wrap tables keyed by `KeyId`
-  - `PublicKeyBundle`s and `Grant`s in thin-client DTOs
+- **Phase 2: the format boundary** [~] (one regenesis)
+  - data formats [x]:
+    - `Grant`s in every wrap table and envelope: `blob_access` and
+      `mesh_key_access` keyed by `KeyId`, photos' tables by `user_id`
+      (storage step 8, drive step 2, photos step 2)
+    - `PublicKeyBundle`s and `Grant`s in thin-client DTOs
+    - display names sealed under a granted key
+    - each section bump with its frozen predecessor
+  - the client floor for `/api/photos/client`, raised with the release's
+    version bump [ ]
+  - transaction v2, tagged `WireSig` [ ]
   - `node_keys`, bundles in `seated` and `JoinInfo`,
-    `transport_endpoint_id`
-  - node commitments
-  - every format bump with its frozen predecessor
+    `transport_endpoint_id` [ ]
+  - node commitments moved to Phase 4
 - **Phase 3: rotation, still classical**
   - root generations, the lanes (§Re-Key), the library group recipient
     and its removal rotation, mesh generations
   - proven with `X25519V1` keys before a second suite exists
 - **Phase 4: bridge (release N)**
   - `XWing768V1` writable; generations created at passphrase sessions
-    over hybrid channels; user commitments; the mesh lane activates
+    over hybrid channels; user and node commitments; the mesh lane
+    activates
 - **Phase 5: cut (release N+1)**
 - **Phase 6: removal (release N+2)**
 - **Phase 7: legacy removal**
   - gated on the regenesis compaction RFC: the v1 decoders, generation 0
-    derivations once nothing references them, `X25519V1`
+    derivations once nothing references them, `X25519V1`, v0 display
+    names
 - **Ordering constraints**
   - Phase 0 before Phase 4: generations need hybrid channels
   - Phase 3 before Phase 4: activation relies on lanes already proven

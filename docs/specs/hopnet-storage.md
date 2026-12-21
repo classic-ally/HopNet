@@ -60,24 +60,20 @@ same substrate.
 ### Key custody (substrate-owned)
 
 The substrate owns encryption end-to-end. Projections never see keys,
-ciphers, or wrap formats — they express access as sets of X25519 pubkeys.
+ciphers, or wrap formats — they express access as sets of recipient keys.
 
 - **Per-blob key**: 32 bytes, minted at `put`. Per-fragment keys/nonces
   derive from it plus a crate-private `fragment_id`
   (`blake3::derive_key("hopnet chunk_key" / "hopnet chunk_nonce")` — the
   existing cipher format, moved down a layer, byte-for-byte compatible).
-- **Wraps** (`blob_access` rows): fresh ephemeral X25519 per wrap;
-  `wrap_key = blake3::derive_key("hopnet-storage key_wrap v1", dh_shared)`;
-  `wrap_nonce = blake3::derive_key("hopnet-storage wrap_nonce v1",
-  blob_id ‖ recipient_pubkey ‖ ephemeral_pubkey)[..12]`;
-  `wrapped_key = ChaCha20Poly1305(wrap_key).encrypt(wrap_nonce,
-  per_blob_key)` (48 bytes). Keyed by **pubkey, not user id** — the substrate
-  is user-agnostic; projections map user→pubkey.
-- **Capability seam**: readers prove access through a `RecipientKey` trait —
-  `{ pubkey(), dh(ephemeral_pubkey) -> [u8;32] }` — a DH oracle. User X25519
-  private keys never cross into the substrate; the substrate receives only
-  per-wrap shared secrets (single-use: each wrap has a fresh ephemeral).
-  Wrap format and `blob_access` layout are crate-private.
+- **Wraps** (`blob_access` rows): a suite-tagged `hopnet_crypto::Grant`
+  of the per-blob key, bound to the blob id
+  ([RFC-028](crypto-agility.md)). Keyed by the recipient's **`KeyId`, not
+  user id** — the substrate is user-agnostic; projections map user→key.
+  An insert may only carry its own blob's fragments and wraps.
+- **Capability seam**: readers prove access through RFC-028's `Custody`
+  trait, which opens a grant and returns only the key it carries. Users'
+  private keys never cross into the substrate.
 - **Mesh keypair** (substrate primitive for "all users" access): one
   mesh-wide X25519 pair. Generated at genesis; the pubkey and the
   privkey-wrapped-to-member-pubkeys both ride the genesis **transaction**
@@ -198,6 +194,9 @@ recovery is idempotent re-work.)
   it can open.
 
 ### API to projections (target shape)
+
+The original sketch; `RecipientKey` became RFC-028's `Custody`, and
+recipients are `PublicKeyBundle`s.
 
 ```rust
 pub trait RecipientKey: Send + Sync {

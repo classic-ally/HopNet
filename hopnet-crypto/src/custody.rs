@@ -55,7 +55,7 @@ pub trait Custody: Send + Sync {
     fn fingerprint(&self, scope: FingerprintScope) -> Result<FingerprintKey, CryptoError>;
 
     /// Decrypt a drive share's display name sealed by
-    /// [`crate::seal_display_name_v0`]. Frozen; Phase 2 removes it with the
-    /// format it reads.
+    /// [`crate::seal_display_name_v0`]. Frozen; it stays until Phase 7 for
+    /// names sealed before Phase 2.
     fn open_display_name_v0(&self, ephemeral: &[u8], ct: &[u8]) -> Result<String, CryptoError>;
 }

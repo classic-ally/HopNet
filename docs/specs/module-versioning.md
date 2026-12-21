@@ -178,6 +178,10 @@ inside the boot transition, before the node is live.
   blob column, recomputing a hash); then it is a registered Rust `fn`
   occupying the same position in the ordinal sequence, held to every
   rule below, and justified in review.
+  First used by RFC-028 Phase 2 (storage 8, drive 2, photos 2: key wraps
+  become canonical grants). The step lives in `NNNN_slug.rs` beside the
+  `.sql` files and is registered with `Step::rust`; tests pin its output
+  on a fixture.
 - **The contract** — rules every step must satisfy, numbered for
   citation:
   1. **Frozen once released.** A step included in a release tag is
