@@ -193,16 +193,28 @@ Leans on I1, I2, I3, I4.
 
 - **Placement**
   - new workspace member; the only crate that depends on primitive crates
-  - also builds in the `crates/` workspace (ingress-publisher reaches it
-    through photos-core and storage)
-  - no exact version pins: each lockfile resolves its own; CI builds and
-    tests the crate in both
+  - one workspace: the ingress crates (`crates/ingress-*`) rejoined the
+    root in Phase 1a, so there is one lockfile and CI's `--workspace`
+    clippy and tests cover them
   - TLS stays out of the crate (§Transport)
 - **Suites**
+  - one `u16` registry, so a code never means two things: `X25519V1 = 0`,
+    `Ed25519V1 = 1`, `XWing768V1 = 2`, `Ed25519MlDsa65V1 = 3`
   - `KemSuite`: `X25519V1` (today's ECIES wrap, byte-identical),
     `XWing768V1` (X25519 + ML-KEM-768)
   - `SigSuite`: `Ed25519V1`; `Ed25519MlDsa65V1` reserved, not activated
+  - registered but unsupported codes decode to `UnsupportedSuite`, unknown
+    ones to `UnknownSuite`; `XWing768V1` becomes supported in Phase 4
   - encoded as a `u16` on every persisted or sent value (I2)
+- **Canonical encodings** (golden-tested from Phase 1a, persisted from
+  Phase 2)
+  - `PublicKeyBundle`: `suite (u16 BE) ‖ bytes`
+  - `Grant`: `suite ‖ KeyId ‖ encapsulation ‖ ciphertext` (114 bytes on
+    suite 0)
+  - `Sig`: `suite ‖ bytes`
+  - decoders reject any length their suite does not define; legacy bridges
+    (`Grant::from_x25519_v1`, `PublicKeyBundle::x25519_v1`,
+    `Sig::ed25519_v1`, and back) convert today's fields at the edges
 - **Types** (opaque outside the crate, I1)
   - `PublicKeyBundle { suite, bytes }`, with its `KeyId`
   - `KeyId`: 32 bytes, BLAKE3 `derive_key("hopnet-crypto key_id v1")`
@@ -214,13 +226,20 @@ Leans on I1, I2, I3, I4.
   - secret types zeroize on drop
 - **Operations without custody**
   - `seal(domain, id, key, &PublicKeyBundle) -> Grant`
-  - `verify(&PublicKeyBundle, bytes, &Sig)`
+  - `verify(&PublicKeyBundle, bytes, &Sig)`: strict Ed25519 verification,
+    what transactions use today; consensus votes keep their own lax
+    `verify` until Phase 2 (`ed25519-dalek` exemption, §Projection Seam)
 - **The `Custody` trait** (I3)
   - `key_ids()`, `open(&Grant, domain, id) -> SymKey`,
     `rewrap(&Grant, domain, id, to) -> Grant`, `sign(bytes) -> Sig`,
     `path_cipher() -> PathCipher`, `fingerprint(scope) -> FingerprintKey`
-  - implementations: `UserCustody` (today: the node's session),
-    `MeshCustody`, `LibraryCustody`; RFC-027 adds a client-side one
+  - `open_display_name_v0`: drive's display-name ECIES cannot be a
+    `Grant` (no id binding, ciphertext of any length); frozen here byte
+    for byte and removed in Phase 2 with the format it reads
+  - implementations: `UserCustody` (today: the node's session; generation
+    0, unlocked from the passphrase wrap, a device wrap, or the keychain),
+    `MeshCustody`; `LibraryCustody` arrives in Phase 3, when libraries get
+    a keypair; RFC-027 adds a client-side one
   - `PathCipher` and `FingerprintKey` are opaque handles: encrypt a
     segment, decrypt it, hash an id; never the key bytes
 - **Suite 0 is today's data**
@@ -228,6 +247,9 @@ Leans on I1, I2, I3, I4.
     `Sig { suite: Ed25519V1 }` without being rewritten
   - adopting the crate changes no byte on disk or on the wire
 - **Backends**
+  - suite 0 needs only `x25519-dalek`, `ed25519-dalek`,
+    `chacha20poly1305`, `aes-siv`, `blake3` and `argon2`; libcrux joins
+    the crate with `XWing768V1` in Phase 4, not before
   - ML-KEM and ML-DSA: libcrux (formally verified, minimal dependencies)
   - X-Wing: libcrux's if exposed, otherwise composed from libcrux
     ML-KEM-768 and x25519-dalek per the CFRG draft (SHA3-256 combiner)
@@ -238,7 +260,12 @@ Leans on I1, I2, I3, I4.
     rest, where formal verification matters most
 - **Testing**
   - NIST ACVP vectors (ML-KEM, ML-DSA), X-Wing draft vectors, Wycheproof
-    (X25519, Ed25519, ChaCha20-Poly1305)
+    (X25519, Ed25519, ChaCha20-Poly1305, AES-SIV); strict Ed25519 rejects
+    small-order keys and accepts Wycheproof's "acceptable" mixed-order
+    cases, and the tests pin that
+  - suite 0 cross tests: the old code's wraps open through `Custody` and
+    the old unwraps open `seal`'s grants, in each owning crate, until
+    Phase 1b deletes the old side
   - golden encodings for every persisted type; KATs with a seeded RNG for
     randomized wraps
   - property tests for I4: tampering with either half of a hybrid fails
@@ -455,7 +482,7 @@ Leans on I1, I3. Amends RFC-016.
     `seal` and `Custody` calls returning `Grant`s
   - thin-client DTOs (`dispatch.rs:50,88-91,154-155`): `LibraryMember`
     carries a `PublicKeyBundle`, `EncryptedPhotoState` a `Grant`;
-    versioned under RFC-023
+    versioned under RFC-023; a JSON change, so Phase 2
   - `src/photos/routes.rs` stops deriving X25519 from the identity key
     (5 sites, e.g. `:128,154,629-631,1591`); everything goes through
     `SessionAccess`
@@ -478,15 +505,26 @@ Leans on I1, I3. Amends RFC-016.
     `CreateSharedLibraryPayload`, the grant payloads) and drive
     (`ShareFilePayload`, `IncomingShareUpdate`) store `Grant`s
   - lands under the RFC-025 regime: at a regenesis boundary, golden
-    tests updated against a frozen predecessor
+    tests updated against a frozen predecessor; Phase 2
 - **Migrated on suite 0 first**
   - every call site moves while only `X25519V1` and `Ed25519V1` exist
-  - nothing on disk changes except the envelope encodings above; the
-    seam is proven before a second suite is introduced
-- **Tripwire**
+  - in Phase 1 the new types live in memory only: built from today's
+    `(ephemeral, 48-byte wrap)` pairs and 32-byte keys at the edges, never
+    persisted or sent; no `serde` impls, so persisting one is a deliberate
+    Phase 2 act
+  - nothing on disk or on the wire changes in Phase 1; the DTO and
+    envelope items above are Phase 2's format boundary; the seam is
+    proven before a second suite is introduced
+- **Tripwire** (turns on in Phase 1b)
   - a CI check that no crate but `hopnet-crypto` depends directly on a
     primitive crate (`cargo tree -i` per crate; iroh's own transitive
     use excepted)
+  - `blake3` stays a direct dependency where it hashes content; its keyed
+    and key-derivation modes are banned outside the crate through clippy
+    `disallowed-methods`
+  - exemption: `ed25519-dalek` in `hopnet-consensus` and the root crate
+    (node identity, votes, `WireSig`) until Phase 2
+  - out of scope: TLS (rustls, §Transport) and `jsonwebtoken`
 
 ## Transaction Format v2
 
@@ -722,15 +760,20 @@ three consecutive releases.
     cut
   - closes adversary A on every link between hybrid-capable peers from
     0a, and on every node↔node link from 0b
-- **Phase 1: `hopnet-crypto` on suite 0, in process**
-  - the crate, its KATs, differential tests, and fuzzing; built in both
-    lockfiles
-  - host, storage, and projections move onto it (§The Projection Seam);
-    nothing on disk or on the wire changes yet
-  - the CI tripwire turns on
+- **Phase 1: `hopnet-crypto` on suite 0, in process**; the new types live
+  in memory only, and nothing on disk or on the wire changes
+  - **1a** [x]: the crate (suite registry, canonical encodings, `seal`,
+    `verify`, `Custody`, `UserCustody` generation 0, `MeshCustody`, blob
+    cipher, `PathCipher`, `FingerprintKey`), its KATs, Wycheproof,
+    proptest, fuzz targets, and cross tests against the old code; the
+    `crates/` workspace rejoins the root; no call site moves
+  - **1b** [ ]: host, storage, projections and the ingress daemon move
+    onto it (§The Projection Seam, minus its Phase 2 items); the old code
+    is deleted; the CI tripwire turns on
 - **Phase 2: the format boundary** (one regenesis)
   - transaction v2, tagged `WireSig`
   - `Grant`s in envelopes, wrap tables keyed by `KeyId`
+  - `PublicKeyBundle`s and `Grant`s in thin-client DTOs
   - `node_keys`, bundles in `seated` and `JoinInfo`,
     `transport_endpoint_id`
   - node commitments

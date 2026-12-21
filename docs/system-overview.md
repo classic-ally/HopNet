@@ -891,8 +891,10 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       RFC-027 Phase 0's signed nonces (transaction v2). Phase 0a
       transport (iroh 1.7, ring + ML-KEM preferred everywhere,
       `/api/debug/tls`, `X-Node-Signature` retired) [x]; Phase 0b
-      node↔node hybrid-only, next release [ ]; Phase 1 crate on suite 0
-      [ ]; Phase 2 format boundary [ ]; Phase 3 classical rotation [ ];
+      node↔node hybrid-only, next release [ ]; Phase 1a `hopnet-crypto`
+      on suite 0 (in memory only, cross-tested against the old code; the
+      `crates/` workspace rejoined the root) [x]; Phase 1b call sites move
+      onto it, old code deleted, tripwire on [ ]; Phase 2 format boundary [ ]; Phase 3 classical rotation [ ];
       Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)
