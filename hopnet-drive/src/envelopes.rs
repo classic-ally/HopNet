@@ -102,3 +102,48 @@ pub struct UnsharePayload {
     pub inode_id: CustomUUID,
     pub user_id: i32,
 }
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+
+    fn encode<T: Serialize>(value: &T) -> String {
+        hex::encode(bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap())
+    }
+
+    // Impact: RFC-028 Phase 2 moves the file wrap to a Grant and the
+    // display name to a sealed SymKey; these bytes are the frozen
+    // predecessor that pre-boundary share transactions carry.
+    // Should: encode the ids, then the length-prefixed file access, the
+    // display-name ephemeral key and its ciphertext, in field order.
+    #[test]
+    fn share_file_payload_v1_golden_bytes() {
+        let payload = ShareFilePayload {
+            id: "00000000-0000-7000-8000-0000000000a1".parse().unwrap(),
+            data_block_id: "00000000-0000-7000-8000-0000000000b1".parse().unwrap(),
+            sender_id: 1,
+            recipient_id: 2,
+            file_access: vec![0x11; 4],
+            display_ephemeral_pubkey: vec![0x22; 32],
+            encrypted_display_name: vec![0x33; 20],
+        };
+        assert_eq!(
+            encode(&payload),
+            "10000000000000700080000000000000a110000000000000700080000000000000b102040411111111202222222222222222222222222222222222222222222222222222222222222222143333333333333333333333333333333333333333"
+        );
+    }
+
+    // Should: encode the incoming share id, then the length-prefixed
+    // file access bytes.
+    #[test]
+    fn incoming_share_update_v1_golden_bytes() {
+        let update = IncomingShareUpdate {
+            incoming_share_id: "00000000-0000-7000-8000-0000000000a2".parse().unwrap(),
+            new_file_access_blob: vec![0x44; 4],
+        };
+        assert_eq!(
+            encode(&update),
+            "10000000000000700080000000000000a20444444444"
+        );
+    }
+}

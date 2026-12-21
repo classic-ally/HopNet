@@ -98,3 +98,83 @@ pub struct BlobAccess {
     /// ChaCha20-Poly1305(wrap_key, wrap_nonce, per_blob_key) — 48 bytes.
     pub wrapped_key: Vec<u8>,
 }
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use crate::store::{BlobInsertOp, FragmentMeta};
+
+    fn encode<T: Serialize>(value: &T) -> String {
+        hex::encode(bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap())
+    }
+
+    fn blob_id() -> BlobId {
+        "00000000-0000-7000-8000-0000000000b1".parse().unwrap()
+    }
+
+    fn access() -> BlobAccess {
+        BlobAccess {
+            blob_id: blob_id(),
+            recipient_pubkey: [0x11; 32],
+            ephemeral_pubkey: [0x22; 32],
+            wrapped_key: vec![0x33; 48],
+        }
+    }
+
+    // Impact: RFC-028 Phase 2 reshapes this wrap into a Grant; these bytes
+    // are the frozen predecessor that pre-boundary payloads and snapshot
+    // rows still carry.
+    // Should: encode the blob id, the bare recipient and ephemeral keys,
+    // then the length-prefixed wrap.
+    #[test]
+    fn blob_access_v1_golden_bytes() {
+        assert_eq!(
+            encode(&access()),
+            "10000000000000700080000000000000b11111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222230333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+        );
+    }
+
+    // Impact: rides genesis and insert_user; frozen predecessor of the
+    // Grant-based mesh grant.
+    // Should: encode the bare recipient and ephemeral keys, then the
+    // length-prefixed wrapped private key.
+    #[test]
+    fn mesh_key_grant_v1_golden_bytes() {
+        let grant = MeshKeyGrant {
+            recipient_pubkey: [0x44; 32],
+            ephemeral_pubkey: [0x55; 32],
+            wrapped_privkey: vec![0x66; 48],
+        };
+        assert_eq!(
+            encode(&grant),
+            "4444444444444444444444444444444444444444444444444444444444444444555555555555555555555555555555555555555555555555555555555555555530666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
+        );
+    }
+
+    // Impact: every blob-creating transaction nests this op; frozen
+    // predecessor of the Grant-based access list.
+    // Should: encode the blob, its fragments and its access wraps in
+    // field order.
+    #[test]
+    fn blob_insert_op_v1_golden_bytes() {
+        let op = BlobInsertOp {
+            blob_id: blob_id(),
+            integrity_hash: Blake3Hash::from_bytes([0x77; 32]),
+            added_bytes: 3,
+            file_size: 1024,
+            fragments: vec![FragmentMeta {
+                blob_id: blob_id(),
+                chunk_number: 0,
+                local_index: 1,
+                fragment_id: "00000000-0000-7000-8000-0000000000f1".parse().unwrap(),
+                fragment_hash: Blake3Hash::from_bytes([0x88; 32]),
+                recovery: true,
+            }],
+            access: vec![access()],
+        };
+        assert_eq!(
+            encode(&op),
+            "10000000000000700080000000000000b120777777777777777777777777777777777777777777777777777777777777777703fb00040110000000000000700080000000000000b1000110000000000000700080000000000000f1208888888888888888888888888888888888888888888888888888888888888888010110000000000000700080000000000000b11111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222230333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+        );
+    }
+}

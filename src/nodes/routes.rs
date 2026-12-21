@@ -325,3 +325,27 @@ pub async fn post_nodes(
 
     StatusCode::CREATED
 }
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use crate::types::SigningKey;
+
+    // Impact: node registration is an HTTP route clients call before they
+    // join; RFC-028 Phase 2 replaces the bare key with a bundle, and this is
+    // the shape it replaces.
+    // Should: accept the name, the owner and the Ed25519 key as hex.
+    #[test]
+    fn node_registration_v1_golden_json() {
+        let reg: NodeRegistration = serde_json::from_str(
+            r#"{"name":"n2","owner":1,"pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"}"#,
+        )
+        .unwrap();
+        assert_eq!(reg.name, "n2");
+        assert_eq!(reg.owner, 1);
+        assert_eq!(
+            reg.pubkey.0,
+            SigningKey::from_bytes(&[7; 32]).verifying_key()
+        );
+    }
+}

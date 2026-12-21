@@ -278,3 +278,113 @@ pub struct JoinInfo {
     /// construction.
     pub anchor: [u8; 32],
 }
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use crate::consensus::handlers::GenesisPayload;
+    use crate::users::types::InsertUserPayload;
+    use hopnet_storage::MeshKeyGrant;
+
+    fn encode<T: Serialize>(value: &T) -> String {
+        hex::encode(bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap())
+    }
+
+    fn pubkey(seed: u8) -> PubKey {
+        PubKey(SigningKey::from_bytes(&[seed; 32]).verifying_key())
+    }
+
+    fn node() -> Node {
+        Node {
+            node_id: 2,
+            name: "n2".into(),
+            owner: 1,
+            pubkey: pubkey(7),
+        }
+    }
+
+    fn user() -> User {
+        User::new(
+            1,
+            "alice".into(),
+            pubkey(8),
+            crate::db::types::XPubKey::from([0x99; 32]),
+            vec![0xaa; 4],
+            vec![0xbb; 4],
+        )
+    }
+
+    fn mesh_grant() -> MeshKeyGrant {
+        MeshKeyGrant {
+            recipient_pubkey: [0x99; 32],
+            ephemeral_pubkey: [0x55; 32],
+            wrapped_privkey: vec![0x66; 48],
+        }
+    }
+
+    // Impact: RFC-028 Phase 2 gives nodes a key bundle; these bytes are the
+    // frozen predecessor that pre-boundary records still carry.
+    // Should: encode the node id, name, owner and the bare Ed25519 key.
+    #[test]
+    fn node_v1_golden_bytes() {
+        assert_eq!(
+            encode(&node()),
+            "04026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+        );
+    }
+
+    // Impact: joiners decode this from a node of the same release; the
+    // golden pins the shape the boundary replaces.
+    // Should: encode the joiner's ids, its bootstrap validators, the quorum
+    // profile, the epoch and the anchor in field order.
+    #[test]
+    fn join_info_v1_golden_bytes() {
+        let info = JoinInfo {
+            node_id: 3,
+            user_id: 1,
+            bootstrap_validators: vec![node()],
+            quorum_profile: "bft".into(),
+            epoch: 4,
+            anchor: [0xcc; 32],
+        };
+        assert_eq!(
+            encode(&info),
+            "06020104026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c0362667404cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+    }
+
+    // Impact: the epoch-1 genesis transaction carries this payload and
+    // joiners replay it; the mesh grant inside changes shape at the boundary.
+    // Should: encode the founder, its node, the mesh key, its grant and both
+    // policy lists in field order.
+    #[test]
+    fn genesis_payload_v1_golden_bytes() {
+        let payload = GenesisPayload {
+            user: user(),
+            node: node(),
+            mesh_pubkey: [0xdd; 32],
+            mesh_grant: mesh_grant(),
+            storage_policy: vec![("k".into(), "v".into())],
+            consensus_policy: vec![("q".into(), "w".into())],
+        };
+        assert_eq!(
+            encode(&payload),
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb0000000004026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22cdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd999999999999999999999999999999999999999999999999999999999999999955555555555555555555555555555555555555555555555555555555555555553066666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
+        );
+    }
+
+    // Impact: insert_user transactions replay through this payload; the
+    // mesh grant inside changes shape at the boundary.
+    // Should: encode the user, then its mesh grant.
+    #[test]
+    fn insert_user_payload_v1_golden_bytes() {
+        let payload = InsertUserPayload {
+            user: user(),
+            mesh_grant: mesh_grant(),
+        };
+        assert_eq!(
+            encode(&payload),
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb000000009999999999999999999999999999999999999999999999999999999999999999555555555555555555555555555555555555555555555555555555555555555530666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
+        );
+    }
+}
