@@ -42,6 +42,12 @@ pub fn relay_container_name(mesh_id: u32) -> String {
     format!("{}{}-relay", prefix(), mesh_id)
 }
 
+/// The launcher scenarios' release feed (RFC-029 S8); the nodes reach it
+/// by its network alias, `feed`.
+pub fn feed_container_name(mesh_id: u32) -> String {
+    format!("{}{}-feed", prefix(), mesh_id)
+}
+
 pub fn relay_url(mesh_id: u32) -> String {
     format!("http://{}:3340", relay_container_name(mesh_id))
 }

@@ -18,7 +18,7 @@ let
   # The "next release": the same tree with Cargo.toml's version patched,
   # so the compile-time version string, --version output, and Gate 1 all
   # see genuinely different bytes. A real second build, nix-cached.
-  nextVersion = "2026.12.99";
+  nextVersion = import ./next-version.nix;
   hopnet-next = hopnet.overrideAttrs (old: {
     version = nextVersion;
     postPatch = (old.postPatch or "") + ''

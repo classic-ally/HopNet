@@ -852,7 +852,16 @@ Cross-platform desktop application providing file management and network adminis
       boot deaths refuse a release and run `profile.prev`, which parks),
       and runs the seed with `HOPNET_LAUNCH_FAULT` when the volume is
       unusable; `hopnet health` asks the new `GET /api/health` over
-      pinned TLS. Inert until the image (S7). S7–S9 not started.
+      pinned TLS. S7 shipped 2026-12-22: `releaseImage` (static binary
+      only, `hopnet launch` entrypoint, `/data` volume, `hopnet health`
+      healthcheck) per architecture, built and, with `--upload`, pushed as
+      a multi-arch `git.bentley.sh/hopnet/hopnet` by the publish script;
+      `dockerImage` runs the launcher too, and orchestrator containers run
+      under `unless-stopped`, scenarios reading exits from runtime events.
+      S8 shipped 2026-12-22: `launcher-crossing`,
+      `launcher-broken-release` and `launcher-seed-held` drive a real
+      version-bumped static build through a local feed. S9 (a Synology)
+      not started.
 - [ ] Hotfix lane — same-code releases
       ([RFC-021 addendum](specs/nix-upgrade-provider.md#addendum-the-hotfix-lane-same-code-releases),
       Draft 2026-10-01): a `v2026.10.2a` tag carries new bytes under an

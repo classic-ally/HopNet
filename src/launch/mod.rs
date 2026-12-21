@@ -152,8 +152,19 @@ fn wants_seed(layout: Layout, seed: &Seed, guard: impl Fn(u32) -> Decision) -> b
         return true;
     };
     match crate::version::parse_code(seed.version) {
-        Some(seed_code) => seed_code > current && guard(seed_code) == Decision::Allow,
-        None => false,
+        Some(seed_code) if seed_code > current => {
+            let allowed = guard(seed_code) == Decision::Allow;
+            if !allowed {
+                eprintln!(
+                    "hopnet launch: seed v{} held by seed-guard (beyond the mesh's \
+                     agreed version); the profile stays on v{}",
+                    seed.version,
+                    crate::version::format_code(current)
+                );
+            }
+            allowed
+        }
+        _ => false,
     }
 }
 

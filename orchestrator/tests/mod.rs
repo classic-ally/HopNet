@@ -29,6 +29,7 @@ pub(crate) mod graceful_leave;
 mod import;
 mod iroh_ping;
 mod iroh_reject_unknown;
+mod launcher;
 mod lifecycle_cutover;
 mod malachite;
 pub(crate) mod mesh_growth;
@@ -242,15 +243,26 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
         // 2026.8.1 staged (the start precondition) without a second image;
         // nodes then park awaiting-upgrade and are recreated one by one
         // with the running-version override — the "binary swap".
-        // The rollback drill drives the same upgrade-target boundary:
-        // it needs a staged claim to seal for, and the crossed node is
-        // where the window opens.
-        "regenesis-awaiting-upgrade" | "regenesis-rollback" => vec![
+        "regenesis-awaiting-upgrade" => vec![
             (
                 "HOPNET_GENESIS_CONSENSUS_POLICY",
                 "probe_base=2;grace=1;s_full=6;p_prove=6",
             ),
             ("HOPNET_UPGRADE_STAGED_OVERRIDE", "2026.8.1"),
+        ],
+        // The rollback drill drives the same upgrade-target boundary:
+        // it needs a staged claim to seal for, and the crossed node is
+        // where the window opens. It swaps binaries by recreating nodes
+        // with the running-version override after each exit 75; a restart
+        // policy would race those recreates, so it opts out and starts
+        // nodes itself.
+        "regenesis-rollback" => vec![
+            (
+                "HOPNET_GENESIS_CONSENSUS_POLICY",
+                "probe_base=2;grace=1;s_full=6;p_prove=6",
+            ),
+            ("HOPNET_UPGRADE_STAGED_OVERRIDE", "2026.8.1"),
+            ("HOPNET_ORCH_RESTART", "no"),
         ],
         // The RFC-021 positive half: same upgrade-target boundary as
         // awaiting-upgrade, PLUS the nix deployment contract — nodes
@@ -265,6 +277,10 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
                 "probe_base=2;grace=1;s_full=6;p_prove=6",
             ),
             ("HOPNET_UPGRADE_STAGED_OVERRIDE", "2026.8.1"),
+            // Recreates each node with an override after its exit 75 (the
+            // planted generation is not a runnable binary), so, like the
+            // rollback drill, no restart policy.
+            ("HOPNET_ORCH_RESTART", "no"),
             ("HOPNET_UPGRADE_PROVIDER", "nix"),
             (
                 "HOPNET_UPGRADE_PROFILE",
@@ -273,6 +289,32 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
             (
                 "HOPNET_UPGRADE_STAGE_DIR",
                 "/root/.local/share/hopnet/staged",
+            ),
+        ],
+        // RFC-029 S8: the container class for real — the linux-artifact
+        // provider stages from the scenario's feed container (`feed`, on
+        // the mesh network), and the restart policy and the launcher do
+        // the rest. No staged or version override.
+        "launcher-crossing" => vec![
+            (
+                "HOPNET_GENESIS_CONSENSUS_POLICY",
+                "probe_base=2;grace=1;s_full=6;p_prove=6",
+            ),
+            ("HOPNET_UPGRADE_PROVIDER", "linux-artifact"),
+            (
+                "HOPNET_UPGRADE_RELEASE_URL",
+                "http://feed:8080/good/releases",
+            ),
+        ],
+        "launcher-broken-release" => vec![
+            (
+                "HOPNET_GENESIS_CONSENSUS_POLICY",
+                "probe_base=2;grace=1;s_full=6;p_prove=6",
+            ),
+            ("HOPNET_UPGRADE_PROVIDER", "linux-artifact"),
+            (
+                "HOPNET_UPGRADE_RELEASE_URL",
+                "http://feed:8080/broken/releases",
             ),
         ],
         // REGRESSION FIX (S4): the S_min gate makes the BFT rejoin seat
@@ -357,7 +399,10 @@ pub fn preferred_auto_nodes(test_name: &str) -> Option<u32> {
         | "regenesis-rollback"
         | "enforcement-crossing"
         | "release-crossing"
-        | "lifecycle-cutover-drain" => Some(3),
+        | "lifecycle-cutover-drain"
+        | "launcher-crossing"
+        | "launcher-broken-release"
+        | "launcher-seed-held" => Some(3),
         _ => None,
     }
 }
@@ -522,6 +567,13 @@ pub async fn run_test_by_name(
                 .await
         }
         "regenesis-cutover" => regenesis::RegenesisCutover.run(mesh_id, nodes, flags).await,
+        "launcher-crossing" => launcher::LauncherCrossing.run(mesh_id, nodes, flags).await,
+        "launcher-broken-release" => {
+            launcher::LauncherBrokenRelease
+                .run(mesh_id, nodes, flags)
+                .await
+        }
+        "launcher-seed-held" => launcher::LauncherSeedHeld.run(mesh_id, nodes, flags).await,
         "lifecycle-cutover-drain" => {
             lifecycle_cutover::LifecycleCutoverDrain
                 .run(mesh_id, nodes, flags)
@@ -736,6 +788,9 @@ pub fn list_test_names() -> Vec<&'static str> {
         "regenesis-rollback",
         "regenesis-cutover",
         "lifecycle-cutover-drain",
+        "launcher-crossing",
+        "launcher-broken-release",
+        "launcher-seed-held",
         "mesh-growth",
         "mixed-version-mesh",
         "retired-dialer",

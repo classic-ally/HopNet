@@ -7,9 +7,16 @@
 #
 # Everything is built from a throwaway worktree at the tag, including
 # the manifest tool, so the assets describe exactly the tagged tree.
-# Without --upload it stops after verifying the output (a dry run).
+# It also builds the release images (`releaseImage-<arch>`, one per
+# target, from the derivations that produced the binaries) and, with
+# --upload, pushes them to the forge's registry as
+# <registry>:v<version>-amd64 / -arm64 under one multi-arch manifest
+# tagged v<version> and latest. Without --upload it stops after
+# verifying the assets and building the images (a dry run).
 #
-# Needs: Nix, and for --upload `fj` signed in to the forge.
+# Needs: Nix, and for --upload `fj` signed in to the forge and a
+# registry login that crane and skopeo share:
+#   nix shell nixpkgs#crane -c crane auth login git.bentley.sh -u <user>
 #
 # Usage: scripts/publish-release-linux.sh v<version> [--upload]
 #   OUT=dir overrides the output directory (default dist/release/<tag>).
@@ -26,7 +33,7 @@ for arg in "$@"; do
     case "$arg" in
     --upload) upload=1 ;;
     -h | --help)
-        sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     v*) tag="$arg" ;;
@@ -94,6 +101,24 @@ hopnet_release assemble --version "$version" --rev "$rev" \
 echo "==> verify, as a node staging $version would"
 hopnet_release verify --version "$version" "$out"
 
+# The images, from the tag's flake (a tag before RFC-029 S7 has none).
+# Each wraps its target's static derivation, whose bytes must be the
+# asset's, so the seed a container runs is the one the envelope names.
+registry="$(echo "${repository#https://}" | tr '[:upper:]' '[:lower:]')"
+declare -A images=()
+if grep -q 'releaseImage-x86_64 = ' "$tmp/src/flake.nix"; then
+    echo "==> release images"
+    for arch in x86_64 aarch64; do
+        static="$(nix build --no-link --print-out-paths "$tmp/src#hopnet-static-$arch")"
+        cmp -s "$static/bin/hopnet" "$out/hopnet-v$version-$arch-unknown-linux-musl" ||
+            die "the $arch image's binary differs from its asset"
+        images[$arch]="$(nix build --no-link --print-out-paths "$tmp/src#releaseImage-$arch")"
+        echo "    $arch: ${images[$arch]}"
+    done
+else
+    echo "==> no release images ($tag predates RFC-029 S7)"
+fi
+
 if [ "$upload" -eq 0 ]; then
     echo "==> dry run: assets in $out (rerun with --upload to publish)"
     exit 0
@@ -126,4 +151,26 @@ for binary in "${binaries[@]}"; do
     attach "$binary"
     attach "$binary.sig"
 done
+
+# Per-architecture tags first, then the manifest that names them, and
+# `latest` last: a pull of `latest` only ever finds a complete release.
+if [ "${#images[@]}" -gt 0 ]; then
+    echo "==> pushing images to $registry"
+    manifests=()
+    for arch in x86_64 aarch64; do
+        case "$arch" in
+        x86_64) platform=amd64 ;;
+        aarch64) platform=arm64 ;;
+        esac
+        ref="$registry:$tag-$platform"
+        nix shell nixpkgs#skopeo --command \
+            skopeo copy --quiet "docker-archive:${images[$arch]}" "docker://$ref"
+        manifests+=(-m "$ref")
+        echo "    $ref"
+    done
+    nix shell nixpkgs#crane --command \
+        crane index append "${manifests[@]}" -t "$registry:$tag"
+    nix shell nixpkgs#crane --command crane tag "$registry:$tag" latest
+    echo "    $registry:$tag, $registry:latest"
+fi
 echo "==> done: $repository/releases/tag/$tag"

@@ -201,10 +201,65 @@
             target = "x86_64-unknown-linux-musl";
             crossPkgs = pkgs.pkgsCross.musl64;
           };
+          # RFC-029 S8: the same static binary as the "next release", so
+          # the orchestrator's launcher scenarios cross into genuinely
+          # different bytes (the upgrade VM test's hopnet-next recipe).
+          nextVersion = import ./nix/next-version.nix;
+          hopnet-static-x86_64-next = hopnet-static-x86_64.overrideAttrs (old: {
+            version = nextVersion;
+            # Same source, version patched below: deliberate.
+            __intentionallyOverridingVersion = true;
+            postPatch = (old.postPatch or "") + ''
+              sed -i 's/^version = "${old.version}"$/version = "${nextVersion}"/' Cargo.toml
+              grep -q '^version = "${nextVersion}"$' Cargo.toml
+            '';
+          });
+
+          # RFC-029 S7: what operators run. Built from the static release
+          # artifact itself, so the seed's bytes are the ones its envelope
+          # names; nothing else inside (no shell, no CA bundle, no libc).
+          # The launcher seeds /data on first start and runs the profile.
+          mkReleaseImage = static: pkgs.dockerTools.buildLayeredImage {
+            name = "hopnet";
+            tag = static.version;
+            # The binary's architecture, not the build host's: an aarch64
+            # image is cross-built from x86_64 like its binary.
+            architecture =
+              if pkgs.lib.hasPrefix "aarch64" static.passthru.target then "arm64" else "amd64";
+            extraCommands = ''
+              mkdir -p bin
+              cp ${static}/bin/hopnet bin/hopnet
+              # jemalloc's heap profile dump writes a temp file here.
+              mkdir -m 1777 tmp
+            '';
+            config = {
+              Entrypoint = [ "/bin/hopnet" "launch" ];
+              Env = [
+                "HOPNET_UPGRADE_PROVIDER=linux-artifact"
+                "HOPNET_LAUNCH_ROOT=/data"
+                "XDG_DATA_HOME=/data"
+                "XDG_CACHE_HOME=/data/.cache"
+              ];
+              ExposedPorts."34632/tcp" = { };
+              Volumes."/data" = { };
+              # Durations in nanoseconds (Docker's image config). A parked
+              # node answers, so it reads healthy (RFC-029 §hopnet health).
+              Healthcheck = {
+                Test = [ "CMD" "/bin/hopnet" "health" ];
+                Interval = 30000000000;
+                Timeout = 10000000000;
+                StartPeriod = 120000000000;
+                Retries = 3;
+              };
+            };
+          };
+          releaseImage-x86_64 = mkReleaseImage hopnet-static-x86_64;
+          releaseImage-x86_64-next = mkReleaseImage hopnet-static-x86_64-next;
           hopnet-static-aarch64 = mkStatic {
             target = "aarch64-unknown-linux-musl";
             crossPkgs = pkgs.pkgsCross.aarch64-multiplatform-musl;
           };
+          releaseImage-aarch64 = mkReleaseImage hopnet-static-aarch64;
 
           # Linux-only FUSE daemon (RFC-018). Its own deps-only artifact:
           # commonArgs hardcodes `--bin hopnet`, so the shared artifact
@@ -371,7 +426,8 @@
           # iroh-relay exported for the upgrade VM test's relay node (the
           # docker image already embedded it).
           inherit hopnet-mount iroh-relay;
-          inherit hopnet-static-x86_64 hopnet-static-aarch64;
+          inherit hopnet-static-x86_64 hopnet-static-aarch64 hopnet-static-x86_64-next;
+          inherit releaseImage-x86_64 releaseImage-aarch64 releaseImage-x86_64-next;
 
           dockerImage = pkgs.dockerTools.buildLayeredImage {
             name = "hopnet";
@@ -386,7 +442,11 @@
             # (/api/debug/heap/profile) has jemalloc write a temp file there.
             extraCommands = "mkdir -m 1777 tmp";
             config = {
-              Entrypoint = [ "${hopnet}/bin/hopnet" ];
+              # Through the launcher, as releaseImage boots (RFC-029 S7):
+              # the orchestrator's scenarios exercise the shipped path.
+              # The container still needs HOPNET_LAUNCH_ROOT, which the
+              # orchestrator sets on its volume.
+              Entrypoint = [ "${hopnet}/bin/hopnet" "launch" ];
               ExposedPorts."34632/tcp" = {};
               Env = [ "RUST_LOG=warn,hopnet=debug" ];
             };

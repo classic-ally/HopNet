@@ -36,7 +36,7 @@ signature slots stay empty until a release-signing RFC fills them.
   - every release is an epoch crossing, so a report-only node parks at
     every seal until a human swaps the binary
   - the target case: a NAS (Synology, TrueNAS, Unraid) running the
-    `dockerImage` (`flake.nix:320`), up for months with no one watching
+    `dockerImage` (`flake.nix:432`), up for months with no one watching
 - **Pulling images doesn't fix it**
   - Watchtower or a cron job running `docker pull` takes the image at tag
     time, before the mesh decides; the version-ahead gate parks the
@@ -337,7 +337,7 @@ binary is the unit of truth, and its envelope is its certificate.
 - **Two images, two jobs**
   - `releaseImage` (new): what operators run; built from the static musl
     artifact itself, so the seed's bytes are the ones its envelope names
-  - `dockerImage` (`flake.nix:320`): stays the orchestrator's, with
+  - `dockerImage` (`flake.nix:432`): stays the orchestrator's, with
     `hopnet-mount`, `fuse3`, `busybox`, and `iroh-relay` for tests; its
     entrypoint moves to `hopnet launch` too, so tests exercise the
     shipped path
@@ -619,10 +619,43 @@ binary is the unit of truth, and its envelope is its certificate.
       real node under the launcher, `hopnet health` answered over pinned
       TLS, and an unknown `layout` parked the node with health reporting
       it parked.)*
-- [ ] S7 — images: `releaseImage`; `dockerImage`'s entrypoint moves to
+- [x] S7 — images: `releaseImage`; `dockerImage`'s entrypoint moves to
       `hopnet launch`; the orchestrator stops restarting containers on
       exit 75 itself and uses a restart policy.
-- [ ] S8 — orchestrator scenarios: a crossing through `linux-artifact`
+      *(As built: `mkReleaseImage` in `flake.nix` gives
+      `releaseImage-x86_64` and `releaseImage-aarch64`, tagged with the
+      version, plus `releaseImage-x86_64-next` from
+      `hopnet-static-x86_64-next`, the static build with
+      `nix/next-version.nix` patched in, which the upgrade VM test's
+      `hopnet-next` shares. The healthcheck is 30 s interval, 10 s
+      timeout, 120 s start period, 3 retries.
+      `scripts/publish-release-linux.sh` builds both images from the tag
+      and checks each wraps the very bytes of its asset; `--upload` pushes
+      `v<version>-amd64` and `-arm64` with `skopeo`, then `crane` writes
+      the index as `v<version>` and tags it `latest`, last, so `latest`
+      only ever names a complete release. The push itself has not run
+      (it needs a tag and the forge's credentials); its steps were
+      checked against a local registry. Every orchestrator container gets
+      `unless-stopped` and a launch root in its volume
+      (`/root/.local/share/hopnet/.launch`, with `XDG_DATA_HOME` set
+      explicitly so `releaseImage` resolves the same node directory).
+      Rootless podman 6.2 restarts on exit 75 with no backoff and keeps a
+      stop or kill through the API, but a restarted container's inspect
+      shows the new run, so scenarios read the exit from the runtime's
+      `die` event instead. Two scenarios opt out
+      (`HOPNET_ORCH_RESTART=no`): `regenesis-nix-activation` and
+      `regenesis-rollback` replace each node with different env after its
+      exit 75, which a policy restart would pre-empt. Rehearsed as on a
+      NAS: `podman run -d --restart unless-stopped -p 34632:34632 -v
+      vol:/data` on `releaseImage-x86_64` seeded `profile` →
+      `staged/v<version>`, was healthy at the first check, and a stop
+      (143, recorded, not an abort) and start kept the volume's
+      layout. Verified: every scenario that restarted nodes itself passes
+      under the policy (`regenesis-restart`, `straggler-rejoin`,
+      `diverged-node-rebuild`, `regenesis-awaiting-upgrade`,
+      `restart-persistence`) or with the opt-out
+      (`regenesis-nix-activation`, `regenesis-rollback`).)*
+- [x] S8 — orchestrator scenarios: a crossing through `linux-artifact`
       (stage from a local feed → decide → seal → flip + exit 75 →
       restart → cross); a broken release (the staged binary panics at
       boot → 3 aborts → `activation-refused` → parked on the old bytes →
@@ -630,6 +663,30 @@ binary is the unit of truth, and its envelope is its certificate.
       `rollback_clears_a_parked_node_in_place` already shows at the unit
       level, `src/regenesis/boot.rs:2293`); a re-pulled newer image whose
       seed `seed-guard` holds.
+      *(As built: `orchestrator/tests/launcher.rs`. The feed is static
+      files from `scripts/build-orch-feed.sh`: `good/` holds the real
+      `hopnet-static-x86_64-next`, `broken/` a script that answers
+      `--version` and exits 101 otherwise, each assembled and verified
+      with the real `hopnet-release`, laid out as Forgejo answers
+      (`releases/index.html` for the list, which carries the assets as
+      the provider requires, `releases/tags/v<next>`, `assets/`). A
+      busybox httpd container serves it as `feed:8080` on the mesh
+      network. `launcher-crossing`: every node downloads and verifies
+      the next release on a manual upgrade tick, the mesh seals for it,
+      all exit 75, the policy restarts them, and each runs
+      `2026.12.99` in epoch 2 with no override, deciding past the seal.
+      `launcher-broken-release`: exactly three `exited 101` per node, then
+      the refusal; every node parks on the old version with `boundary_error`
+      naming `activation-refused`; the rollback (202, exit 75) returns all
+      three to epoch 1, deciding. `launcher-seed-held`: a dynamically
+      linked profile seeded from `dockerImage` can't run in
+      `releaseImage`, so the moved node gets a launch root of its own
+      (`HOPNET_ORCH_LAUNCH_ROOT`), as an operator's volume would be:
+      on `releaseImage-x86_64` it seeds and runs this version, on
+      `releaseImage-x86_64-next` the launcher logs the seed held by
+      seed-guard (a line added for this, useful to any operator) and the
+      node keeps deciding with the mesh. All three pass with a clean
+      divergence check.)*
 - [ ] S9 — real hardware: a Synology joins a mesh from `releaseImage`
       through Container Manager, and crosses one real release unattended.
 
