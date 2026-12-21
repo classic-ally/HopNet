@@ -365,8 +365,12 @@ binary is the unit of truth, and its envelope is its certificate.
   - no `PUID`/`PGID` convention: dropping privileges would put setuid
     code in the frozen launcher; a NAS that needs a UID passes `--user`
 - **`hopnet health`**
-  - connects to the node's own TLS port on loopback and asks for upgrade
-    status; exit 0 when the node answers, 1 otherwise
+  - connects to the node's own TLS port on loopback, pinning the SPKI
+    stored in its `tls/` directory, and asks `GET /api/health`:
+    unauthenticated (the JWT key is minted per boot, so no outside
+    process could hold a token), so it says only the version and
+    whether the node is parked, never why; exit 0 when the node
+    answers (a 503 from the load-shed gate counts), 1 otherwise
   - a parked node answers, so it is healthy: parking is a state for a
     human, and an auto-heal tool restarting it would only lose the park's
     reason from the logs
@@ -583,12 +587,38 @@ binary is the unit of truth, and its envelope is its certificate.
       activation, refusal, crash-loop, and retention cases; an ignored
       test staged the real 46 MiB x86_64 binary from `dist/static` with
       envelopes from `hopnet-release assemble`, and flipped to it.)*
-- [ ] S6 — `hopnet launch` and `hopnet health`: seeding through
+- [x] S6 — `hopnet launch` and `hopnet health`: seeding through
       `seed-guard`, `layout`, the lock, the `noexec` check, accounting,
       signal forwarding, `PR_SET_PDEATHSIG`; the node reads
       `HOPNET_LAUNCH_FAULT`. The accounting is a pure state machine,
       unit-tested; the process side against fake node binaries that
       exit 0, exit 75, panic, and get SIGKILLed.
+      *(As built, 2026-12-22: `src/launch/` — `plan()` decides what to
+      run over the filesystem only (writable root, `layout`, seeding
+      through an in-process `seed_guard::decide_now`, the refusal),
+      `process` runs it, `accounting` is the state machine; the layout
+      itself moved to `src/upgrade/launch_layout.rs`, shared with the
+      provider. Refusal applies to any profile whose `profile.prev`
+      names another version (a node's flip or a seed update alike), so
+      no flip bookkeeping is kept; a run with nothing to fall back to is
+      never refused. The `noexec` check is empirical: the seed's copy in
+      the volume must answer `--version`, which catches any reason exec
+      fails. A profile that fails to spawn falls back to the seed with
+      the fault. Reaping is a blocking `wait(-1)` loop, with no
+      `tokio::process` in the launcher, so nothing else competes for
+      SIGCHLD. The node parks on `HOPNET_LAUNCH_FAULT` before any
+      boundary step (`ParkReason::LaunchFault`, `launch:` boundary
+      error); its database is validated as usual and only the engine
+      stays down, with no restart scheduled. `hopnet health` uses the
+      new `GET /api/health` (§`hopnet health`). Verified: unit tests
+      (accounting, planning, the pinned verifier, the boot park);
+      `tests/cli_launch.rs` drives the real binary against fake nodes
+      (exit 0, 101, SIGKILL → refused and `profile.prev` runs; 75 passes
+      through uncounted; SIGTERM forwarded, 143, uncounted; a second
+      launcher exits 1); a smoke run seeded a scratch volume, booted the
+      real node under the launcher, `hopnet health` answered over pinned
+      TLS, and an unknown `layout` parked the node with health reporting
+      it parked.)*
 - [ ] S7 — images: `releaseImage`; `dockerImage`'s entrypoint moves to
       `hopnet launch`; the orchestrator stops restarting containers on
       exit 75 itself and uses a restart policy.

@@ -79,11 +79,25 @@ fn marker_state(path: &std::path::Path) -> MarkerState {
     }
 }
 
+/// The markers beside this process's database.
+fn markers() -> (MarkerState, MarkerState) {
+    let db_path = crate::db::shared::get_database_path();
+    (
+        marker_state(&boot::agreed_version_path(&db_path)),
+        marker_state(&boot::awaiting_upgrade_path(&db_path)),
+    )
+}
+
+/// The decision for `candidate` against this process's markers, in
+/// process: the launcher's seeding step (RFC-029) asks this.
+pub fn decide_now(candidate: u32) -> Decision {
+    let (agreed, awaiting) = markers();
+    decide(Some(candidate), agreed, awaiting)
+}
+
 /// The CLI entry: parse, read the markers, decide, print one line.
 pub fn run(candidate: &str) -> i32 {
-    let db_path = crate::db::shared::get_database_path();
-    let agreed = marker_state(&boot::agreed_version_path(&db_path));
-    let awaiting = marker_state(&boot::awaiting_upgrade_path(&db_path));
+    let (agreed, awaiting) = markers();
     let code = crate::version::parse_code(candidate);
     match decide(code, agreed, awaiting) {
         Decision::Allow => {

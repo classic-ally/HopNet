@@ -29,15 +29,14 @@ use hopnet_common::release_feed::{
 };
 
 use super::git_release::GitReleaseProvider;
+use super::launch_layout::Layout;
+pub use super::launch_layout::REFUSED_FILE;
 use super::{AvailableVersion, ProviderError, ProviderReport, UpgradeProvider};
 
 /// `HOPNET_UPGRADE_PROVIDER` value selecting this provider.
 pub const PROVIDER: &str = "linux-artifact";
 /// The data directory the layout lives in (the volume, or a path).
 pub const ENV_LAUNCH_ROOT: &str = "HOPNET_LAUNCH_ROOT";
-/// Written by the launcher, naming the one release it refused to keep
-/// running (RFC-029 §Abort accounting).
-pub const REFUSED_FILE: &str = "activation-refused";
 
 /// How long a staged binary gets to answer `--version`.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,41 +107,28 @@ impl ArtifactEnv {
         })
     }
 
+    fn layout(&self) -> Layout<'_> {
+        Layout::new(&self.root)
+    }
+
     fn stage_dir(&self) -> PathBuf {
-        self.root.join("staged")
+        self.layout().stage_dir()
     }
 
     fn staged_dir(&self, version: &str) -> PathBuf {
-        self.stage_dir().join(format!("v{version}"))
+        self.layout().staged_dir(version)
     }
 
     fn partial_dir(&self, version: &str) -> PathBuf {
-        self.stage_dir().join(format!(".partial-v{version}"))
+        self.layout().partial_dir(version)
     }
 
     fn provenance_path(&self, version: &str) -> PathBuf {
-        self.stage_dir().join(format!("v{version}.json"))
+        self.layout().provenance_path(version)
     }
 
-    fn profile(&self) -> PathBuf {
-        self.root.join("profile")
-    }
-
-    fn profile_prev(&self) -> PathBuf {
-        self.root.join("profile.prev")
-    }
-
-    /// What `profile` points at for `version`: relative, so the same
-    /// volume works at any mount path.
-    fn link_target(version: &str) -> PathBuf {
-        PathBuf::from(format!("staged/v{version}"))
-    }
-
-    /// The version the launcher refused, if any.
     fn refused(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.root.join(REFUSED_FILE)).ok()?;
-        let version = raw.trim();
-        (!version.is_empty()).then(|| version.to_string())
+        self.layout().refused()
     }
 }
 
@@ -384,7 +370,7 @@ async fn answered_version_async(binary: &Path, timeout: Duration) -> Result<Stri
 
 /// The same answer from synchronous callers (`report`'s marking and
 /// activation): the timeout by polling, since std has none.
-fn answered_version_sync(binary: &Path, timeout: Duration) -> Result<String, String> {
+pub(crate) fn answered_version_sync(binary: &Path, timeout: Duration) -> Result<String, String> {
     use std::io::Read;
     let mut attempts = 0;
     let mut child = loop {
@@ -459,22 +445,7 @@ pub(crate) fn verify_staged(env: &ArtifactEnv, version: &str) -> Result<PathBuf,
             "staged binary answers {answered:?}, expected {version:?}"
         ));
     }
-    Ok(ArtifactEnv::link_target(version))
-}
-
-/// Replace the symlink at `path` with one to `target`, atomically.
-fn relink(path: &Path, target: &Path) -> Result<(), String> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("bad link path {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{name}.next.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp).map_err(|e| format!("symlink: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("flip {}: {e}", path.display())
-    })
+    Ok(Layout::link_target(version))
 }
 
 /// Boundary activation (RFC-021 rule 2) for `required_code`: refused by
@@ -495,17 +466,14 @@ pub(crate) fn try_activate_with(env: &ArtifactEnv, required_code: u32) -> Result
     }
     let target = verify_staged(env, &version)?;
 
-    let current = std::fs::read_link(env.profile()).ok();
-    if current.as_deref() == Some(target.as_path()) {
+    let layout = env.layout();
+    if std::fs::read_link(layout.profile()).ok().as_deref() == Some(target.as_path()) {
         return Err(format!(
             "profile already points at staged {version} yet the running version is still \
              wrong — refusing to re-flip (crash-loop guard)"
         ));
     }
-    if let Some(current) = &current {
-        relink(&env.profile_prev(), current)?;
-    }
-    relink(&env.profile(), &target)?;
+    layout.flip_to(&version)?;
     info!(%version, target = %target.display(), "profile flipped to staged static artifact");
     if let Err(e) = retain(env) {
         warn!("staged retention after the flip: {e}");
@@ -519,16 +487,12 @@ pub(crate) fn try_activate_with(env: &ArtifactEnv, required_code: u32) -> Result
 /// the newest). A partial directory belongs to a staging in progress and
 /// is left alone.
 fn retain(env: &ArtifactEnv) -> std::io::Result<()> {
-    let version_of = |link: PathBuf| -> Option<String> {
-        let name = std::fs::read_link(link).ok()?;
-        let name = name.file_name()?.to_str()?;
-        name.strip_prefix('v').map(str::to_string)
-    };
-    let Some(current) = version_of(env.profile()) else {
+    let layout = env.layout();
+    let Some(current) = layout.profile_version() else {
         return Ok(());
     };
     let current_code = crate::version::parse_code(&current);
-    let prev = version_of(env.profile_prev());
+    let prev = layout.prev_version();
 
     let staged: Vec<String> = std::fs::read_dir(env.stage_dir())?
         .filter_map(Result::ok)
@@ -890,21 +854,21 @@ mod tests {
 
         try_activate_with(&env, code("2026.12.1")).unwrap();
         assert_eq!(
-            std::fs::read_link(env.profile()).unwrap(),
+            std::fs::read_link(env.layout().profile()).unwrap(),
             Path::new("staged/v2026.12.1")
         );
-        assert!(std::fs::symlink_metadata(env.profile_prev()).is_err());
+        assert!(std::fs::symlink_metadata(env.layout().profile_prev()).is_err());
 
         try_activate_with(&env, code("2026.12.2")).unwrap();
         assert_eq!(
-            std::fs::read_link(env.profile()).unwrap(),
+            std::fs::read_link(env.layout().profile()).unwrap(),
             Path::new("staged/v2026.12.2")
         );
         assert_eq!(
-            std::fs::read_link(env.profile_prev()).unwrap(),
+            std::fs::read_link(env.layout().profile_prev()).unwrap(),
             Path::new("staged/v2026.12.1")
         );
-        assert!(env.profile().join("bin/hopnet").is_file());
+        assert!(env.layout().profile().join("bin/hopnet").is_file());
     }
 
     // Should not: re-flip to the generation the profile already names
@@ -938,7 +902,7 @@ mod tests {
         std::fs::remove_file(dir.path().join(REFUSED_FILE)).unwrap();
         env.auto_activate = false;
         assert!(try_activate_with(&env, code("2026.12.1")).is_err());
-        assert!(std::fs::symlink_metadata(env.profile()).is_err());
+        assert!(std::fs::symlink_metadata(env.layout().profile()).is_err());
     }
 
     // Impact: the mesh may require any staged version newer than the
@@ -1018,7 +982,11 @@ mod tests {
         try_activate_with(&env, code(&version)).unwrap();
 
         assert_eq!(
-            answered_version_sync(&env.profile().join("bin/hopnet"), env.version_timeout).unwrap(),
+            answered_version_sync(
+                &env.layout().profile().join("bin/hopnet"),
+                env.version_timeout
+            )
+            .unwrap(),
             version
         );
     }

@@ -847,7 +847,12 @@ Cross-platform desktop application providing file management and network adminis
       the static binary under its envelope into `HOPNET_LAUNCH_ROOT`,
       flips relative `profile` links at the boundary, and honours
       `activation-refused`; inert until the launcher (S6) and image (S7)
-      set its env. S6–S9 not started.
+      set its env. S6 shipped 2026-12-22: `hopnet launch` seeds the
+      profile, runs the node as its child, accounts every exit (three
+      boot deaths refuse a release and run `profile.prev`, which parks),
+      and runs the seed with `HOPNET_LAUNCH_FAULT` when the volume is
+      unusable; `hopnet health` asks the new `GET /api/health` over
+      pinned TLS. Inert until the image (S7). S7–S9 not started.
 - [ ] Hotfix lane — same-code releases
       ([RFC-021 addendum](specs/nix-upgrade-provider.md#addendum-the-hotfix-lane-same-code-releases),
       Draft 2026-10-01): a `v2026.10.2a` tag carries new bytes under an

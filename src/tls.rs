@@ -148,6 +148,94 @@ fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The SPKI pin of the identity already persisted in `dir`, without ever
+/// generating one: what a local client (`hopnet health`) pins.
+pub fn stored_spki(dir: &Path) -> Result<String, String> {
+    let path = dir.join(CERT_FILE);
+    let pem = std::fs::read_to_string(&path)
+        .map_err(|e| format!("tls cert read {}: {e}", path.display()))?;
+    spki_from_cert_pem(&pem)
+}
+
+/// A client config that trusts exactly the server key whose SPKI hashes
+/// to `spki_sha256`, the pinned-HTTPS rule from the client side; names
+/// and validity carry no weight, signatures are still checked.
+pub fn pinned_client_config(spki_sha256: &str) -> Result<rustls::ClientConfig, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedSpki {
+        spki_sha256: spki_sha256.to_string(),
+        provider: provider.clone(),
+    });
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls protocol versions: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
+#[derive(Debug)]
+struct PinnedSpki {
+    spki_sha256: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedSpki {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let (_, cert) = x509_parser::parse_x509_certificate(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        if spki_sha256_hex(cert.public_key().raw) == self.spki_sha256 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Extract the SPKI fingerprint from a certificate PEM. Always computed
 /// from the certificate (not the key) so the fingerprint reported to the
 /// pairing UI is exactly what a connecting client will observe.
@@ -299,5 +387,40 @@ mod tests {
         let identity = load_or_generate(&dir.path().join("tls")).unwrap();
         let config = server_config(&identity).unwrap();
         assert_eq!(config.alpn_protocols.len(), 2);
+    }
+
+    // Impact: `hopnet health` reaches the node over its real TLS port; the
+    // pin is what keeps that from being an accept-anything client.
+    // Should: accept the certificate whose key the stored pin names.
+    // Should not: accept another node's certificate.
+    #[test]
+    fn the_pinned_verifier_accepts_only_the_stored_key() {
+        use rustls::client::danger::ServerCertVerifier;
+        let ours = tempfile::tempdir().unwrap();
+        let theirs = tempfile::tempdir().unwrap();
+        let ours_identity = load_or_generate(ours.path()).unwrap();
+        let theirs_identity = load_or_generate(theirs.path()).unwrap();
+        let pin = stored_spki(ours.path()).unwrap();
+        assert_eq!(pin, ours_identity.spki_sha256);
+        assert!(pinned_client_config(&pin).is_ok());
+
+        let verifier = PinnedSpki {
+            spki_sha256: pin,
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        };
+        let check = |identity: &TlsIdentity| {
+            let der = rustls::pki_types::CertificateDer::from(
+                first_cert_der(&identity.cert_pem).unwrap(),
+            );
+            verifier.verify_server_cert(
+                &der,
+                &[],
+                &rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(check(&ours_identity).is_ok());
+        assert!(check(&theirs_identity).is_err());
     }
 }

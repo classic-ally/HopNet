@@ -9,6 +9,7 @@
 pub mod git_release;
 pub mod handlers;
 pub mod jobs;
+pub mod launch_layout;
 pub mod linux_artifact;
 pub mod macos_app;
 pub mod nix_provider;
