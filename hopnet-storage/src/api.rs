@@ -1277,7 +1277,8 @@ mod tests {
 
         // Per hook call: the batch, and whether any of its files already
         // existed when the hook ran.
-        let seen: Arc<Mutex<Vec<(Vec<Blake3Hash>, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        type HookCalls = Vec<(Vec<Blake3Hash>, bool)>;
+        let seen: Arc<Mutex<HookCalls>> = Arc::default();
         let hook_dir = dir.clone();
         let hook_seen = seen.clone();
         let outcome = put_with(
@@ -1297,7 +1298,7 @@ mod tests {
         .await
         .unwrap();
 
-        let seen = seen.lock().unwrap();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(seen.len(), 2, "originals, then recovery, for one chunk");
         assert!(
             seen.iter().all(|(_, on_disk)| !on_disk),
