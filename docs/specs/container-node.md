@@ -400,12 +400,15 @@ binary is the unit of truth, and its envelope is its certificate.
   - both touch the workspace `Cargo.toml` and `Cargo.lock`: whichever
     lands second rebases
 - **Static builds from the flake**
-  - `packages.x86_64-linux.hopnet-static-{x86_64,aarch64}`, both on the
-    existing `x86_64-linux` runner: aarch64 by cross-compilation, no new
-    runner
-  - stripped; each checked with `--version` against the tag (aarch64
-    under `qemu-aarch64`): the honest-bytes rule starts at the tag, as
-    in RFC-026 S1
+  - `packages.{x86_64,aarch64}-linux.hopnet-static-{x86_64,aarch64}`:
+    both targets cross-compiled from either Linux host, so one machine
+    builds both and no new runner is needed
+  - stripped; each checked with `--version` against the workspace
+    version (the foreign architecture under qemu user emulation): the
+    honest-bytes rule starts at the tag, as in RFC-026 S1
+  - `scripts/build-static.sh` is the one entry point, run on a laptop
+    while CI capacity is short; the `linux` job below calls the same
+    script
 - **One workflow, three independent jobs** (`release.yml` replaces
   `release-macos.yml`)
   - `manifest` (x86_64 runner, seconds): computes `narHash` for the
@@ -478,10 +481,23 @@ binary is the unit of truth, and its envelope is its certificate.
       Verified: a static `x86_64-unknown-linux-musl` build with no
       OpenSSL in its environment fetches the live release feed
       (23 releases); the mount stack tests pass against a real node.)*
-- [ ] S2 — static builds: `hopnet-static-{x86_64,aarch64}` in the flake,
-      stripped, `--version` checked (aarch64 under qemu), built by
-      `check-linux.yml` on every push so the musl build can't rot
-      before anything consumes it.
+- [x] S2 — static builds: `hopnet-static-{x86_64,aarch64}` in the flake,
+      stripped, `--version` checked (the foreign architecture under
+      qemu), built by `scripts/build-static.sh` on any Linux host.
+      *(As built, 2026-12-20: CI capacity was short, so the script runs
+      on a laptop instead of `check-linux.yml` on every push; the musl
+      build can rot between runs until a CI job calls the script. The
+      flake's `mkStatic` cross-compiles both targets from either Linux
+      host (`pkgsCross.musl64`, `pkgsCross.aarch64-multiplatform-musl`,
+      both in cache.nixos.org, so no gcc bootstrap), strips with the
+      target's `strip`, and sets `JEMALLOC_SYS_WITH_LG_PAGE=16` for
+      aarch64. The version checks are `checks.<system>.hopnet-static-
+      <arch>-version`. The script writes `dist/static/hopnet-v<version>-
+      <target>` plus a `sha256sum`-format `.sha256`, informational until
+      S3. The flake's leftover `pkgs.openssl` build inputs went too.
+      Verified from an x86_64 host: both build cold in about 7 minutes
+      (x86_64 static-pie, 46 MiB; aarch64 static, 40 MiB), both checks
+      pass, and the x86_64 binary boots and serves its TLS listener.)*
 - [ ] S3 — the manifest and envelopes: types and the shared verifier in
       `hopnet_common::release_feed` (core, envelope, both signed
       messages, `SigPolicy::Unsigned`); `release.yml` with its three
