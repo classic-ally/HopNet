@@ -256,15 +256,26 @@ async fn mesh_binding_requires_shared_scope_and_uuid() {
     set_mesh_library_id(&store, &data_dir, &shared.config.library_id, Some(mesh))
         .await
         .unwrap();
-    let row = store.library(&shared.config.library_id).await.unwrap().unwrap();
+    let row = store
+        .library(&shared.config.library_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.mesh_library_id.as_deref(), Some(mesh));
 
     set_mesh_library_id(&store, &data_dir, &shared.config.library_id, None)
         .await
         .unwrap();
-    let row = store.library(&shared.config.library_id).await.unwrap().unwrap();
+    let row = store
+        .library(&shared.config.library_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.mesh_library_id, None);
-    assert_eq!(store.log_events("mesh_library_bound").await.unwrap().len(), 2);
+    assert_eq!(
+        store.log_events("mesh_library_bound").await.unwrap().len(),
+        2
+    );
 }
 
 // Should not: detach the shared scope while a mesh binding is present —

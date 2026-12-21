@@ -216,9 +216,7 @@ pub async fn finalize_resource(
             // under the row's ext and clear the stamp — this new referent is
             // undecided and publish needs the bytes.
             let path = place_blob(paths, &finished, &blob.ext)?;
-            store
-                .clear_blob_eviction(library, &finished.hash)
-                .await?;
+            store.clear_blob_eviction(library, &finished.hash).await?;
             (path, false)
         }
         None => (place_blob(paths, &finished, ext)?, false),

@@ -41,12 +41,12 @@ use tokio::task::JoinSet;
 
 use chrono::Utc;
 
+use crate::descriptor::DescriptorCapsule;
 use crate::error::Result;
 use crate::ids::{ContentHash, PhotoId};
 use crate::model::{LibraryConfig, PhotoRecord, ResourceType};
 use crate::paths::SpoolPaths;
 use crate::scheduler::BackoffConfig;
-use crate::descriptor::DescriptorCapsule;
 use crate::sidecar::Sidecar;
 use crate::store::StateStore;
 
@@ -222,7 +222,8 @@ pub struct EditItem {
 /// RFC-011 mapping) lives out-of-crate.
 #[async_trait::async_trait]
 pub trait Publisher: Send + Sync + 'static {
-    async fn publish(&self, item: PublishItem) -> std::result::Result<PublishOutcome, PublishError>;
+    async fn publish(&self, item: PublishItem)
+    -> std::result::Result<PublishOutcome, PublishError>;
 
     /// Tell the mesh a published photo's bytes or metadata changed.
     ///
@@ -362,11 +363,16 @@ pub async fn claim_publishable(
     skip: &HashSet<PhotoId>,
 ) -> Result<Vec<PhotoRecord>> {
     Ok(
-        crate::store::photos::publishable_photos(store.pool(), Utc::now(), cfg.retry_cap, cfg.batch)
-            .await?
-            .into_iter()
-            .filter(|p| !skip.contains(&p.photo_id))
-            .collect(),
+        crate::store::photos::publishable_photos(
+            store.pool(),
+            Utc::now(),
+            cfg.retry_cap,
+            cfg.batch,
+        )
+        .await?
+        .into_iter()
+        .filter(|p| !skip.contains(&p.photo_id))
+        .collect(),
     )
 }
 
@@ -470,15 +476,17 @@ pub async fn run_publish_pass(
     // here; assemble_item re-reads the library fresh and skips it before
     // anything is published (claim-vs-pass race window only).
     let mut partitions: Vec<(Option<String>, ScopeWork)> = Vec::new();
-    let slot = |scope: Option<String>, partitions: &mut Vec<(Option<String>, ScopeWork)>| {
-        match partitions.iter().position(|(s, _)| *s == scope) {
+    let slot =
+        |scope: Option<String>, partitions: &mut Vec<(Option<String>, ScopeWork)>| match partitions
+            .iter()
+            .position(|(s, _)| *s == scope)
+        {
             Some(i) => i,
             None => {
                 partitions.push((scope, ScopeWork::default()));
                 partitions.len() - 1
             }
-        }
-    };
+        };
     for photo in claimed {
         let i = slot(scope_of(&photo), &mut partitions);
         partitions[i].1.publish.push(photo);
@@ -502,9 +510,17 @@ pub async fn run_publish_pass(
     partitions.sort_by(|(a, _), (b, _)| a.cmp(b)); // None (personal) first
 
     for (scope, work) in partitions {
-        let control =
-            run_scope_pass(store, spool, publisher, cfg, scope.as_deref(), work, state, &mut report)
-                .await?;
+        let control = run_scope_pass(
+            store,
+            spool,
+            publisher,
+            cfg,
+            scope.as_deref(),
+            work,
+            state,
+            &mut report,
+        )
+        .await?;
         if control == ScopeControl::ParkAll {
             break;
         }
@@ -513,8 +529,7 @@ pub async fn run_publish_pass(
     // Spool eviction rides the end of every pass so decided bytes leave
     // local disk with minimal residence; the cleanup tick sweeps whatever a
     // crash window strands.
-    report.evicted_blobs =
-        crate::cleanup::evict_published_blobs(store, spool, EVICT_BATCH).await?;
+    report.evicted_blobs = crate::cleanup::evict_published_blobs(store, spool, EVICT_BATCH).await?;
 
     // The pass's timing line: what `status` rebuilds its window from.
     if let Some(pass) = report.pass_log() {
@@ -660,10 +675,8 @@ async fn run_scope_pass(
     if resolved.responsibility != Responsibility::Holder {
         // Every mutation this scope would make is gated the same way —
         // publishes, tombstones in both directions, and edits alike.
-        let held_back = !remaining.is_empty()
-            || !restore.is_empty()
-            || !edit.is_empty()
-            || !delete.is_empty();
+        let held_back =
+            !remaining.is_empty() || !restore.is_empty() || !edit.is_empty() || !delete.is_empty();
         if held_back {
             if state.not_responsible.insert(scope_key) {
                 let status = match resolved.responsibility {

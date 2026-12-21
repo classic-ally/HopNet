@@ -81,9 +81,7 @@ async fn materialize_all(
             .await
             .unwrap();
     }
-    store.persist_descriptor(photo_id, desc)
-        .await
-        .unwrap();
+    store.persist_descriptor(photo_id, desc).await.unwrap();
 }
 
 // Impact: the library table is the operator's first answer to "is the
@@ -111,9 +109,7 @@ async fn library_stats_reflect_mixed_population() {
         .build();
     let doomed_id = seed_one(&store, &doomed).await;
     materialize_all(&store, &data_dir, &doomed, &doomed_id).await;
-    apply_removal(&store, "local-doomed")
-        .await
-        .unwrap();
+    apply_removal(&store, "local-doomed").await.unwrap();
 
     let pending = AssetDescriptorBuilder::simple_image()
         .with_cloud_id("cloud-pending")
@@ -225,9 +221,7 @@ async fn photo_view_resolves_both_keys_with_paths() {
     let id = seed_one(&store, &desc).await;
     materialize_all(&store, &data_dir, &desc, &id).await;
     // Tombstone to generate a photo-scoped log event.
-    apply_removal(&store, "local-live")
-        .await
-        .unwrap();
+    apply_removal(&store, "local-live").await.unwrap();
 
     for key in [id.as_str(), "cloud-live"] {
         let view = photo_status(&store, &data_dir.spool(), key)

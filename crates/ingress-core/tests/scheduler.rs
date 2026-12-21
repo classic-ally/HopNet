@@ -951,7 +951,8 @@ async fn thumbnails_drain_last_and_flow_the_write_path() {
     let desc = AssetDescriptorBuilder::live_photo()
         .with_thumbnails()
         .build();
-    rig.fetcher.add_asset(&desc, b"original-bytes", Some(b"paired-bytes"));
+    rig.fetcher
+        .add_asset(&desc, b"original-bytes", Some(b"paired-bytes"));
     {
         let mut bytes = rig.fetcher.bytes.lock().unwrap();
         bytes.insert((desc.local_id.clone(), 1005), b"small-jpeg".to_vec());
@@ -967,7 +968,11 @@ async fn thumbnails_drain_last_and_flow_the_write_path() {
     assert_eq!(report.resources_written, 4);
 
     let order = rig.fetcher.fetch_order.lock().unwrap().clone();
-    assert_eq!(order, vec![1, 9, 1005, 1006], "original first, thumbnails last");
+    assert_eq!(
+        order,
+        vec![1, 9, 1005, 1006],
+        "original first, thumbnails last"
+    );
 
     let photo_id = rig
         .store
@@ -990,7 +995,9 @@ async fn thumbnails_drain_last_and_flow_the_write_path() {
     }
 
     let photo = rig.store.photo(&photo_id).await.unwrap().unwrap();
-    let capsule_json = photo.descriptor_json.expect("capsule persisted at completion");
+    let capsule_json = photo
+        .descriptor_json
+        .expect("capsule persisted at completion");
     let capsule: ingress_core::descriptor::DescriptorCapsule =
         serde_json::from_str(&capsule_json).unwrap();
     let library = rig
@@ -1010,7 +1017,11 @@ async fn thumbnails_drain_last_and_flow_the_write_path() {
         &rows,
     )
     .unwrap();
-    let names: Vec<&str> = doc.resources.iter().map(|r| r.resource_type.as_str()).collect();
+    let names: Vec<&str> = doc
+        .resources
+        .iter()
+        .map(|r| r.resource_type.as_str())
+        .collect();
     assert!(names.contains(&"thumbnail_small") && names.contains(&"thumbnail_medium"));
 }
 
@@ -1025,7 +1036,9 @@ async fn missing_sentinels_burn_only_thumbnail_retries() {
     let rig = rig().await;
     // Seeded WITH thumbnails (rows exist), but the fetcher's descriptor —
     // what drain re-enumerates — lacks the sentinels.
-    let seeded = AssetDescriptorBuilder::simple_image().with_thumbnails().build();
+    let seeded = AssetDescriptorBuilder::simple_image()
+        .with_thumbnails()
+        .build();
     let mut stale = seeded.clone();
     stale.resources.retain(|r| r.ph_resource_type < 1000);
     rig.fetcher.add_asset(&stale, b"original-bytes", None);
@@ -1035,7 +1048,10 @@ async fn missing_sentinels_burn_only_thumbnail_retries() {
     }
 
     let report = scheduler(&rig).drain().await.unwrap();
-    assert_eq!(report.photos_completed, 0, "thumbnails gate materialization");
+    assert_eq!(
+        report.photos_completed, 0,
+        "thumbnails gate materialization"
+    );
 
     let photo_id = rig
         .store
@@ -1058,7 +1074,10 @@ async fn missing_sentinels_burn_only_thumbnail_retries() {
         assert!(row.written_at.is_none());
         assert_eq!(row.retry_count, rig.config.retry_cap, "burned to the cap");
         assert!(
-            row.last_error.as_deref().unwrap_or_default().contains("no longer enumerated"),
+            row.last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no longer enumerated"),
             "error: {:?}",
             row.last_error
         );

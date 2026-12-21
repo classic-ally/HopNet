@@ -7,7 +7,6 @@
 
 use std::fs;
 
-
 use chrono::{DateTime, Duration, Utc};
 
 use crate::error::Result;
@@ -250,12 +249,9 @@ async fn hard_delete_one(
     // the spool is process-global, so another library's row may still back
     // the same file.
     for (hash, ext) in &reap {
-        if !store.hash_is_live(hash).await?
-            && fs::remove_file(spool.blob_path(hash, ext)).is_ok()
-        {
+        if !store.hash_is_live(hash).await? && fs::remove_file(spool.blob_path(hash, ext)).is_ok() {
             report.blob_files_deleted += 1;
         }
     }
     Ok(())
 }
-

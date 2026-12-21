@@ -749,7 +749,10 @@ async fn stream_one_resource<F: ResourceFetcher>(
     }
 
     if outcome.photo_completed() {
-        shared.store.persist_descriptor(current_photo_id, desc).await?;
+        shared
+            .store
+            .persist_descriptor(current_photo_id, desc)
+            .await?;
     }
     Ok(TaskFlow::Continue)
 }

@@ -75,9 +75,7 @@ async fn materialize_all(
             .await
             .unwrap();
     }
-    store.persist_descriptor(photo_id, desc)
-        .await
-        .unwrap();
+    store.persist_descriptor(photo_id, desc).await.unwrap();
 }
 
 // Impact: PhotoKit fires 2–4 near-identical events per action plus spontaneous
@@ -94,7 +92,9 @@ async fn unchanged_descriptor_classifies_noop() {
         .build();
     let id = seed_one(&store, &desc).await;
 
-    let (classification, outcome) = apply_change(&store, &data_dir.spool(), &desc).await.unwrap();
+    let (classification, outcome) = apply_change(&store, &data_dir.spool(), &desc)
+        .await
+        .unwrap();
     assert_eq!(classification, Classification::NoOp { photo_id: id });
     assert_eq!(outcome, Default::default());
 }
@@ -121,7 +121,9 @@ async fn newer_modification_date_is_metadata_only() {
     newer.asset_modified_at = Some(t2);
     newer.favorite = true;
 
-    let (classification, outcome) = apply_change(&store, &data_dir.spool(), &newer).await.unwrap();
+    let (classification, outcome) = apply_change(&store, &data_dir.spool(), &newer)
+        .await
+        .unwrap();
     assert!(matches!(classification, Classification::Known(_)));
     assert!(outcome.metadata_refreshed);
     assert_eq!(
@@ -136,7 +138,9 @@ async fn newer_modification_date_is_metadata_only() {
     assert!(capsule.favorite, "capsule reflects the refreshed metadata");
 
     // Third delivery of the same state: back to NoOp.
-    let (again, _) = apply_change(&store, &data_dir.spool(), &newer).await.unwrap();
+    let (again, _) = apply_change(&store, &data_dir.spool(), &newer)
+        .await
+        .unwrap();
     assert_eq!(again, Classification::NoOp { photo_id: id });
 }
 
@@ -160,7 +164,9 @@ async fn first_edit_adds_pending_rows_and_clears_materialized() {
     edited.cloud_id = desc.cloud_id.clone();
     edited.local_id = desc.local_id.clone();
 
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &edited).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &edited)
+        .await
+        .unwrap();
     assert_eq!(
         outcome.resources_added, 3,
         "edited, adjustment_data, edited_paired_video"
@@ -211,7 +217,9 @@ async fn re_edit_reopens_on_filesize_mismatch_only() {
     // Equal sizes → metadata-only, nothing reopened.
     let mut same = desc.clone();
     same.asset_modified_at = Some(t1 + Duration::seconds(5));
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &same).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &same)
+        .await
+        .unwrap();
     assert_eq!(
         outcome.resources_reopened, 0,
         "equal fileSize is not a re-edit"
@@ -223,7 +231,9 @@ async fn re_edit_reopens_on_filesize_mismatch_only() {
     for r in &mut absent.resources {
         r.expected_size = None;
     }
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &absent).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &absent)
+        .await
+        .unwrap();
     assert_eq!(outcome.resources_reopened, 0);
 
     // fullSizePhoto (Edited) size differs → that row alone reopens.
@@ -234,7 +244,9 @@ async fn re_edit_reopens_on_filesize_mismatch_only() {
             r.expected_size = Some(3_333_333);
         }
     }
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &reedit).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &reedit)
+        .await
+        .unwrap();
     assert_eq!(outcome.resources_reopened, 1);
     let rows = store.resources_for_photo(&id).await.unwrap();
     let edited = rows
@@ -298,7 +310,9 @@ async fn revert_deletes_rows_and_reaps_blobs() {
     reverted.cloud_id = desc.cloud_id.clone();
     reverted.local_id = desc.local_id.clone();
 
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &reverted).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &reverted)
+        .await
+        .unwrap();
     assert_eq!(outcome.resources_removed, 3);
 
     let rows = store.resources_for_photo(&id).await.unwrap();
@@ -359,7 +373,9 @@ async fn original_never_removed_by_diff() {
         locally_available: Some(true),
     }];
 
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &hostile).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &hostile)
+        .await
+        .unwrap();
     assert_eq!(outcome.resources_removed, 0, "original-class rows survive");
     assert_eq!(outcome.resources_added, 1, "the adjustment row still mints");
 
@@ -398,9 +414,7 @@ async fn tombstoned_photo_redelivered_classifies_restore() {
     let id = seed_one(&store, &desc).await;
     materialize_all(&store, &data_dir, &desc, &id).await;
 
-    apply_removal(&store, &desc.local_id)
-        .await
-        .unwrap();
+    apply_removal(&store, &desc.local_id).await.unwrap();
     assert!(
         store
             .photo(&id)
@@ -411,7 +425,9 @@ async fn tombstoned_photo_redelivered_classifies_restore() {
             .is_some()
     );
 
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &desc).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &desc)
+        .await
+        .unwrap();
     assert!(outcome.restored);
     assert!(
         store
@@ -497,7 +513,9 @@ async fn sentinel_descriptor_mints_thumbnails_and_stays_noop() {
     // materialize_all stamps every row with the ORIGINAL's expected size —
     // deliberately different from the thumbnail estimates (64/512 KiB).
     materialize_all(&store, &data_dir, &desc, &id).await;
-    let (classification, outcome) = apply_change(&store, &data_dir.spool(), &desc).await.unwrap();
+    let (classification, outcome) = apply_change(&store, &data_dir.spool(), &desc)
+        .await
+        .unwrap();
     assert_eq!(classification, Classification::NoOp { photo_id: id });
     assert_eq!(outcome, Default::default());
 }
@@ -512,7 +530,9 @@ async fn sentinel_descriptor_heals_missing_thumbnails() {
     let (store, ..) = store_with_roots().await;
     let data_dir = DataDir::new(tmp.path().join("data"));
     let t1 = Utc::now();
-    let bare = AssetDescriptorBuilder::simple_image().modified_at(t1).build();
+    let bare = AssetDescriptorBuilder::simple_image()
+        .modified_at(t1)
+        .build();
     let id = seed_one(&store, &bare).await;
     materialize_all(&store, &data_dir, &bare, &id).await;
 
@@ -522,8 +542,13 @@ async fn sentinel_descriptor_heals_missing_thumbnails() {
         .build()
         .resources;
 
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &with_thumbs).await.unwrap();
-    assert_eq!(outcome.resources_added, 2, "thumbnail_small + thumbnail_medium");
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &with_thumbs)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.resources_added, 2,
+        "thumbnail_small + thumbnail_medium"
+    );
     let photo = store.photo(&id).await.unwrap().unwrap();
     assert!(photo.materialized_at.is_none(), "re-entered the work queue");
 }
@@ -557,7 +582,9 @@ async fn edit_set_changes_reopen_written_thumbnails() {
             r.expected_size = Some(r.expected_size.unwrap() + 1);
         }
     }
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &reedit).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &reedit)
+        .await
+        .unwrap();
     assert_eq!(
         outcome.resources_reopened, 3,
         "edited + thumbnail_small + thumbnail_medium"
@@ -581,7 +608,9 @@ async fn edit_set_changes_reopen_written_thumbnails() {
     let mut meta_only = desc2.clone();
     meta_only.asset_modified_at = Some(t1 + Duration::seconds(5));
     meta_only.favorite = true;
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &meta_only).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &meta_only)
+        .await
+        .unwrap();
     assert_eq!(outcome.resources_reopened, 0, "metadata-only never reopens");
 
     // -- first edit: Edited appears in add_resources
@@ -597,18 +626,28 @@ async fn edit_set_changes_reopen_written_thumbnails() {
     materialize_all(&store, &data_dir, &base, &id3).await;
     first_edit.cloud_id = base.cloud_id.clone();
     first_edit.local_id = base.local_id.clone();
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &first_edit).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &first_edit)
+        .await
+        .unwrap();
     assert_eq!(outcome.resources_added, 3, "edited set added");
-    assert_eq!(outcome.resources_reopened, 2, "thumbnails refresh on first edit");
+    assert_eq!(
+        outcome.resources_reopened, 2,
+        "thumbnails refresh on first edit"
+    );
 
     // -- revert: Edited disappears
     let mut revert = base.clone();
     revert.asset_modified_at = Some(t1 + Duration::seconds(20));
     // Re-materialize the first-edit state so revert acts on written rows.
     materialize_all(&store, &data_dir, &first_edit, &id3).await;
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &revert).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &revert)
+        .await
+        .unwrap();
     assert!(outcome.resources_removed >= 1, "edited rows removed");
-    assert_eq!(outcome.resources_reopened, 2, "thumbnails refresh on revert");
+    assert_eq!(
+        outcome.resources_reopened, 2,
+        "thumbnails refresh on revert"
+    );
 }
 
 // Impact: the backfill migration deliberately skips tombstoned photos — the
@@ -622,7 +661,9 @@ async fn restored_photo_regains_thumbnails() {
     let data_dir = DataDir::new(tmp.path().join("data"));
     let t1 = Utc::now();
     // Pre-thumbnail archive shape: no sentinel resources.
-    let bare = AssetDescriptorBuilder::simple_image().modified_at(t1).build();
+    let bare = AssetDescriptorBuilder::simple_image()
+        .modified_at(t1)
+        .build();
     let id = seed_one(&store, &bare).await;
     materialize_all(&store, &data_dir, &bare, &id).await;
     apply_removal(&store, &bare.local_id).await.unwrap();
@@ -632,7 +673,9 @@ async fn restored_photo_regains_thumbnails() {
         .with_thumbnails()
         .build()
         .resources;
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &restored).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &restored)
+        .await
+        .unwrap();
     assert!(outcome.restored);
     assert_eq!(outcome.resources_added, 2);
     let photo = store.photo(&id).await.unwrap().unwrap();
@@ -674,7 +717,9 @@ async fn revert_soft_removes_only_what_the_mesh_holds() {
     revert.cloud_id = edited.cloud_id.clone();
     revert.local_id = edited.local_id.clone();
     revert.asset_modified_at = Some(t1 + Duration::seconds(20));
-    let (_, outcome) = apply_change(&store, &data_dir.spool(), &revert).await.unwrap();
+    let (_, outcome) = apply_change(&store, &data_dir.spool(), &revert)
+        .await
+        .unwrap();
     assert!(outcome.resources_removed >= 1, "edited row removed");
 
     let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(

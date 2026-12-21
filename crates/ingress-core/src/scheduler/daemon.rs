@@ -283,8 +283,7 @@ impl<F: ResourceFetcher> Scheduler<F> {
                             let state_slot = publish_state.clone();
                             let streak = parked_streak.clone();
                             publish_task = Some(tokio::spawn(async move {
-                                let mut state =
-                                    state_slot.lock().expect("publish state").clone();
+                                let mut state = state_slot.lock().expect("publish state").clone();
                                 let result = crate::publish::run_publish_pass(
                                     &shared.store,
                                     &shared.data_dir.spool(),
@@ -322,8 +321,7 @@ impl<F: ResourceFetcher> Scheduler<F> {
                                             .await;
                                     }
                                 }
-                                let mut inflight =
-                                    shared.inflight.lock().expect("inflight mutex");
+                                let mut inflight = shared.inflight.lock().expect("inflight mutex");
                                 for id in &ids {
                                     inflight.remove(id);
                                 }
@@ -676,6 +674,9 @@ mod tests {
         assert_eq!(parked_interval(base, 4), Duration::from_secs(240));
         assert_eq!(parked_interval(base, 6), PARKED_INTERVAL_CAP);
         assert_eq!(parked_interval(base, 40), PARKED_INTERVAL_CAP);
-        assert_eq!(parked_interval(Duration::from_secs(3600), 3), PARKED_INTERVAL_CAP);
+        assert_eq!(
+            parked_interval(Duration::from_secs(3600), 3),
+            PARKED_INTERVAL_CAP
+        );
     }
 }

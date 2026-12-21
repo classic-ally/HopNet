@@ -1,10 +1,5 @@
 [workspace]
-members = [".", "common", "hopnet-comms", "hopnet-consensus", "hopnet-storage", "hopnet-projection", "hopnet-drive", "hopnet-mount", "hopnet-photos", "hopnet-photos-core", "hopnet-takeout"]
-# crates/ingress-core is deliberately NOT a member: its sqlx 0.9 dependency
-# (via optional sqlx-mysql) required sha2 ^0.11.0, which could not unify with
-# iroh 0.98's sha2 =0.11.0-rc.5 pin. iroh 1.7 dropped that pin, so it can
-# rejoin; until then it is a standalone workspace with its own lockfile.
-exclude = ["crates/ingress-core", "crates/ingress-ffi"]
+members = [".", "common", "hopnet-comms", "hopnet-consensus", "hopnet-storage", "hopnet-projection", "hopnet-drive", "hopnet-mount", "hopnet-photos", "hopnet-photos-core", "hopnet-takeout", "crates/ingress-cli", "crates/ingress-core", "crates/ingress-ffi", "crates/ingress-publisher"]
 
 [workspace.package]
 # CalVer YYYY.M.N (RFC-019 S3): year.month.counter-within-month. This is

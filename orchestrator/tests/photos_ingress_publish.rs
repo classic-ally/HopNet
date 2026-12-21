@@ -17,7 +17,7 @@ const COUNT: u32 = 6;
 /// parity, byte-identical content on every node, and the confirm-then-retry
 /// idempotency contract against live consensus.
 ///
-/// The driver is invoked via `cargo run` against the crates/ workspace —
+/// The driver is invoked via `cargo run` against ingress-publisher —
 /// pre-build it (`cargo build --manifest-path crates/ingress-publisher/Cargo.toml
 /// --features e2e-bin`) to keep first-run compile time out of the scenario.
 pub struct PhotosIngressPublish;

@@ -85,11 +85,7 @@ fn rig() -> Rig {
         });
     }
     let session = IngressSession::new(data_dir.path().to_string_lossy().into_owned()).unwrap();
-    Rig {
-        session,
-        data_dir,
-
-    }
+    Rig { session, data_dir }
 }
 
 // Impact: this is the exact call sequence the Swift slice performs; if it
@@ -376,12 +372,13 @@ fn sqlite_scalar(data_dir: &std::path::Path, sql: &str) -> String {
 fn ensure_personal_library_creates_when_absent() {
     let data_dir = tempfile::tempdir().unwrap();
     let session = IngressSession::new(data_dir.path().to_string_lossy().into_owned()).unwrap();
-    let outcome = session
-        .ensure_personal_library()
-        .unwrap();
+    let outcome = session.ensure_personal_library().unwrap();
     match outcome {
         FfiEnsureLibraryOutcome::Created { library_id, .. } => {
-            assert!(library_id.contains('_'), "generated two-word id: {library_id}");
+            assert!(
+                library_id.contains('_'),
+                "generated two-word id: {library_id}"
+            );
         }
         other => panic!("expected Created, got {other:?}"),
     }
@@ -423,9 +420,7 @@ fn ensure_personal_library_refuses_live_run_lock() {
     )
     .unwrap();
     assert!(matches!(
-        session
-            .ensure_personal_library()
-            .unwrap_err(),
+        session.ensure_personal_library().unwrap_err(),
         FfiError::Invariant { .. }
     ));
 }

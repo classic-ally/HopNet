@@ -235,13 +235,11 @@ impl StateStore {
         library_id: &LibraryId,
         hash: &ContentHash,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE blobs SET evicted_at = NULL WHERE library_id = ? AND content_hash = ?",
-        )
-        .bind(library_id)
-        .bind(hash)
-        .execute(self.pool())
-        .await?;
+        sqlx::query("UPDATE blobs SET evicted_at = NULL WHERE library_id = ? AND content_hash = ?")
+            .bind(library_id)
+            .bind(hash)
+            .execute(self.pool())
+            .await?;
         Ok(())
     }
 

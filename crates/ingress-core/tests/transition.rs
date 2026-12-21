@@ -134,7 +134,14 @@ async fn hard_move_merges_into_existing_dst_row() {
         .modified_at(Utc::now())
         .build();
     let shared_photo = seed_one(&store, &shared_desc).await;
-    write_resource(&store, &data_dir, &shared_photo, ResourceType::Original, bytes).await;
+    write_resource(
+        &store,
+        &data_dir,
+        &shared_photo,
+        ResourceType::Original,
+        bytes,
+    )
+    .await;
 
     let desc = AssetDescriptorBuilder::simple_image()
         .modified_at(Utc::now())

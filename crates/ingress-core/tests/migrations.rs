@@ -118,7 +118,9 @@ async fn edit_markers_backfill_only_published_photos() {
         let start = SQL
             .find("UPDATE photos SET published_asset_modified_at")
             .expect("backfill present");
-        let end = SQL.find("-- Resource-side half").expect("backfill delimited");
+        let end = SQL
+            .find("-- Resource-side half")
+            .expect("backfill delimited");
         for _ in 0..2 {
             sqlx::raw_sql(&SQL[start..end])
                 .execute(store.raw_pool())
@@ -239,7 +241,11 @@ async fn thumbnail_backfill_requeues_materialized_photos() {
              materialized_at, published_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
-        .bind(if id == "unmapped" { None } else { Some("personal") })
+        .bind(if id == "unmapped" {
+            None
+        } else {
+            Some("personal")
+        })
         .bind(&cloud)
         .bind(if id == "recovered" { None } else { Some(local) })
         .bind(now)

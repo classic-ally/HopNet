@@ -20,7 +20,7 @@ const COUNT: u32 = 4;
 /// real seam — `build_photo_delete` → bincode → the node's per-scope
 /// device-tx gate → `PhotoDeleteHandler` → sidecar convergence on peers.
 ///
-/// The driver is invoked via `cargo run` against the crates/ workspace —
+/// The driver is invoked via `cargo run` against ingress-publisher —
 /// pre-build it (`cargo build --manifest-path crates/ingress-publisher/Cargo.toml
 /// --features e2e-bin`) to keep first-run compile time out of the scenario.
 pub struct PhotosIngressTombstone;

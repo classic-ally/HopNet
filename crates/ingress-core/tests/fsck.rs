@@ -98,7 +98,6 @@ async fn clean_tree_is_clean_and_logs_nothing() {
     let id = seed_one(&store, &desc).await;
     materialize_all(&data_dir, &store, &desc, &id).await;
 
-
     let report = fsck(&store, &data_dir, false).await;
     assert!(report.is_clean(), "{report:?}");
 
@@ -189,8 +188,9 @@ async fn missing_blob_is_loud_and_survives_repair() {
         .await
         .unwrap()
         .unwrap();
-    let path =
-        data_dir.spool().blob_path(row.content_hash.as_ref().unwrap(), "bin");
+    let path = data_dir
+        .spool()
+        .blob_path(row.content_hash.as_ref().unwrap(), "bin");
     std::fs::remove_file(&path).unwrap();
 
     for repair in [false, true] {
@@ -224,9 +224,7 @@ async fn orphans_deleted_only_under_repair() {
     let _config = store.library(&lib).await.unwrap().unwrap();
     let orphan = plant_orphan(&data_dir.spool());
     // An in-flight temp that must never be flagged or deleted.
-    let partial = data_dir.spool()
-        .partial_dir()
-        .join("probe-test");
+    let partial = data_dir.spool().partial_dir().join("probe-test");
     std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
     std::fs::write(&partial, b"inflight").unwrap();
 
@@ -365,5 +363,9 @@ async fn evicted_blob_is_not_byte_loss() {
     std::fs::write(&path, b"lingering").unwrap();
     let report = fsck(&store, &data_dir, false).await;
     assert!(report.missing_blobs.is_empty());
-    assert_eq!(report.orphan_blobs.len(), 1, "lingering file is orphan-class");
+    assert_eq!(
+        report.orphan_blobs.len(),
+        1,
+        "lingering file is orphan-class"
+    );
 }

@@ -11,6 +11,7 @@ use std::time::Duration;
 use chrono::Utc;
 use ingress_core::descriptor::AssetDescriptor;
 use ingress_core::fixtures::AssetDescriptorBuilder;
+use ingress_core::ids::ContentHash;
 use ingress_core::paths::DataDir;
 use ingress_core::publish::{
     EditItem, PassWork, PublishConfig, PublishError, PublishItem, PublishOutcome, PublishState,
@@ -21,7 +22,6 @@ use ingress_core::scheduler::{
     BackoffConfig, CancelToken, FetchFailure, FetchRequest, FreeSpaceProbe, ResourceFetcher,
     Scheduler, SchedulerConfig, StreamSink,
 };
-use ingress_core::ids::ContentHash;
 use ingress_core::store::SpoolStuck;
 use ingress_core::{PhotoId, SeedOutcome, StateStore, seed_descriptor};
 
@@ -189,7 +189,10 @@ impl Publisher for FakePublisher {
             .lock()
             .unwrap()
             .push(item.cloud_fingerprint.clone());
-        self.seen_sidecars.lock().unwrap().push(item.sidecar.clone());
+        self.seen_sidecars
+            .lock()
+            .unwrap()
+            .push(item.sidecar.clone());
         // Stands in for the real publisher's per-step recording.
         ingress_core::timing::record(
             ingress_core::timing::PublishStep::Upload,
@@ -212,7 +215,12 @@ impl Publisher for FakePublisher {
             .lock()
             .unwrap()
             .push((library_id.map(str::to_string), cloud_ids.to_vec()));
-        match self.resolve_results.lock().unwrap().get(&library_id.map(str::to_string)) {
+        match self
+            .resolve_results
+            .lock()
+            .unwrap()
+            .get(&library_id.map(str::to_string))
+        {
             Some(result) => result.clone(),
             None => match &*self.resolve_result.lock().unwrap() {
                 Some(result) => result.clone(),
@@ -332,12 +340,23 @@ async fn set_mesh_binding(rig: &Rig, mesh_library_id: Option<&str>) {
 /// Seed + drain one image asset to full materialization (blob + sidecar on
 /// disk, exactly as production leaves them), returning its photo id.
 async fn materialize(rig: &Rig, local_id: &str, bytes: &[u8]) -> PhotoId {
-    materialize_scoped(rig, local_id, bytes, ingress_core::descriptor::LibraryScope::Personal)
-        .await
+    materialize_scoped(
+        rig,
+        local_id,
+        bytes,
+        ingress_core::descriptor::LibraryScope::Personal,
+    )
+    .await
 }
 
 async fn materialize_shared(rig: &Rig, local_id: &str, bytes: &[u8]) -> PhotoId {
-    materialize_scoped(rig, local_id, bytes, ingress_core::descriptor::LibraryScope::Shared).await
+    materialize_scoped(
+        rig,
+        local_id,
+        bytes,
+        ingress_core::descriptor::LibraryScope::Shared,
+    )
+    .await
 }
 
 async fn materialize_scoped(
@@ -391,11 +410,16 @@ async fn photo(rig: &Rig, id: &PhotoId) -> ingress_core::PhotoRecord {
         .unwrap()
 }
 
-async fn pass(rig: &Rig, publisher: &Arc<FakePublisher>, state: &mut PublishState) -> ingress_core::publish::PublishReport {
+async fn pass(
+    rig: &Rig,
+    publisher: &Arc<FakePublisher>,
+    state: &mut PublishState,
+) -> ingress_core::publish::PublishReport {
     let claimed = claim(rig).await;
-    let propagatable = claim_tombstone_propagatable(&rig.store, &rig.config.publish, &HashSet::new())
-        .await
-        .unwrap();
+    let propagatable =
+        claim_tombstone_propagatable(&rig.store, &rig.config.publish, &HashSet::new())
+            .await
+            .unwrap();
     let editable = claim_editable(&rig.store, &rig.config.publish, &HashSet::new())
         .await
         .unwrap();
@@ -412,8 +436,8 @@ async fn pass(rig: &Rig, publisher: &Arc<FakePublisher>, state: &mut PublishStat
         },
         state,
     )
-        .await
-        .unwrap()
+    .await
+    .unwrap()
 }
 
 // ------------------------------------------------------------------- tests
@@ -453,7 +477,10 @@ async fn claims_only_publishable_photos() {
 
     let claimed = claim(&rig).await;
     assert_eq!(
-        claimed.iter().map(|p| p.photo_id.clone()).collect::<Vec<_>>(),
+        claimed
+            .iter()
+            .map(|p| p.photo_id.clone())
+            .collect::<Vec<_>>(),
         vec![eligible]
     );
 }
@@ -577,13 +604,23 @@ async fn unreachable_node_parks_without_consuming_attempts() {
     // Second parked pass: still unreachable, edge already logged.
     let report = pass(&rig, &publisher, &mut state).await;
     assert!(report.parked);
-    assert_eq!(rig.store.log_events("node_unreachable").await.unwrap().len(), 1);
+    assert_eq!(
+        rig.store
+            .log_events("node_unreachable")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Node comes back: photos publish and the recovery edge logs once.
     let publisher = FakePublisher::ok();
     let report = pass(&rig, &publisher, &mut state).await;
     assert_eq!(report.published, 2);
-    assert_eq!(rig.store.log_events("node_regained").await.unwrap().len(), 1);
+    assert_eq!(
+        rig.store.log_events("node_regained").await.unwrap().len(),
+        1
+    );
 }
 
 // Should: back off transient failures per attempt and stop claiming a photo
@@ -609,7 +646,10 @@ async fn transient_failures_back_off_to_the_cap() {
     assert_eq!(row.publish_last_error.as_deref(), Some("flaky"));
 
     assert!(claim(&rig).await.is_empty());
-    assert_eq!(rig.store.log_events("publish_gave_up").await.unwrap().len(), 1);
+    assert_eq!(
+        rig.store.log_events("publish_gave_up").await.unwrap().len(),
+        1
+    );
 }
 
 // Should: treat a rejection as terminal immediately — attempts jump to the
@@ -629,7 +669,14 @@ async fn rejection_gives_up_immediately() {
     let row = photo(&rig, &id).await;
     assert_eq!(row.publish_attempts, rig.config.publish.retry_cap);
     assert!(claim(&rig).await.is_empty());
-    assert_eq!(rig.store.log_events("publish_rejected").await.unwrap().len(), 1);
+    assert_eq!(
+        rig.store
+            .log_events("publish_rejected")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 // Should: skip a claimed photo whose publish-metadata capsule is absent
@@ -705,14 +752,12 @@ async fn republished_reedit_is_not_reclaimed() {
     assert_eq!(pass(&rig, &publisher, &mut state).await.published, 1);
 
     // Simulate a re-edit completing: re-materialized.
-    sqlx::query(
-        "UPDATE photos SET materialized_at = ? WHERE photo_id = ?",
-    )
-    .bind(Utc::now())
-    .bind(&id)
-    .execute(rig.store.raw_pool())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE photos SET materialized_at = ? WHERE photo_id = ?")
+        .bind(Utc::now())
+        .bind(&id)
+        .execute(rig.store.raw_pool())
+        .await
+        .unwrap();
 
     assert!(claim(&rig).await.is_empty());
 }
@@ -813,13 +858,20 @@ async fn resolve_hit_adopts_without_publishing() {
 
     assert_eq!(report.adopted, 1);
     assert_eq!(report.published, 0);
-    assert_eq!(publisher.calls.load(Ordering::Relaxed), 0, "nothing uploads");
+    assert_eq!(
+        publisher.calls.load(Ordering::Relaxed),
+        0,
+        "nothing uploads"
+    );
     let row = photo(&rig, &id).await;
     assert!(row.published_at.is_some());
     assert_eq!(row.consensus_photo_id.as_deref(), Some(remote));
     assert_eq!(row.publish_attempts, 0);
     assert!(claim(&rig).await.is_empty());
-    assert_eq!(rig.store.log_events("publish_adopted").await.unwrap().len(), 1);
+    assert_eq!(
+        rig.store.log_events("publish_adopted").await.unwrap().len(),
+        1
+    );
 }
 
 // Should: count a resolve hit on the photo's OWN id as already-published
@@ -862,7 +914,10 @@ async fn non_holder_parks_remaining_without_attempts() {
 
     let report = pass(&rig, &publisher, &mut state).await;
     assert!(report.parked_responsibility);
-    assert!(!report.parked, "responsibility park is distinct from unreachable park");
+    assert!(
+        !report.parked,
+        "responsibility park is distinct from unreachable park"
+    );
     assert_eq!(publisher.calls.load(Ordering::Relaxed), 0);
     let row = photo(&rig, &a).await;
     assert_eq!(row.publish_attempts, 0);
@@ -872,7 +927,11 @@ async fn non_holder_parks_remaining_without_attempts() {
     let report = pass(&rig, &publisher, &mut state).await;
     assert!(report.parked_responsibility);
     assert_eq!(
-        rig.store.log_events("publish_not_responsible").await.unwrap().len(),
+        rig.store
+            .log_events("publish_not_responsible")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
@@ -882,7 +941,11 @@ async fn non_holder_parks_remaining_without_attempts() {
     assert_eq!(report.published, 1);
     assert!(!report.parked_responsibility);
     assert_eq!(
-        rig.store.log_events("responsibility_regained").await.unwrap().len(),
+        rig.store
+            .log_events("responsibility_regained")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -970,7 +1033,14 @@ async fn resolve_unreachable_parks_the_pass() {
     assert_eq!(photo(&rig, &id).await.publish_attempts, 0);
     let report = pass(&rig, &publisher, &mut state).await;
     assert!(report.parked);
-    assert_eq!(rig.store.log_events("node_unreachable").await.unwrap().len(), 1);
+    assert_eq!(
+        rig.store
+            .log_events("node_unreachable")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 // Should: burn one attempt per claimed photo when resolve fails
@@ -992,7 +1062,12 @@ async fn resolve_failure_burns_one_attempt_per_photo() {
     for id in [&a, &b] {
         let row = photo(&rig, id).await;
         assert_eq!(row.publish_attempts, 1);
-        assert!(row.publish_last_error.as_deref().unwrap().contains("resolve"));
+        assert!(
+            row.publish_last_error
+                .as_deref()
+                .unwrap()
+                .contains("resolve")
+        );
     }
 }
 
@@ -1016,7 +1091,10 @@ async fn claim_requires_publish_target() {
 
     let claimed = claim(&rig).await;
     assert_eq!(
-        claimed.iter().map(|p| p.photo_id.clone()).collect::<Vec<_>>(),
+        claimed
+            .iter()
+            .map(|p| p.photo_id.clone())
+            .collect::<Vec<_>>(),
         vec![personal.clone()],
         "unbound shared photos must stay unclaimed"
     );
@@ -1049,7 +1127,10 @@ async fn pass_partitions_resolve_per_scope() {
     assert_eq!(seen[1].0.as_deref(), Some(MESH_LIB));
     let mut shared_ids = seen[1].1.clone();
     shared_ids.sort();
-    assert_eq!(shared_ids, vec!["cloud-s1".to_string(), "cloud-s2".to_string()]);
+    assert_eq!(
+        shared_ids,
+        vec!["cloud-s1".to_string(), "cloud-s2".to_string()]
+    );
 }
 
 // Impact: v1 parked the WHOLE batch on lost standing; per-scope parking is
@@ -1065,7 +1146,10 @@ async fn responsibility_parks_per_scope() {
     let shared = materialize_shared(&rig, "s", b"s-bytes").await;
 
     let publisher = FakePublisher::ok();
-    publisher.set_resolve_for(Some(MESH_LIB), Ok(outcome(Responsibility::Other, Vec::new())));
+    publisher.set_resolve_for(
+        Some(MESH_LIB),
+        Ok(outcome(Responsibility::Other, Vec::new())),
+    );
     let mut state = PublishState::default();
     let report = pass(&rig, &publisher, &mut state).await;
 
@@ -1098,8 +1182,14 @@ async fn adoption_precedes_scope_park() {
     let report = pass(&rig, &publisher, &mut state).await;
 
     assert_eq!(report.adopted, 1);
-    assert!(!report.parked_responsibility, "nothing left to park after adoption");
-    assert_eq!(photo(&rig, &shared).await.consensus_photo_id.as_deref(), Some("remote-id"));
+    assert!(
+        !report.parked_responsibility,
+        "nothing left to park after adoption"
+    );
+    assert_eq!(
+        photo(&rig, &shared).await.consensus_photo_id.as_deref(),
+        Some("remote-id")
+    );
 }
 
 // Impact: a kicked member's shared-scope resolve 403s forever — that
@@ -1117,7 +1207,9 @@ async fn resolve_failure_isolated_to_scope() {
     let publisher = FakePublisher::ok();
     publisher.set_resolve_for(
         Some(MESH_LIB),
-        Err(PublishError::Transient("http 403: library_not_member".into())),
+        Err(PublishError::Transient(
+            "http 403: library_not_member".into(),
+        )),
     );
     let mut state = PublishState::default();
     let report = pass(&rig, &publisher, &mut state).await;
@@ -1167,21 +1259,35 @@ async fn responsibility_edges_are_scoped() {
     materialize_shared(&rig, "s", b"s-bytes").await;
 
     let publisher = FakePublisher::ok();
-    publisher.set_resolve_for(Some(MESH_LIB), Ok(outcome(Responsibility::Other, Vec::new())));
+    publisher.set_resolve_for(
+        Some(MESH_LIB),
+        Ok(outcome(Responsibility::Other, Vec::new())),
+    );
     let mut state = PublishState::default();
     pass(&rig, &publisher, &mut state).await;
     pass(&rig, &publisher, &mut state).await;
 
-    let parked = rig.store.log_events("publish_not_responsible").await.unwrap();
+    let parked = rig
+        .store
+        .log_events("publish_not_responsible")
+        .await
+        .unwrap();
     assert_eq!(parked.len(), 1, "edge fires once while parked");
     assert!(
         parked[0].detail.as_deref().unwrap().contains(MESH_LIB),
         "park edge names the library"
     );
 
-    publisher.set_resolve_for(Some(MESH_LIB), Ok(outcome(Responsibility::Holder, Vec::new())));
+    publisher.set_resolve_for(
+        Some(MESH_LIB),
+        Ok(outcome(Responsibility::Holder, Vec::new())),
+    );
     pass(&rig, &publisher, &mut state).await;
-    let regained = rig.store.log_events("responsibility_regained").await.unwrap();
+    let regained = rig
+        .store
+        .log_events("responsibility_regained")
+        .await
+        .unwrap();
     assert_eq!(regained.len(), 1);
     assert!(regained[0].detail.as_deref().unwrap().contains(MESH_LIB));
 }
@@ -1220,7 +1326,12 @@ async fn assemble_skips_mesh_unbound() {
     assert_eq!(report.failed, 1);
     assert_eq!(publisher.calls.load(Ordering::Relaxed), 0);
     let row = photo(&rig, &shared).await;
-    assert!(row.publish_last_error.as_deref().unwrap().contains("not bound"));
+    assert!(
+        row.publish_last_error
+            .as_deref()
+            .unwrap()
+            .contains("not bound")
+    );
 }
 
 // ------------------------------------------------------------ spool eviction
@@ -1448,11 +1559,18 @@ async fn adopted_photo_propagates_under_the_consensus_id() {
     let publisher = FakePublisher::ok();
     publisher.set_resolve(Ok(outcome(
         Responsibility::Holder,
-        vec![entry("cloud-adopted", "bb".repeat(32).as_str(), Some(REMOTE))],
+        vec![entry(
+            "cloud-adopted",
+            "bb".repeat(32).as_str(),
+            Some(REMOTE),
+        )],
     )));
     let mut state = PublishState::default();
     pass(&rig, &publisher, &mut state).await;
-    assert_eq!(photo(&rig, &id).await.consensus_photo_id.as_deref(), Some(REMOTE));
+    assert_eq!(
+        photo(&rig, &id).await.consensus_photo_id.as_deref(),
+        Some(REMOTE)
+    );
 
     sqlx::query("UPDATE photos SET deleted_at = ? WHERE photo_id = ?")
         .bind(Utc::now())
@@ -1565,7 +1683,11 @@ async fn propagation_partitions_by_scope() {
     // Both scopes held: both tombstones travel, each under its own scope.
     let report = pass(&rig, &publisher, &mut state).await;
     assert_eq!(report.tombstones_propagated, 2);
-    let mut told: Vec<String> = publisher.propagated().into_iter().map(|(id, _)| id).collect();
+    let mut told: Vec<String> = publisher
+        .propagated()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     told.sort();
     let mut expected = vec![personal.to_string(), shared.to_string()];
     expected.sort();
@@ -1580,10 +1702,16 @@ async fn propagation_partitions_by_scope() {
             .unwrap();
     }
     publisher.propagate_seen.lock().unwrap().clear();
-    publisher.set_resolve_for(Some(MESH_LIB), Ok(outcome(Responsibility::Other, Vec::new())));
+    publisher.set_resolve_for(
+        Some(MESH_LIB),
+        Ok(outcome(Responsibility::Other, Vec::new())),
+    );
 
     let report = pass(&rig, &publisher, &mut state).await;
-    assert_eq!(report.tombstones_propagated, 1, "personal scope still moves");
+    assert_eq!(
+        report.tombstones_propagated, 1,
+        "personal scope still moves"
+    );
     assert!(report.parked_responsibility);
     assert_eq!(
         publisher.propagated(),
@@ -1723,7 +1851,11 @@ async fn adoption_stamps_the_edit_baseline() {
     let publisher = FakePublisher::ok();
     publisher.set_resolve(Ok(outcome(
         Responsibility::Holder,
-        vec![entry("cloud-adopted", "bb".repeat(32).as_str(), Some(REMOTE))],
+        vec![entry(
+            "cloud-adopted",
+            "bb".repeat(32).as_str(),
+            Some(REMOTE),
+        )],
     )));
     let mut state = PublishState::default();
     let report = pass(&rig, &publisher, &mut state).await;
@@ -1757,7 +1889,10 @@ async fn re_edit_propagates_once_and_converges() {
     assert_eq!(edits[0].resources[0].content_hash, new_hash);
     assert!(edits[0].removals.is_empty());
     assert!(!edits[0].metadata_changed, "only the bytes moved");
-    assert_eq!(resource_marker(&rig, &id, 0).await.as_ref(), Some(&new_hash));
+    assert_eq!(
+        resource_marker(&rig, &id, 0).await.as_ref(),
+        Some(&new_hash)
+    );
 
     let report = pass(&rig, &publisher, &mut state).await;
     assert_eq!(report.edits_propagated, 0);
@@ -1869,7 +2004,11 @@ async fn adopted_photo_edits_under_the_consensus_id() {
     let publisher = FakePublisher::ok();
     publisher.set_resolve(Ok(outcome(
         Responsibility::Holder,
-        vec![entry("cloud-adopted", "bb".repeat(32).as_str(), Some(REMOTE))],
+        vec![entry(
+            "cloud-adopted",
+            "bb".repeat(32).as_str(),
+            Some(REMOTE),
+        )],
     )));
     let mut state = PublishState::default();
     pass(&rig, &publisher, &mut state).await;
@@ -2006,7 +2145,10 @@ async fn edits_partition_by_scope() {
     re_edit(&rig, &shared, 0, b"s-bytes-v2-longer").await;
 
     publisher.set_resolve_for(None, Ok(outcome(Responsibility::Holder, Vec::new())));
-    publisher.set_resolve_for(Some(MESH_LIB), Ok(outcome(Responsibility::Other, Vec::new())));
+    publisher.set_resolve_for(
+        Some(MESH_LIB),
+        Ok(outcome(Responsibility::Other, Vec::new())),
+    );
     let report = pass(&rig, &publisher, &mut state).await;
 
     assert_eq!(report.edits_propagated, 1, "personal only");

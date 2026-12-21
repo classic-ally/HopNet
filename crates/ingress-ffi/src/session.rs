@@ -83,9 +83,10 @@ impl IngressSession {
     /// input at all.
     ///
     /// Deliberate partial reversal of the Phase-6 "libconfig is CLI-only"
-    /// rule: the root workspace cannot link ingress-core (sha2 workspace
-    /// split), so the daemon is the only process that can create the
-    /// library the enablement flow needs. Ensure-only — bind/rename/
+    /// rule: when this was built the root workspace could not link
+    /// ingress-core (the sha2 workspace split, gone since iroh 1.7), so the
+    /// daemon is the only process that creates the library the enablement
+    /// flow needs. Ensure-only — bind/rename/
     /// set-retention stay CLI-only. Called at daemon startup BEFORE
     /// `run_daemon` acquires the run lock (`add_library` takes it
     /// exclusively itself).
@@ -106,9 +107,9 @@ impl IngressSession {
             // Mirrors the ingress-cli `library add` default.
             retention_days: 30,
         };
-        let added = self
-            .runtime
-            .block_on(add_library(&self.inner.store, &self.inner.data_dir, &opts))?;
+        let added =
+            self.runtime
+                .block_on(add_library(&self.inner.store, &self.inner.data_dir, &opts))?;
         Ok(FfiEnsureLibraryOutcome::Created {
             library_id: added.config.library_id.to_string(),
         })
@@ -402,9 +403,9 @@ impl IngressSession {
                 })
                 .transpose()?,
         };
-        let verdict = self
-            .runtime
-            .block_on(ingress_core::scan::probe(&self.inner.store, &scan, &p))?;
+        let verdict =
+            self.runtime
+                .block_on(ingress_core::scan::probe(&self.inner.store, &scan, &p))?;
         Ok(match verdict {
             ingress_core::scan::ScanVerdict::Done => FfiScanVerdict::Done,
             ingress_core::scan::ScanVerdict::NeedsFull => FfiScanVerdict::NeedsFull,
@@ -536,11 +537,11 @@ impl IngressSession {
                 msg: format!("publisher init: {msg}"),
             })?;
             scheduler = match credentials_provider {
-                Some(provider) => scheduler.with_publisher(Arc::new(
-                    crate::refreshing::RefreshingPublisher::new(
+                Some(provider) => {
+                    scheduler.with_publisher(Arc::new(crate::refreshing::RefreshingPublisher::new(
                         publisher, built_from, provider, init,
-                    ),
-                )),
+                    )))
+                }
                 None => scheduler.with_publisher(Arc::new(publisher)),
             };
         }

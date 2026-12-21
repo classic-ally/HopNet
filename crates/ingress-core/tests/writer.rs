@@ -375,7 +375,11 @@ async fn completion_and_capsule_for_multi_resource_photo() {
         &resources,
     )
     .unwrap();
-    let types: Vec<&str> = doc.resources.iter().map(|r| r.resource_type.as_str()).collect();
+    let types: Vec<&str> = doc
+        .resources
+        .iter()
+        .map(|r| r.resource_type.as_str())
+        .collect();
     assert_eq!(types, vec!["original", "paired_video"]);
 }
 

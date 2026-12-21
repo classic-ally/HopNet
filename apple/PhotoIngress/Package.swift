@@ -30,7 +30,7 @@ let package = Package(
                 .linkedFramework("Photos"),
                 .unsafeFlags([
                     // Rust staticlib, built by scripts/macos/photo-ingress-build.sh
-                    "-L", "../../crates/target/release",
+                    "-L", "../../target/release",
                     "-lingress_ffi",
                     // Embed Info.plist so the bare CLI can request Photos access
                     "-Xlinker", "-sectcreate",

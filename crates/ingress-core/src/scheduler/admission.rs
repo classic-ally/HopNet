@@ -28,13 +28,10 @@ impl FreeSpaceProbe for StatvfsProbe {
             // an unmount rips the whole directory away. That is a
             // transport outage (pause class), not an invariant breach.
             return Err(match err.raw_os_error() {
-                Some(libc::ENOENT) | Some(libc::ENOTDIR) => IngressError::StorageUnavailable(
-                    format!("statvfs({}): {err}", path.display()),
-                ),
-                _ => IngressError::Invariant(format!(
-                    "statvfs({}) failed: {err}",
-                    path.display()
-                )),
+                Some(libc::ENOENT) | Some(libc::ENOTDIR) => {
+                    IngressError::StorageUnavailable(format!("statvfs({}): {err}", path.display()))
+                }
+                _ => IngressError::Invariant(format!("statvfs({}) failed: {err}", path.display())),
             });
         }
         Ok(stat.f_bavail as u64 * stat.f_frsize as u64)

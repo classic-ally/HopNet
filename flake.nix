@@ -110,12 +110,14 @@
 
             cargoExtraArgs = "--features skip-frontend --bin hopnet";
 
-            # iroh fork lives in [patch.crates-io]; crane reads outputHashes
-            # from the same place buildRustPackage does.
+            # iroh fork lives in [patch.crates-io]; crane keys outputHashes by
+            # the git source exactly as Cargo.lock records it. Same tree as
+            # the iroh-relay pin below.
             cargoVendorDir = craneLib.vendorCargoDeps {
               src = ./.;
               outputHashes = {
-                "iroh-0.96.1" = "sha256-DeIK89ULzQzK2Qvkje8oGxU9sN9sIN0GkCys9DXZtCg=";
+                "git+https://github.com/classic-ally/iroh?branch=auth-before-register-v1.7#2ff0e7e6334dab85f57a6168b60ca6490336ba72" =
+                  "sha256-J6iKabPJW8xz4ilk7RufiliTPqr9VPQ1KHpU5AbY/Io=";
               };
             };
 
@@ -195,123 +197,11 @@
             doCheck = false;
           };
 
-          # The photo-viewer SPA. Needs BOTH its own sources and HopNet's
-          # frontend/src/lib in the tree: the vite `$ui` alias resolves
-          # ../../../frontend/src/lib (zero-copy primitive reuse), so the
-          # source root spans the repo, and we build from the viewer subdir.
-          viewer-frontend = pkgs.stdenvNoCC.mkDerivation {
-            pname = "ingress-viewer-frontend";
-            version = "0.1.0";
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./frontend/src/lib
-                ./frontend/uno.config.ts
-                (pkgs.lib.fileset.difference
-                  ./crates/ingress-server/frontend
-                  (pkgs.lib.fileset.unions [
-                    (pkgs.lib.fileset.maybeMissing ./crates/ingress-server/frontend/node_modules)
-                    (pkgs.lib.fileset.maybeMissing ./crates/ingress-server/frontend/dist)
-                    (pkgs.lib.fileset.maybeMissing ./crates/ingress-server/frontend/storybook-static)
-                  ]))
-              ];
-            };
-            sourceRoot = "source/crates/ingress-server/frontend";
-
-            pnpmDeps = pkgs.fetchPnpmDeps rec {
-              pname = "ingress-viewer-frontend";
-              version = "0.1.0";
-              src = ./crates/ingress-server/frontend;
-              # pnpm >= 10.34 (nixpkgs 26.11) keeps its store index in SQLite;
-              # fetcherVersion 3's tarball normalization breaks it (offline
-              # install then fails ERR_PNPM_NO_OFFLINE_TARBALL) and 4 doesn't
-              # exist on older nixpkgs — so gate on the pnpm that will run.
-              fetcherVersion =
-                if builtins.compareVersions pkgs.pnpm_10.version "10.34" >= 0 then 4 else 3;
-              # fetcherVersion 3's tarball normalization is platform-independent
-              # (verified: aarch64-darwin and x86_64-linux produce the same
-              # hash under pnpm 10.30). Keyed on fetcherVersion because v4
-              # output differs. NOTE: as of nixpkgs e73de5b (26.11 unstable),
-              # pnpm 10.34 + fetcherVersion 4 offline install is broken
-              # (ERR_PNPM_NO_OFFLINE_TARBALL with a complete store) — build
-              # this package with a nixpkgs whose pnpm_10 is < 10.34.
-              hash =
-                {
-                  "3" = "sha256-1k12pSoM6rgaNXhl6rUT7X5h3oTNiQuqeFMZx6UdOZU=";
-                  # STALE: not recomputed after the fontsource dep change (needs
-                  # pnpm >= 10.34 to produce, and that path is broken per above).
-                  "4" = "sha256-rVTjvm5YduXQov0pB3biMh8plNtz7OylJ7rTg77CEug=";
-                }.${toString fetcherVersion} or pkgs.lib.fakeHash;
-            };
-
-            nativeBuildInputs = [ pkgs.nodejs pkgs.pnpm_10 pkgs.pnpmConfigHook ];
-
-            # pnpm 10.34+ re-verifies the minimumReleaseAge supply-chain
-            # policy at install time; offline (in the sandbox) there is no
-            # registry metadata, so verification rejects entries and surfaces
-            # as ERR_PNPM_NO_OFFLINE_TARBALL. The online fetchPnpmDeps step
-            # already enforced the policy — trust its result here.
-            # (pnpmConfigHook only does this for pnpm >= 11.)
-            prePnpmInstall = ''
-              export pnpm_config_trust_lockfile=true
-              pnpm config set minimum-release-age 0
-            '';
-
-            buildPhase = ''
-              runHook preBuild
-              # The re-exported repo-root frontend/uno.config.ts resolves its
-              # @unocss/* imports from ITS directory; give it this package's
-              # node_modules (the presets are declared in our package.json).
-              chmod u+w ../../../frontend
-              ln -s "$PWD/node_modules" ../../../frontend/node_modules
-              pnpm build
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              cp -r dist $out
-              runHook postInstall
-            '';
-          };
-
-          # The photo-viewer backend. Lives in the standalone `crates/`
-          # workspace (own Cargo.lock, no iroh patch). Built with
-          # buildRustPackage rather than crane so `cargo build -p
-          # ingress-server` naturally skips the sibling ingress-ffi (whose
-          # UniFFI build.rs would trip crane's deps-only dummy build). Needs
-          # C libs for the Renderer: libheif (HEIC, via pkg-config) and
-          # ffmpeg 7 (video posters, via bindgen — ffmpeg 8 dropped avfft.h).
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
-          ingress-server = rustPlatform.buildRustPackage {
-            pname = "ingress-server";
-            version = "0.1.0";
-            src = craneLib.cleanCargoSource ./crates;
-            cargoLock.lockFile = ./crates/Cargo.lock;
-            cargoBuildFlags = [ "-p" "ingress-server" ];
-            doCheck = false;
-            nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook ];
-            buildInputs = [ pkgs.libheif pkgs.ffmpeg_7 ];
-            BINDGEN_EXTRA_CLANG_ARGS = "-I${pkgs.ffmpeg_7.dev}/include";
-            # include_dir! bakes the SPA into the binary at compile time;
-            # cleanCargoSource strips frontend/, so restore the built dist.
-            preBuild = ''
-              mkdir -p ingress-server/frontend/dist
-              cp -r ${viewer-frontend}/* ingress-server/frontend/dist/
-            '';
-            meta = {
-              description = "Read-only web viewer for the Apple Photos ingress blob store";
-              mainProgram = "ingress-server";
-            };
-          };
         in {
           default = hopnet;
           # Named alias so modules can say `packages.<system>.hopnet`
           # (mount-module convention) instead of leaning on `default`.
-          inherit hopnet ingress-server;
+          inherit hopnet;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           # iroh-relay exported for the upgrade VM test's relay node (the
           # docker image already embedded it).

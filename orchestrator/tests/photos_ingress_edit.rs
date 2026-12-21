@@ -22,7 +22,7 @@ const COUNT: u32 = 3;
 /// per-scope device-tx gate → sidecar convergence on peers → decrypted
 /// bytes served back.
 ///
-/// The driver is invoked via `cargo run` against the crates/ workspace —
+/// The driver is invoked via `cargo run` against ingress-publisher —
 /// pre-build it (`cargo build --manifest-path crates/ingress-publisher/Cargo.toml
 /// --features e2e-bin`) to keep first-run compile time out of the scenario.
 pub struct PhotosIngressEdit;

@@ -261,7 +261,6 @@ fn classify_blob_file(
     }
 }
 
-
 fn is_hex_pair(s: &str) -> bool {
     s.len() == 2
         && s.chars()

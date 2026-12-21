@@ -464,9 +464,8 @@ async fn cleanup_sweep_evicts_decided_blobs() {
     .await
     .unwrap();
 
-    let hash_of = |rows: &[ingress_core::model::ResourceRecord]| {
-        rows[0].content_hash.clone().unwrap()
-    };
+    let hash_of =
+        |rows: &[ingress_core::model::ResourceRecord]| rows[0].content_hash.clone().unwrap();
     let published_hash = hash_of(&store.resources_for_photo(&published).await.unwrap());
     let pending_hash = hash_of(&store.resources_for_photo(&pending).await.unwrap());
     let published_file = data_dir.spool().blob_path(&published_hash, "bin");
@@ -538,7 +537,9 @@ async fn scan_self_heals_missing_descriptor_capsule() {
 
     // The re-delivered descriptor classifies NoOp (nothing else changed),
     // yet apply_change backfills the capsule.
-    apply_change(&store, &data_dir.spool(), &desc).await.unwrap();
+    apply_change(&store, &data_dir.spool(), &desc)
+        .await
+        .unwrap();
     let capsule: Option<String> =
         sqlx::query_scalar("SELECT descriptor_json FROM photos WHERE photo_id = ?")
             .bind(id.to_string())
@@ -597,13 +598,11 @@ async fn eviction_spares_bytes_the_mesh_has_not_been_told_about() {
         .execute(store.raw_pool())
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE photo_resources SET published_content_hash = 'stale' WHERE photo_id = ?",
-    )
-    .bind(photo.to_string())
-    .execute(store.raw_pool())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE photo_resources SET published_content_hash = 'stale' WHERE photo_id = ?")
+        .bind(photo.to_string())
+        .execute(store.raw_pool())
+        .await
+        .unwrap();
 
     let hash = store.resources_for_photo(&photo).await.unwrap()[0]
         .content_hash
