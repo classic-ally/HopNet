@@ -338,6 +338,15 @@ pub fn apply_blob_insert(
     op: &BlobInsertOp,
     ctx: &ApplyCtx<'_>,
 ) -> Result<(), StorageError> {
+    // The op comes off the wire, and its rows each name a blob of their
+    // own. Only the new blob's may pass: access rows replace what is there,
+    // so one naming another blob would overwrite someone's access to it.
+    if op.fragments.iter().any(|f| f.blob_id != op.blob_id)
+        || op.access.iter().any(|a| a.blob_id != op.blob_id)
+    {
+        return Err(StorageError::ForeignBlob);
+    }
+
     db_tx
         .execute(
             "INSERT INTO data_blocks (id, modified_at, file_hash, fragment_count, added_bytes, placement_height, file_size, desired_placement_height) VALUES (?, NULL, ?, ?, ?, NULL, ?, ?)",
@@ -376,7 +385,9 @@ pub fn apply_blob_insert(
 }
 
 /// Install recipient wraps (blob creation, sharing, mesh-key grants ride
-/// their own table). Idempotent per (blob, recipient): re-wraps replace.
+/// their own table). Idempotent per (blob, recipient): re-wraps replace, so
+/// the caller must have checked that each entry's blob is one the submitter
+/// may grant.
 pub fn apply_blob_access_add(
     db_tx: &rusqlite::Transaction,
     entries: &[BlobAccess],
@@ -1497,6 +1508,60 @@ mod tests {
         assert_eq!(policy.decay_tiers, vec![60, 120, 180, 240]);
         assert_eq!(policy.b_max, 2);
         assert_eq!(policy.sigma, 1); // unseeded key stays code default
+    }
+
+    // Impact: every projection inserts blobs through here with an op off
+    // the wire. Access rows replace what is there, so one naming another
+    // blob would lock its reader out; a stray fragment would corrupt that
+    // blob's set.
+    // Should not: apply an op carrying an access grant or a fragment for
+    // another blob, or write any of its rows.
+    #[test]
+    fn blob_insert_refuses_rows_for_another_blob() {
+        let own = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
+        let other = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a2").unwrap();
+        let op = |blob_id: &BlobId, fragment_of: &BlobId, access_to: &BlobId, ephemeral: u8| {
+            BlobInsertOp {
+                blob_id: blob_id.clone(),
+                integrity_hash: Blake3Hash::from_bytes([1; 32]),
+                added_bytes: 0,
+                file_size: 10,
+                fragments: vec![FragmentMeta {
+                    blob_id: fragment_of.clone(),
+                    chunk_number: 0,
+                    local_index: ephemeral as u32,
+                    fragment_id: hopnet_common::CustomUUID::new(None),
+                    fragment_hash: Blake3Hash::from_bytes([ephemeral; 32]),
+                    recovery: false,
+                }],
+                access: vec![access_for(access_to, 2, ephemeral)],
+            }
+        };
+        let ctx = ApplyCtx {
+            fragments_dir: "/nonexistent",
+            height: 1,
+        };
+        let mut conn = test_conn();
+        let tx = conn.transaction().unwrap();
+        apply_blob_insert(&tx, &op(&other, &other, &other, 3), &ctx).unwrap();
+
+        for bad in [op(&own, &own, &other, 4), op(&own, &other, &own, 5)] {
+            assert!(matches!(
+                apply_blob_insert(&tx, &bad, &ctx),
+                Err(StorageError::ForeignBlob)
+            ));
+        }
+
+        let kept = get_blob_access(&tx, &other, &key_id(2)).unwrap().unwrap();
+        assert_eq!(kept.grant, access_for(&other, 2, 3).grant);
+        let rows: (i64, i64) = tx
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM data_blocks), (SELECT COUNT(*) FROM fragment_hashes)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, (1, 1), "only the other blob's own rows");
     }
 
     #[test]

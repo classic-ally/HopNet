@@ -71,6 +71,10 @@ impl From<hopnet_storage::StorageError> for FileError {
             e @ hopnet_storage::StorageError::InsufficientSpace { .. } => FileError::StorageError(
                 std::io::Error::new(std::io::ErrorKind::StorageFull, e.to_string()),
             ),
+            // A malformed transaction, refused before any row is written.
+            e @ hopnet_storage::StorageError::ForeignBlob => FileError::StorageError(
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()),
+            ),
         }
     }
 }

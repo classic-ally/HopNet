@@ -27,6 +27,9 @@ pub enum StorageError {
     /// filesystem at or below the free-space floor (`admission`). Nothing was
     /// written; the caller should back off and retry later.
     InsufficientSpace { free: u64, needed: u64, floor: u64 },
+    /// A blob insert carried a fragment or an access grant naming another
+    /// blob. Nothing was written.
+    ForeignBlob,
 }
 
 impl std::fmt::Display for StorageError {
@@ -49,6 +52,9 @@ impl std::fmt::Display for StorageError {
                 f,
                 "insufficient storage: {needed} bytes needed, {free} free, floor {floor}"
             ),
+            StorageError::ForeignBlob => {
+                write!(f, "blob insert carries rows for another blob")
+            }
         }
     }
 }
