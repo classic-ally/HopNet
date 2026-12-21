@@ -504,3 +504,41 @@ pub async fn delete_unshare(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+
+/// RFC-028 Phase 1a: the display-name ECIES against hopnet-crypto's frozen
+/// copy, which replaces it in Phase 1b.
+#[cfg(test)]
+mod hopnet_crypto_crossover {
+    use super::*;
+    use hopnet_crypto::{Custody, UserCustody};
+
+    // Impact: every pending share's display name is sealed this way, and
+    // both sides of a share must read each other's until Phase 2.
+    // Should: open an old display name through the recipient's custody.
+    // Should: let the old decrypt open a display name sealed by hopnet-crypto.
+    #[test]
+    fn display_names_interoperate() {
+        let mut secret = [0u8; 32];
+        let mut hasher = blake3::Hasher::new_derive_key("hopnet x25519_secret");
+        hasher.update(&[4; 32]);
+        hasher.finalize_xof().fill(&mut secret);
+        let secret = x25519_dalek::StaticSecret::from(secret);
+        let custody = UserCustody::from_keychain(&[4; 32]);
+        let public = X25519PublicKey::from(&secret);
+        assert_eq!(custody.kem_key().as_legacy_bytes(), Some(public.as_bytes()));
+
+        let (ephemeral, ct) = encrypt_display_name("Quarterly report.pdf", &public).unwrap();
+        assert_eq!(
+            custody.open_display_name_v0(&ephemeral, &ct).unwrap(),
+            "Quarterly report.pdf"
+        );
+
+        let (ephemeral, ct) =
+            hopnet_crypto::seal_display_name_v0("Quarterly report.pdf", &custody.kem_key())
+                .unwrap();
+        assert_eq!(
+            decrypt_display_name(&ephemeral, &ct, &secret).unwrap(),
+            "Quarterly report.pdf"
+        );
+    }
+}

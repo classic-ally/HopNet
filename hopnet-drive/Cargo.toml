@@ -38,6 +38,9 @@ x25519-dalek = { version = "2.0.1", features = ["serde", "static_secrets"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# RFC-028 Phase 1a: the old crypto against hopnet-crypto, byte for byte
+# (goes with the old code in Phase 1b).
+hopnet-crypto = { path = "../hopnet-crypto" }
 hopnet-consensus = { path = "../hopnet-consensus" }
 tracing-subscriber = "0.3.19"
 rusqlite = { version = "0.38", features = ["bundled", "functions"] }

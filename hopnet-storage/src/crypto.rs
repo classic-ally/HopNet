@@ -739,3 +739,150 @@ mod tests {
         .is_err());
     }
 }
+
+/// RFC-028 Phase 1a: this module's wraps, chunk cipher and integrity hash
+/// against hopnet-crypto's, which replace them in Phase 1b.
+#[cfg(test)]
+mod hopnet_crypto_crossover {
+    use super::*;
+    use hopnet_crypto::{Custody, Grant, MeshCustody, PublicKeyBundle, SymKey, UserCustody};
+    use std::str::FromStr;
+
+    /// A generation-0 user custody and the X25519 secret src/auth.rs
+    /// derives for the same identity key.
+    fn user(seed: u8) -> (UserCustody, StaticRecipient) {
+        let mut secret = [0u8; 32];
+        let mut hasher = blake3::Hasher::new_derive_key("hopnet x25519_secret");
+        hasher.update(&[seed; 32]);
+        hasher.finalize_xof().fill(&mut secret);
+        let custody = UserCustody::from_keychain(&[seed; 32]);
+        let reader = StaticRecipient(x25519_dalek::StaticSecret::from(secret));
+        assert_eq!(
+            custody.kem_key().as_legacy_bytes(),
+            Some(reader.pubkey().as_bytes())
+        );
+        (custody, reader)
+    }
+
+    fn blob_id() -> CustomUUID {
+        CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap()
+    }
+
+    // Impact: every blob_access row is under the old wrap; Phase 1b reads
+    // them through custody and writes rows the old code must still read.
+    // Should: open an old blob wrap through the user's custody.
+    // Should: let the old unwrap open a grant sealed by hopnet-crypto.
+    #[test]
+    fn blob_wraps_interoperate() {
+        let (custody, reader) = user(1);
+        let key: chacha20poly1305::Key = [0x42; 32].into();
+
+        let old = wrap_blob_key(&blob_id(), &reader.pubkey(), &key).unwrap();
+        let grant = Grant::from_x25519_v1(
+            &old.recipient_pubkey,
+            &old.ephemeral_pubkey,
+            &old.wrapped_key,
+        )
+        .unwrap();
+        let opened = custody
+            .open(
+                &grant,
+                &hopnet_crypto::WrapDomain::BLOB,
+                blob_id().as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(opened.expose_bytes(), &[0x42; 32]);
+
+        let sealed = hopnet_crypto::seal(
+            &hopnet_crypto::WrapDomain::BLOB,
+            blob_id().as_bytes(),
+            &SymKey::from_bytes([0x42; 32]),
+            &custody.kem_key(),
+        )
+        .unwrap();
+        let (ephemeral_pubkey, wrapped) = sealed.to_x25519_v1().unwrap();
+        let access = crate::types::BlobAccess {
+            blob_id: blob_id(),
+            recipient_pubkey: *reader.pubkey().as_bytes(),
+            ephemeral_pubkey,
+            wrapped_key: wrapped.to_vec(),
+        };
+        assert_eq!(unwrap_blob_key(&access, &reader).unwrap(), key);
+    }
+
+    // Should: derive the same mesh grant id from the mesh key.
+    // Should: open an old mesh-key grant to the same mesh key.
+    // Should: let the old unwrap open a mesh key minted by hopnet-crypto.
+    #[test]
+    fn mesh_key_grants_interoperate() {
+        let (custody, reader) = user(2);
+        let mesh_secret = x25519_dalek::StaticSecret::from([0x77; 32]);
+        let mesh_public = X25519PublicKey::from(&mesh_secret);
+        let mesh_bundle = PublicKeyBundle::x25519_v1(*mesh_public.as_bytes());
+        assert_eq!(
+            mesh_key_wrap_id(&mesh_public),
+            hopnet_crypto::mesh_grant_id(&mesh_bundle)
+        );
+
+        let (ephemeral, wrapped) =
+            wrap_mesh_privkey(&mesh_public, &mesh_secret, &reader.pubkey()).unwrap();
+        let grant =
+            Grant::from_x25519_v1(reader.pubkey().as_bytes(), &ephemeral, &wrapped).unwrap();
+        let mesh = MeshCustody::open(&custody, &grant, &mesh_bundle).unwrap();
+        assert_eq!(mesh.public_key(), mesh_bundle);
+
+        let (_, minted, minted_grant) =
+            MeshCustody::generate_with_grant(&custody.kem_key()).unwrap();
+        let minted_public = X25519PublicKey::from(*minted.as_legacy_bytes().unwrap());
+        let (ephemeral, wrapped) = minted_grant.to_x25519_v1().unwrap();
+        let old = unwrap_mesh_privkey(
+            &minted_public,
+            reader.pubkey().as_bytes(),
+            &ephemeral,
+            &wrapped,
+            &reader,
+        )
+        .unwrap();
+        assert_eq!(X25519PublicKey::from(&old), minted_public);
+    }
+
+    // Impact: every stored fragment is under the old chunk cipher.
+    // Should: encrypt chunks to the same bytes around the segment boundaries.
+    // Should: decrypt the old cipher's chunks with hopnet-crypto.
+    #[test]
+    fn chunk_cipher_is_identical() {
+        let key: chacha20poly1305::Key = [0x42; 32].into();
+        let sym = SymKey::from_bytes([0x42; 32]);
+        let fid = blob_id();
+        for len in [0usize, 1, 4095, 4096, 4097, 12_289] {
+            let pt: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let old = encrypt_chunk(pt.clone(), &key, &fid).unwrap();
+            let new = hopnet_crypto::encrypt_chunk(pt.clone(), &sym, fid.as_bytes()).unwrap();
+            assert_eq!(old, new, "len {len}");
+            assert_eq!(
+                hopnet_crypto::decrypt_chunk(&old, &sym, fid.as_bytes()).unwrap(),
+                pt
+            );
+            assert_eq!(
+                calculate_encrypted_chunk_length(len),
+                hopnet_crypto::encrypted_chunk_len(len)
+            );
+        }
+    }
+
+    // Should: compute the same keyed integrity hash, one-shot and streamed.
+    #[test]
+    fn integrity_hash_is_identical() {
+        let key: chacha20poly1305::Key = [0x24; 32].into();
+        let sym = SymKey::from_bytes([0x24; 32]);
+        let old = integrity_hash(&key, b"blob plaintext");
+        assert_eq!(
+            old.as_bytes(),
+            &hopnet_crypto::integrity_hash(&sym, b"blob plaintext")
+        );
+        let mut streamed = hopnet_crypto::integrity_hasher(&sym);
+        streamed.update(b"blob ");
+        streamed.update(b"plaintext");
+        assert_eq!(old.as_bytes(), &streamed.finalize());
+    }
+}

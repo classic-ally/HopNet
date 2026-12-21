@@ -23,6 +23,9 @@ tokio = { version = "1", features = ["io-util"] }
 rusqlite = { version = "0.38", features = ["bundled", "functions"], optional = true }
 
 [dev-dependencies]
+# RFC-028 Phase 1a: the old crypto against hopnet-crypto, byte for byte
+# (goes with the old code in Phase 1b).
+hopnet-crypto = { path = "../hopnet-crypto" }
 # publisher tests drive the real storage engine put path
 hopnet-storage = { path = "../hopnet-storage", features = ["engine"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread"] }

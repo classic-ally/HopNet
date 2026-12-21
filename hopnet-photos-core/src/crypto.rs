@@ -262,3 +262,100 @@ mod tests {
         assert_eq!(access.recipient_pubkey, *reader.pubkey().as_bytes());
     }
 }
+
+/// RFC-028 Phase 1a: the photo key wraps and library fingerprint key against
+/// hopnet-crypto's, which replace them in Phase 1b.
+#[cfg(test)]
+mod hopnet_crypto_crossover {
+    use super::*;
+    use hopnet_crypto::{Custody, FingerprintKey, Grant, SymKey, UserCustody, WrapDomain};
+    use hopnet_storage::StaticRecipient;
+    use hopnet_storage::x25519_dalek::StaticSecret;
+    use std::str::FromStr;
+
+    /// A generation-0 user custody and the X25519 secret src/auth.rs
+    /// derives for the same identity key.
+    fn user(seed: u8) -> (UserCustody, StaticRecipient) {
+        let mut secret = [0u8; 32];
+        let mut hasher = blake3::Hasher::new_derive_key("hopnet x25519_secret");
+        hasher.update(&[seed; 32]);
+        hasher.finalize_xof().fill(&mut secret);
+        let custody = UserCustody::from_keychain(&[seed; 32]);
+        let reader = StaticRecipient(StaticSecret::from(secret));
+        assert_eq!(
+            custody.kem_key().as_legacy_bytes(),
+            Some(reader.pubkey().as_bytes())
+        );
+        (custody, reader)
+    }
+
+    type OldWrap = fn(
+        &CustomUUID,
+        &hopnet_storage::x25519_dalek::PublicKey,
+        &Key,
+    ) -> Result<([u8; 32], Vec<u8>), PhotosCoreError>;
+    type OldUnwrap =
+        fn(&CustomUUID, &[u8; 32], &[u8], &dyn RecipientKey) -> Result<Key, PhotosCoreError>;
+
+    fn interoperate(domain: &WrapDomain, wrap: OldWrap, unwrap: OldUnwrap) {
+        let (custody, reader) = user(3);
+        let id = CustomUUID::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
+        let key = Key::from([0x5A; 32]);
+
+        let (ephemeral, wrapped) = wrap(&id, &reader.pubkey(), &key).unwrap();
+        let grant =
+            Grant::from_x25519_v1(reader.pubkey().as_bytes(), &ephemeral, &wrapped).unwrap();
+        let opened = custody.open(&grant, domain, id.as_bytes()).unwrap();
+        assert_eq!(opened.expose_bytes(), &[0x5A; 32]);
+
+        let sealed = hopnet_crypto::seal(
+            domain,
+            id.as_bytes(),
+            &SymKey::from_bytes([0x5A; 32]),
+            &custody.kem_key(),
+        )
+        .unwrap();
+        let (ephemeral, wrapped) = sealed.to_x25519_v1().unwrap();
+        assert_eq!(unwrap(&id, &ephemeral, &wrapped, &reader).unwrap(), key);
+    }
+
+    // Impact: every photo row's metadata key is wrapped this way.
+    // Should: open an old metadata-key wrap through custody under the
+    // photo-metadata domain.
+    // Should: let the old unwrap open a metadata key sealed by hopnet-crypto.
+    #[test]
+    fn metadata_key_wraps_interoperate() {
+        interoperate(
+            &WrapDomain::PHOTO_METADATA,
+            wrap_metadata_key,
+            unwrap_metadata_key,
+        );
+    }
+
+    // Should: open an old library-key wrap through custody under the
+    // photo-library domain.
+    // Should: let the old unwrap open a library key sealed by hopnet-crypto.
+    #[test]
+    fn library_key_wraps_interoperate() {
+        interoperate(
+            &WrapDomain::PHOTO_LIBRARY,
+            wrap_library_key,
+            unwrap_library_key,
+        );
+    }
+
+    // Impact: shared-library dedupe matches committed fingerprints only if
+    // the key derivation is unchanged.
+    // Should: fingerprint a cloud id exactly as the routes do with the old
+    // derived library key.
+    #[test]
+    fn library_fingerprint_is_identical() {
+        let old = derive_library_fingerprint_key(&Key::from([0x5A; 32]));
+        let new = FingerprintKey::for_library(&SymKey::from_bytes([0x5A; 32]));
+        let cloud_id = b"8B1F7A2C-0000-4000-8000-000000000001/L0/001";
+        assert_eq!(
+            blake3::keyed_hash(&old, cloud_id).as_bytes(),
+            &new.hash(cloud_id)
+        );
+    }
+}

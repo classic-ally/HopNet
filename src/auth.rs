@@ -668,3 +668,110 @@ mod tests {
         assert_eq!(require_owner(&app_state, 7), Ok(()));
     }
 }
+
+/// RFC-028 Phase 1a: the user-key derivations, unlock wraps and signing here
+/// against hopnet-crypto's `UserCustody`, which replaces them in Phase 1b.
+#[cfg(test)]
+mod hopnet_crypto_crossover {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use hopnet_crypto::{Custody, FingerprintScope, UserCustody};
+
+    fn privkey() -> PrivKey {
+        PrivKey(SigningKey::from_bytes(&[42u8; 32]))
+    }
+
+    // Impact: every user's X25519 key, drive paths and personal photo
+    // fingerprints hang off these derivations.
+    // Should: derive the same X25519 and Ed25519 public keys.
+    // Should: encrypt drive path segments to the same bytes, and decrypt
+    // each other's.
+    // Should: fingerprint a cloud id exactly as the photo routes do.
+    #[tokio::test]
+    async fn derivations_are_identical() {
+        let old = privkey();
+        let custody = UserCustody::from_keychain(&old.to_bytes());
+
+        assert_eq!(
+            custody.kem_key().as_legacy_bytes(),
+            Some(derive_x25519_pubkey_from_user(&old).as_bytes())
+        );
+        assert_eq!(
+            custody.sig_key().as_legacy_bytes(),
+            Some(old.verifying_key().as_bytes())
+        );
+
+        let (siv_key, siv_nonce) = derive_siv_key_from_user(&old, "file_path");
+        let paths = custody.path_cipher().unwrap();
+        for segment in ["Documents", "tax 2026.pdf", "é"] {
+            let old_part = hopnet_drive::paths::encrypt_part(segment, &siv_key, &siv_nonce)
+                .await
+                .unwrap();
+            let new_part = paths.encrypt_segment(segment).unwrap();
+            assert_eq!(old_part, format!("/{new_part}"));
+            assert_eq!(paths.decrypt_segment(&old_part[1..]).unwrap(), segment);
+            assert_eq!(
+                hopnet_drive::paths::decrypt_part(&new_part, &siv_key, &siv_nonce).unwrap(),
+                segment
+            );
+        }
+
+        let cloud_id = b"8B1F7A2C-0000-4000-8000-000000000001/L0/001";
+        let fingerprint = custody
+            .fingerprint(FingerprintScope::PhotosPersonal)
+            .unwrap();
+        assert_eq!(
+            blake3::keyed_hash(&derive_photo_fingerprint_key(&old), cloud_id).as_bytes(),
+            &fingerprint.hash(cloud_id)
+        );
+    }
+
+    // Impact: every account's key is stored under the passphrase wrap.
+    // Should: unlock custody from an old passphrase wrap.
+    // Should: let the old unwrap read a passphrase wrap made by custody.
+    #[test]
+    fn passphrase_wraps_interoperate() {
+        let old = privkey();
+        let (encrypted, salt) = wrap_user_privkey(&old, "correct horse").unwrap();
+        let custody = UserCustody::from_passphrase(&encrypted, &salt, "correct horse").unwrap();
+        assert_eq!(*custody.keychain_secret(), old.to_bytes());
+
+        let wrap = custody.wrap_for_passphrase("correct horse").unwrap();
+        let recovered = unwrap_user_privkey(&wrap.encrypted, &wrap.salt, "correct horse").unwrap();
+        assert_eq!(recovered.to_bytes(), old.to_bytes());
+    }
+
+    // Impact: every device token carries a device wrap of the user's key.
+    // Should: unlock custody from an old device wrap.
+    // Should: let the old unwrap read a device wrap made by custody.
+    #[test]
+    fn device_wraps_interoperate() {
+        let old = privkey();
+        let device_secret = [0xAB; 32];
+        let wrapped = wrap_user_key_for_device(&device_secret, &old).unwrap();
+        let custody = UserCustody::from_device_wrap(&device_secret, &wrapped).unwrap();
+        assert_eq!(*custody.keychain_secret(), old.to_bytes());
+
+        let wrapped = custody.wrap_for_device(&device_secret).unwrap();
+        let recovered = unwrap_user_key_from_device(&device_secret, &wrapped).unwrap();
+        assert_eq!(recovered.to_bytes(), old.to_bytes());
+    }
+
+    // Should: sign to the same bytes as the user's signing key.
+    // Should: verify (strictly) a signature made by the old key.
+    #[test]
+    fn signatures_are_identical() {
+        let old = privkey();
+        let custody = UserCustody::from_keychain(&old.to_bytes());
+        let msg = b"transaction bytes";
+        let old_sig = old.sign(msg);
+        let new_sig = custody.sign(msg).unwrap();
+        assert_eq!(new_sig.as_legacy_bytes(), Some(old_sig.to_bytes()));
+        hopnet_crypto::verify(
+            &custody.sig_key(),
+            msg,
+            &hopnet_crypto::Sig::ed25519_v1(old_sig.to_bytes()),
+        )
+        .unwrap();
+    }
+}

@@ -38,6 +38,9 @@ bytes = { version = "1.10.1", optional = true }
 engine = ["dep:tokio", "dep:tokio-stream", "dep:async-stream", "dep:bytes"]
 
 [dev-dependencies]
+# RFC-028 Phase 1a: the old crypto against hopnet-crypto, byte for byte
+# (goes with the old code in Phase 1b).
+hopnet-crypto = { path = "../hopnet-crypto" }
 tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "test-util"] }
 tokio-stream = "0.1.17"
 tempfile = "3"
