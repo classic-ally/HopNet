@@ -24,6 +24,8 @@ pub mod views;
 pub mod db_impl;
 
 // Re-export commonly used types at the top level
+#[cfg(feature = "database")]
+pub use chain::RustStep;
 pub use chain::{Chain, Step, StepKind};
 pub use db::{
     CustomUUID, FileItem, ImportPathCounts, ImportPathRow, ImportPathStatus, ImportRecord,

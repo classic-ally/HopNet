@@ -24,14 +24,25 @@ pub struct Step {
     pub kind: StepKind,
 }
 
-/// What a step executes. SQL by default; a Rust variant is added only
-/// when the first real Rust step exists (RFC-020: SQL by default, Rust
-/// by exception).
+/// What a step executes. SQL by default, Rust by exception (RFC-020):
+/// a Rust step is for what SQL cannot express, such as re-encoding a
+/// blob column or deriving a key identifier.
 #[derive(Debug, Clone, Copy)]
 pub enum StepKind {
     /// Embedded SQL, applied as one batch.
     Sql(&'static str),
+    /// A registered function, applied like a SQL step: inside the
+    /// caller's transaction, under the step's savepoint. Its source
+    /// lives beside the SQL steps (`NNNN_<slug>.rs`), frozen the same
+    /// way, and holds to the same contract: deterministic, writes only
+    /// its own module's tables.
+    #[cfg(feature = "database")]
+    Rust(RustStep),
 }
+
+/// A Rust step's body.
+#[cfg(feature = "database")]
+pub type RustStep = fn(&rusqlite::Connection) -> rusqlite::Result<()>;
 
 impl Step {
     pub const fn sql(ordinal: u32, slug: &'static str, text: &'static str) -> Self {
@@ -39,6 +50,15 @@ impl Step {
             ordinal,
             slug,
             kind: StepKind::Sql(text),
+        }
+    }
+
+    #[cfg(feature = "database")]
+    pub const fn rust(ordinal: u32, slug: &'static str, body: RustStep) -> Self {
+        Self {
+            ordinal,
+            slug,
+            kind: StepKind::Rust(body),
         }
     }
 }
@@ -128,7 +148,7 @@ mod engine {
         /// e.g. an artifact manifest naming an ordinal this binary's
         /// chain has never heard of.
         UnknownOrdinal { module: &'static str, ordinal: u32 },
-        /// A step's SQL failed. The step's own effects were rolled back
+        /// A step failed. The step's own effects were rolled back
         /// to its savepoint; earlier steps' effects remain, and the
         /// caller's transaction is still open for it to roll back.
         Step {
@@ -252,6 +272,7 @@ mod engine {
             .map_err(fail)?;
         let result = match step.kind {
             StepKind::Sql(text) => conn.execute_batch(text),
+            StepKind::Rust(body) => body(conn),
         };
         match result {
             Ok(()) => conn
@@ -435,6 +456,78 @@ mod tests {
             advance(&c, &TWO_STEPS, 7, 1),
             Err(ChainError::UnknownOrdinal { ordinal: 7, .. })
         ));
+    }
+
+    fn double_every_v(conn: &Connection) -> rusqlite::Result<()> {
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, v FROM t")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, v) in rows {
+            conn.execute("UPDATE t SET v = ?1 WHERE id = ?2", (v.repeat(2), id))?;
+        }
+        Ok(())
+    }
+
+    fn insert_then_fail(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute("INSERT INTO t (id, v) VALUES (2, 'partial')", [])?;
+        Err(rusqlite::Error::InvalidQuery)
+    }
+
+    // Impact: wrap rows cross the RFC-028 boundary through Rust steps
+    // (KeyIds and bincode are beyond SQL); they must run in chain order
+    // on both replay and fast-forward.
+    // Should: run a Rust step's body between the SQL steps around it.
+    #[test]
+    fn a_rust_step_runs_in_chain_order() {
+        const MIXED: Chain = Chain {
+            module: "synthetic",
+            steps: &[
+                Step::sql(
+                    0,
+                    "init",
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);",
+                ),
+                Step::sql(1, "seed", "INSERT INTO t (id, v) VALUES (1, 'ab');"),
+                Step::rust(2, "double", double_every_v),
+            ],
+        };
+        let c = conn();
+        replay(&c, &MIXED, 1).unwrap();
+        assert_eq!(advance(&c, &MIXED, 1, 2).unwrap(), 1);
+        let v: String = c
+            .query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, "abab");
+    }
+
+    // Should: report a failing Rust step's ordinal and undo its partial
+    // writes, as for a SQL step.
+    #[test]
+    fn a_failing_rust_step_undoes_only_itself() {
+        const BAD_RUST: Chain = Chain {
+            module: "synthetic",
+            steps: &[
+                Step::sql(
+                    0,
+                    "init",
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);",
+                ),
+                Step::sql(1, "seed", "INSERT INTO t (id, v) VALUES (1, 'kept');"),
+                Step::rust(2, "bad", insert_then_fail),
+            ],
+        };
+        let c = conn();
+        let err = replay(&c, &BAD_RUST, 2).unwrap_err();
+        assert!(matches!(err, ChainError::Step { ordinal: 2, .. }));
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM t")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, vec![1]);
     }
 
     // Should: replay a set of chains to head in the given order.

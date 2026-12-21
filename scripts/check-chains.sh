@@ -44,15 +44,15 @@ while IFS=$'\t' read -r status file _; do
             fi
             ;;
     esac
-# Step files only (NNNN_name.sql): the generated schema dump
-# (migrations/schema.sql) is regenerated whenever a step lands and is kept
-# honest by its own replay gate, not by this freeze.
-done < <(git diff --name-status "${TAG}..HEAD" -- "${MIGRATION_PATHS[@]}" | awk '$2 ~ /\/[0-9][0-9][0-9][0-9]_[^\/]*\.sql$/ || $3 ~ /\/[0-9][0-9][0-9][0-9]_[^\/]*\.sql$/')
+# Step files only (NNNN_name.sql, or NNNN_name.rs for a Rust step): the
+# generated schema dump (migrations/schema.sql) is regenerated whenever a
+# step lands and is kept honest by its own replay gate, not by this freeze.
+done < <(git diff --name-status "${TAG}..HEAD" -- "${MIGRATION_PATHS[@]}" | awk '$2 ~ /\/[0-9][0-9][0-9][0-9]_[^\/]*\.(sql|rs)$/ || $3 ~ /\/[0-9][0-9][0-9][0-9]_[^\/]*\.(sql|rs)$/')
 
 # --- 2-4. per-folder ordering, against the tag's per-module head ---
 for dir in $(find "${MIGRATION_PATHS[@]}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort); do
     module=$(basename "${dir}")
-    ordinals=$(find "${dir}" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]_*.sql' -printf '%f\n' | cut -c1-4 | sort)
+    ordinals=$(find "${dir}" -maxdepth 1 \( -name '[0-9][0-9][0-9][0-9]_*.sql' -o -name '[0-9][0-9][0-9][0-9]_*.rs' \) -printf '%f\n' | cut -c1-4 | sort)
     [ -n "${ordinals}" ] || continue
 
     dup=$(echo "${ordinals}" | uniq -d)
@@ -71,7 +71,7 @@ for dir in $(find "${MIGRATION_PATHS[@]}" -mindepth 1 -maxdepth 1 -type d 2>/dev
     done <<< "${ordinals}"
 
     tag_head=$(git ls-tree --name-only "${TAG}" -- "${dir}/" 2>/dev/null \
-        | grep -oE '[0-9]{4}_[^/]*\.sql$' | cut -c1-4 | sort | tail -1 || true)
+        | grep -oE '[0-9]{4}_[^/]*\.(sql|rs)$' | cut -c1-4 | sort | tail -1 || true)
     if [ -n "${tag_head}" ]; then
         while IFS= read -r new_file; do
             [ -n "${new_file}" ] || continue
@@ -80,7 +80,7 @@ for dir in $(find "${MIGRATION_PATHS[@]}" -mindepth 1 -maxdepth 1 -type d 2>/dev
                 echo "check-chains: new step ${new_file} does not sort above ${module}'s released head ${tag_head}" >&2
                 fail=1
             fi
-        done < <(git diff --name-only --diff-filter=A "${TAG}..HEAD" -- "${dir}/" | grep '\.sql$' || true)
+        done < <(git diff --name-only --diff-filter=A "${TAG}..HEAD" -- "${dir}/" | grep -E '\.(sql|rs)$' || true)
     fi
 done
 
