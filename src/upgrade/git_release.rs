@@ -16,20 +16,16 @@ pub struct GitReleaseProvider {
     client: reqwest::Client,
 }
 
-/// TLS for every request to the forge: rustls with the ring provider chosen
-/// explicitly (as `crate::tls::server_config` does), never a process
-/// default, over [`release_root_store`] (RFC-029 S1).
-///
-/// The one place the release client's provider is assembled: RFC-028
-/// points this at its shared hybrid provider.
+/// TLS for every request to the forge: rustls on the shared hybrid provider
+/// (`hopnet_comms::kx::tls_provider`, RFC-028), chosen explicitly as
+/// `crate::tls::server_config` does, never a process default, over
+/// [`release_root_store`] (RFC-029 S1).
 pub fn release_tls_config() -> rustls::ClientConfig {
-    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring supports the default protocol versions")
-    .with_root_certificates(release_root_store())
-    .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(hopnet_comms::kx::tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("the shared provider supports the default protocol versions")
+        .with_root_certificates(release_root_store())
+        .with_no_client_auth()
 }
 
 /// The bundled webpki roots, so a static binary in an image with no CA
@@ -272,16 +268,19 @@ mod tests {
     // Impact: RFC-028 rewires the forge client's TLS through this one
     // function; a client that silently fell back to another provider (or
     // to native-tls) would escape that.
-    // Should: build the release client on the ring provider's cipher suites.
+    // Should: build the release client on the shared provider's cipher
+    // suites, offering the hybrid X25519MLKEM768 group first (RFC-028).
     #[test]
-    fn release_tls_config_uses_the_ring_provider() {
+    fn release_tls_config_uses_the_shared_hybrid_provider() {
         let config = release_tls_config();
+        let shared = hopnet_comms::kx::tls_provider();
         let suites = |p: &rustls::crypto::CryptoProvider| -> Vec<_> {
             p.cipher_suites.iter().map(|s| s.suite()).collect()
         };
+        assert_eq!(suites(config.crypto_provider()), suites(&shared));
         assert_eq!(
-            suites(config.crypto_provider()),
-            suites(&rustls::crypto::ring::default_provider())
+            config.crypto_provider().kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
         );
         // And reqwest accepts it as a preconfigured backend.
         GitReleaseProvider::new(GitReleaseProvider::default_releases_url());
