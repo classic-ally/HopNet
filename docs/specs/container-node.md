@@ -215,10 +215,18 @@ release-signing RFC fills their signature slots.
     pinned to `rev` and `narHash`
 - **Adoption**
   - `linux-artifact` consumes both from its first slice
-  - nix moves onto the core in this RFC: it stages `?rev=<rev>` with the
-    core's `narHash` instead of `?ref=refs/tags/v<version>`
-    (`common/src/release_feed.rs:127`), closing the tag-move gap before
-    any signature exists, and can stage as soon as the tag's job is done
+  - nix moves onto the core in this RFC: it stages
+    `?ref=refs/tags/v<version>&rev=<rev>` (`release_feed::pinned_ref`)
+    instead of the bare tag ref, closing the tag-move gap before any
+    signature exists. The rev fixes the commit whatever the tag points
+    at; the ref only keeps the tag's history fetchable. nix's git URLs
+    take no `narHash` attribute, so the provider checks `nix flake
+    metadata`'s `locked.narHash` against the core's before it builds
+  - a release with no core manifest is nothing to stage yet: a transient
+    wait, never a fallback to the tag (which would let anyone holding the
+    forge reopen the gap by deleting the manifest). Since
+    `regenesis_start` needs every validator staged, a forgotten publish
+    step holds the upgrade back and parks no one
   - macOS keeps its `.sha256` sidecar until the signing RFC moves it to
     its envelope
 
@@ -529,8 +537,26 @@ binary is the unit of truth, and its envelope is its certificate.
       deps build); a one-byte tamper is refused. `--upload` is untested
       until the first release after this lands, which is also the one
       that discharges the before-any-consumer rule.)*
-- [ ] S4 — nix onto the core: stage `?rev=` with the core's `narHash`;
+- [x] S4 — nix onto the core: stage `?rev=` with the core's `narHash`;
       the upgrade VM test crosses through it.
+      *(As built, 2026-12-20: the node's nix provider fetches the
+      release's core manifest and envelope (64 KiB cap each), verifies
+      them under `RELEASE_POLICY` (`Unsigned`), and stages
+      `?ref=refs/tags/v<version>&rev=<rev>`. nix 2.35's git URLs reject
+      a `narHash` query attribute, so `stage_pinned` checks `nix flake
+      metadata --json`'s `locked.narHash` against the manifest before it
+      builds; a mismatch is a permanent refusal. A `rev` outside the
+      tag's history still fetches, so the rev alone pins the bytes. A
+      release without a manifest waits. Provenance gains `rev`,
+      `nar_hash`, `manifest_sha256`, `policy`, optional so records from
+      earlier releases still verify. The node only: hopnet-mount stays
+      on tags (§Follow-ups). Verified: unit tests (the pinned ref reaches
+      nix, a foreign narHash is refused before any build, legacy records
+      verify); the upgrade VM test now serves a manifest and envelope
+      from its feed, and its stub nix refuses any ref not pinned to the
+      manifest's rev. It passes (three nodes stage, record the rev and
+      the unsigned policy, cross into epoch 2). In this dev VM the nix
+      daemon lacks the `kvm` feature, so the driver ran directly.)*
 - [ ] S5 — the `linux-artifact` provider: staging, `report()`, retention,
       the `ActivationEnv` arm, `activation-refused`; unit-tested against
       a stub feed and stub binaries (the fake-nix pattern).
@@ -578,4 +604,8 @@ binary is the unit of truth, and its envelope is its certificate.
 - **RFC-028's client inventory** gains the forge client (§Release
   Pipeline Obligations)
 - **Same-code rollback** (RFC-021 H5) builds on the launcher's accounting
+- **hopnet-mount onto the core**: the RFC-024 wrapper still stages by
+  tag. Its forward walk can step through releases published before any
+  core manifest existed, so moving it needs a rule for those (the tag,
+  for releases older than the first with a manifest)
 - **Docs**: `system-overview.md` gets a container-node line

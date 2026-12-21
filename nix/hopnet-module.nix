@@ -146,9 +146,11 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          Base flake ref releases are staged from ("?ref=v<version>" is
-          appended). Null derives the upstream repository from the binary
-          itself; set for forks and mirrors.
+          Base flake ref releases are staged from: the release's tag ref
+          and its core manifest's rev are appended (RFC-029 S4), and the
+          fetched tree must match the manifest's narHash. Null derives the
+          upstream repository from the binary itself; set for forks and
+          mirrors (whose releases then need their own core manifests).
         '';
       };
 

@@ -839,7 +839,11 @@ Cross-platform desktop application providing file management and network adminis
       release manifest and per-asset envelopes (`release_feed::manifest`,
       unsigned slot) with a shared producer/verifier (`hopnet-release`);
       `scripts/publish-release-linux.sh` attaches them and the static
-      binaries to a release from a laptop. S4–S9 not started.
+      binaries to a release from a laptop. S4 shipped 2026-12-20: the
+      node's nix provider stages the release's core-manifest rev
+      (`?ref=refs/tags/vX&rev=…`), checks its narHash before building,
+      and waits while a release has no manifest; hopnet-mount stays on
+      tags. S5–S9 not started.
 - [ ] Hotfix lane — same-code releases
       ([RFC-021 addendum](specs/nix-upgrade-provider.md#addendum-the-hotfix-lane-same-code-releases),
       Draft 2026-10-01): a `v2026.10.2a` tag carries new bytes under an

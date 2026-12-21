@@ -11,6 +11,11 @@ use hopnet_common::release_feed::{self, ForgejoRelease};
 
 use super::{AvailableVersion, ProviderError, ProviderReport, UpgradeProvider};
 
+/// Upper bound on a manifest or envelope download: both are a few hundred
+/// bytes, and signatures (hybrid post-quantum ones included) keep them
+/// far below this.
+const SMALL_ASSET_MAX: usize = 64 * 1024;
+
 pub struct GitReleaseProvider {
     releases_url: String,
     client: reqwest::Client,
@@ -167,6 +172,56 @@ impl GitReleaseProvider {
         let bytes = self.fetch_bytes(url).await?;
         String::from_utf8(bytes.to_vec())
             .map_err(|e| ProviderError::Permanent(format!("non-utf8 asset from {url}: {e}")))
+    }
+
+    /// A release's verified core manifest (RFC-029): `None` while the
+    /// release, the manifest, or its envelope isn't attached (nothing to
+    /// stage yet); a manifest that fails verification is `Permanent`.
+    pub async fn fetch_core(
+        &self,
+        version: &str,
+    ) -> Result<Option<release_feed::manifest::VerifiedCore>, ProviderError> {
+        let Some(release) = self.fetch_release_by_tag(&format!("v{version}")).await? else {
+            return Ok(None);
+        };
+        let Some((manifest_url, envelope_url)) = release_feed::core_asset_urls(&release, version)
+        else {
+            return Ok(None);
+        };
+        let manifest = self.fetch_small(&manifest_url).await?;
+        let envelope = self.fetch_small(&envelope_url).await?;
+        release_feed::manifest::verify_core(&manifest, &envelope, version, super::RELEASE_POLICY)
+            .map(Some)
+            .map_err(|e| ProviderError::Permanent(format!("core manifest of v{version}: {e}")))
+    }
+
+    /// A small asset (manifest, envelope), refused past [`SMALL_ASSET_MAX`]
+    /// so a hostile server can't stream an unbounded body into memory.
+    async fn fetch_small(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("request: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError::Transient(format!("{status} from {url}")));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("body: {e}")))?
+        {
+            if body.len() + chunk.len() > SMALL_ASSET_MAX {
+                return Err(ProviderError::Permanent(format!(
+                    "{url} exceeds {SMALL_ASSET_MAX} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     async fn fetch_bytes(&self, url: &str) -> Result<bytes::Bytes, ProviderError> {

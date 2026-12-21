@@ -164,6 +164,11 @@ and `nix build --out-link <stage_dir>/vX` (the out-link doubles as the
 gcroot). Verify the built binary's own `--version` answers exactly X —
 wrong bytes for the tag are a PERMANENT refusal, never attested — then
 record provenance (version, full ref, out path) beside the link.
+*(Superseded by [RFC-029](container-node.md) S4: the ref is now pinned
+to the release's core manifest, `?ref=refs/tags/vX&rev=<rev>`. The
+fetched tree's `narHash` must match the manifest's, a release without a
+manifest is nothing to stage yet, and provenance also records the rev,
+narHash, manifest digest and signature policy.)*
 Nodes build the code themselves for now: a binary cache, when one
 exists, turns the same step into a substitution, but no build
 infrastructure is required by this RFC. Nothing running changes, and

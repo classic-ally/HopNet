@@ -18,6 +18,13 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
+/// The signature policy this release judges the next one by (RFC-029:
+/// release N's policy judges release N+1). Unsigned until the
+/// release-signing RFC; a release that turns signing on takes one more
+/// release to bite.
+pub const RELEASE_POLICY: hopnet_common::release_feed::manifest::SigPolicy =
+    hopnet_common::release_feed::manifest::SigPolicy::Unsigned;
+
 /// The `node_staged_version` tx payload: a node's objective claim about
 /// its own deployment — the running version and at most one version its
 /// upgrade provider has staged (downloaded/installed, pending
