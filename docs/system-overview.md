@@ -909,7 +909,10 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       node↔node hybrid-only, next release [ ]; Phase 1a `hopnet-crypto`
       on suite 0 (in memory only, cross-tested against the old code; the
       `crates/` workspace rejoined the root) [x]; Phase 1b call sites move
-      onto it, old code deleted, tripwire on [ ]; Phase 2 format boundary [ ]; Phase 3 classical rotation [ ];
+      onto it (sessions hold a `UserCustody`, projections get
+      `Arc<dyn Custody>`), old code deleted, tripwire on (cargo-deny
+      `bans` + clippy `disallowed-methods`) [x]; Phase 2 format
+      boundary [ ]; Phase 3 classical rotation [ ];
       Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)

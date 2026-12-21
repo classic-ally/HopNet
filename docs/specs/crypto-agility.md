@@ -471,35 +471,57 @@ Leans on I1, I2, I4, I6.
 
 Leans on I1, I3. Amends RFC-016.
 
+Status: every item below is done in Phase 1b [x] except those marked
+Phase 2 (the format boundary).
+
 - **`SessionAccess` hands out custody, not keys**
-  - `UserSession { siv_key, siv_nonce, x25519_privkey }`
-    (`hopnet-projection/src/host.rs:24-28`) becomes a handle on
-    `Arc<dyn Custody>`; implemented in `src/capabilities.rs:27-51`
-  - `BlobStreamer::stream` and `put_own_upload` (`host.rs:126,195`) take
+  - `UserSession { custody: Arc<dyn Custody>, paths: PathCipher }`
+    (`hopnet-projection/src/host.rs:25`) replaces `siv_key`, `siv_nonce`
+    and `x25519_privkey`; `src/capabilities.rs:28` hands out the
+    session's own custody, nothing re-derived per request
+  - `BlobStreamer::stream` and `put_own_upload` (`host.rs:123,189`) take
     a `SymKey`, not a `chacha20poly1305::Key`
 - **Photos**
-  - `hopnet-photos-core/src/crypto.rs`: wrap, unwrap, and rewrap become
-    `seal` and `Custody` calls returning `Grant`s
-  - thin-client DTOs (`dispatch.rs:50,88-91,154-155`): `LibraryMember`
-    carries a `PublicKeyBundle`, `EncryptedPhotoState` a `Grant`;
-    versioned under RFC-023; a JSON change, so Phase 2
-  - `src/photos/routes.rs` stops deriving X25519 from the identity key
-    (5 sites, e.g. `:128,154,629-631,1591`); everything goes through
-    `SessionAccess`
+  - `hopnet-photos-core/src/crypto.rs`: wrap, unwrap, and rewrap are
+    thin domain-named wrappers over `seal` and `Custody`; rows still
+    carry `(ephemeral, wrapped)` until Phase 2 stores `Grant`s
+  - metadata and library names use `SymKey::encrypt`/`decrypt`
+    (byte-identical to the old `encrypt_metadata`)
+  - `SidecarDb` holds an `Arc<dyn Custody>`; the convergence worker
+    shares it (no copied secret)
+  - thin-client DTOs (`dispatch.rs`): `LibraryMember.pubkey` is a bare
+    `[u8; 32]` in Phase 1 (same JSON, golden-pinned); `LibraryMember`
+    carrying a `PublicKeyBundle` and `EncryptedPhotoState` a `Grant`,
+    versioned under RFC-023, is a JSON change, so Phase 2
+  - `src/photos/routes.rs` no longer derives X25519 from the identity
+    key; fingerprints come from `Custody::fingerprint` or
+    `FingerprintKey::for_library`
 - **Drive**
-  - the ~15 functions taking `Key<Aes256Siv>` and a nonce
-    (`paths.rs`, `db/files.rs`, `db/mount.rs`, `db/fileprovider.rs`,
-    `db/documentprovider.rs`, `http/mount/mod.rs`) take `&PathCipher`
-  - `RecipientInfo.x25519_pubkey` (`db/users.rs:20`) becomes a
-    `PublicKeyBundle`
+  - the path functions (`paths.rs`, `db/files.rs`, `db/mount.rs`,
+    `db/fileprovider.rs`, `db/documentprovider.rs`, `http/mount/mod.rs`)
+    take `&PathCipher`
+  - `RecipientUser.x25519_pubkey` (`db/users.rs`) is a `PublicKeyBundle`
+  - share display names go through `seal_display_name_v0` and
+    `Custody::open_display_name_v0` (frozen format); the `SymKey`-sealed
+    replacement is Phase 2
 - **Host**
-  - `src/auth.rs`'s `derive_*` functions move into `hopnet-crypto` as
-    generation 0 derivations behind `UserCustody`
-  - `decrypt_wrapped_file_key` (`auth.rs:537`) goes away
+  - `src/auth.rs`'s `derive_*`, wrap and unwrap functions are gone:
+    sessions hold a `UserCustody` built from the passphrase, a device
+    wrap or the macOS keychain
+  - user transaction signatures go through `Custody::sign`
+    (`RpcCall::sign_as_user`, one chokepoint in
+    `consensus/dispatch.rs::create_signed_user_transaction`)
+  - mesh-key grants: genesis mints with `MeshCustody::generate_with_grant`,
+    new members get `Custody::rewrap` of the creator's grant
+  - `XPubKey` is a `[u8; 32]` newtype (same bincode and JSON,
+    golden-pinned)
+  - `decrypt_wrapped_file_key` is gone
 - **Storage substrate**
-  - `pub use x25519_dalek` goes; `RecipientKey` and `StaticRecipient`
-    are replaced by `Custody`; `BlobAccess` carries a `Grant`
-  - the dead `wrap_file_key_legacy` (`crypto.rs:398-448`) is deleted
+  - `pub use x25519_dalek`, `RecipientKey`, `StaticRecipient`, the
+    storage `WrapDomain`, the chunk cipher and mesh wrap functions are
+    gone; `BlobAccess` and `MeshKeyGrant` convert to and from `Grant`
+    (`grant()`, `from_grant`) and keep today's bytes until Phase 2
+  - the dead `wrap_file_key_legacy` is deleted
 - **Envelopes**
   - photos (`MetadataAccessEntry`, `LibraryKeyWrap`,
     `CreateSharedLibraryPayload`, the grant payloads) and drive
@@ -515,15 +537,21 @@ Leans on I1, I3. Amends RFC-016.
   - nothing on disk or on the wire changes in Phase 1; the DTO and
     envelope items above are Phase 2's format boundary; the seam is
     proven before a second suite is introduced
-- **Tripwire** (turns on in Phase 1b)
-  - a CI check that no crate but `hopnet-crypto` depends directly on a
-    primitive crate (`cargo tree -i` per crate; iroh's own transitive
-    use excepted)
+- **Tripwire** (on since Phase 1b)
+  - `deny.toml`: cargo-deny `bans` with `wrappers`, so `x25519-dalek`,
+    `chacha20poly1305`, `aes-siv` and `argon2` may only be direct
+    dependencies of `hopnet-crypto`; CI runs `cargo deny check bans`
+    (`.forgejo/workflows/check-linux.yml`)
   - `blake3` stays a direct dependency where it hashes content; its keyed
-    and key-derivation modes are banned outside the crate through clippy
-    `disallowed-methods`
+    and key-derivation modes (`keyed_hash`, `Hasher::new_keyed`,
+    `derive_key`, `Hasher::new_derive_key`) are banned outside the crate
+    through clippy `disallowed-methods` (`clippy.toml`); `hopnet-crypto`
+    allows them at crate level
+  - one `#[expect]`: `hopnet-storage/src/sweep.rs::refresh_jitter`, a
+    public jitter seed that uses `derive_key` only for domain separation
   - exemption: `ed25519-dalek` in `hopnet-consensus` and the root crate
-    (node identity, votes, `WireSig`) until Phase 2
+    (node identity, votes, `WireSig`) until Phase 2, and in `iroh` and
+    `iroh-base` (endpoint identity)
   - out of scope: TLS (rustls, §Transport) and `jsonwebtoken`
 
 ## Transaction Format v2
@@ -767,9 +795,10 @@ three consecutive releases.
     cipher, `PathCipher`, `FingerprintKey`), its KATs, Wycheproof,
     proptest, fuzz targets, and cross tests against the old code; the
     `crates/` workspace rejoins the root; no call site moves
-  - **1b** [ ]: host, storage, projections and the ingress daemon move
+  - **1b** [x]: host, storage, projections and the ingress daemon move
     onto it (§The Projection Seam, minus its Phase 2 items); the old code
-    is deleted; the CI tripwire turns on
+    is deleted; the CI tripwire turns on (cargo-deny and clippy,
+    §The Projection Seam)
 - **Phase 2: the format boundary** (one regenesis)
   - transaction v2, tagged `WireSig`
   - `Grant`s in envelopes, wrap tables keyed by `KeyId`
