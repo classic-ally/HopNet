@@ -6,6 +6,8 @@
 
 use serde::Deserialize;
 
+pub mod manifest;
+
 /// The subset of a Forgejo release entry the upgrade channels read.
 #[derive(Debug, Deserialize)]
 pub struct ForgejoRelease {

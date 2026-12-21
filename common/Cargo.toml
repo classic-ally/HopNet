@@ -13,13 +13,14 @@ chrono = { version = "0.4.41", features = ["serde"] }
 uuid = { version = "1.17.0", features = ["serde", "v4", "v7"] }
 blake3 = "1.8.2"
 hex = "0.4.3"
+# RFC-029 release manifest: SHA-256 digests and its JSON, shared by the
+# producer (src/bin/hopnet-release.rs) and every verifying provider.
+sha2 = "0.10"
+serde_json = "1.0"
 bincode = { version = "2.0.1", features = ["serde"] }
 
 # Optional database dependencies - only for main binary
 rusqlite = { version = "0.38", features = ["bundled", "functions"], optional = true }
-
-[dev-dependencies]
-serde_json = "1.0"
 
 [features]
 default = []
