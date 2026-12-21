@@ -1,4 +1,5 @@
 use hopnet_common::CustomUUID;
+use hopnet_crypto::{Grant, PublicKeyBundle};
 
 use crate::error::PhotosCoreError;
 
@@ -82,20 +83,12 @@ pub struct UploadedDataBlock {
     pub added_bytes: u8,
 }
 
-/// A recipient of a publish: consensus user id plus the X25519 public key
-/// blob and metadata keys are wrapped to.
+/// A recipient of a publish: consensus user id plus the public key blob and
+/// metadata keys are sealed to (JSON: the canonical key bytes as hex).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LibraryMember {
     pub user_id: i32,
-    /// `users.x25519_pubkey`; on the wire as an array of its 32 bytes.
-    pub pubkey: [u8; 32],
-}
-
-impl LibraryMember {
-    /// The key this member's grants are sealed to.
-    pub fn kem_key(&self) -> hopnet_crypto::PublicKeyBundle {
-        hopnet_crypto::PublicKeyBundle::x25519_v1(self.pubkey)
-    }
+    pub kem_key: PublicKeyBundle,
 }
 
 /// Recipients of a publish plus the dispatch-derived acting user.
@@ -159,8 +152,7 @@ pub struct EncryptedPhotoState {
     /// `None` = no access row for this user (photo shared after they
     /// went offline, or access revoked). The sidecar records the photo
     /// as undecryptable and skips metadata upsert.
-    pub ephemeral_pubkey: Option<[u8; 32]>,
-    pub encrypted_metadata_key: Option<Vec<u8>>,
+    pub metadata_grant: Option<Grant>,
 
     // --- `photo_resources` rows for this photo ---
     /// (resource_type, data_block_id) pairs. Empty vec is valid
@@ -211,14 +203,17 @@ mod tests {
         assert!(back.fragments[0].recovery);
     }
 
-    // Should: round-trip library membership with the recipient X25519 key
-    // bytes and the dispatch-derived uploader intact.
+    // Should: round-trip library membership with the recipient key and the
+    // dispatch-derived uploader intact.
     #[test]
     fn library_membership_round_trips_through_json() {
-        let pubkey = [0x42u8; 32];
+        let kem_key = PublicKeyBundle::x25519_v1([0x42; 32]);
         let membership = LibraryMembership {
             uploaded_by: 7,
-            members: vec![LibraryMember { user_id: 7, pubkey }],
+            members: vec![LibraryMember {
+                user_id: 7,
+                kem_key: kem_key.clone(),
+            }],
         };
 
         let json = serde_json::to_string(&membership).unwrap();
@@ -227,20 +222,48 @@ mod tests {
         assert_eq!(back.uploaded_by, 7);
         assert_eq!(back.members.len(), 1);
         assert_eq!(back.members[0].user_id, 7);
-        assert_eq!(back.members[0].pubkey, pubkey);
+        assert_eq!(back.members[0].kem_key, kem_key);
     }
 
-    // Impact: the ingress daemon on the previous release parses this JSON
-    // off /api/photos/client/membership; RFC-028 Phase 1b swaps the key's
-    // Rust type, which must not change the wire.
-    // Should: encode a member's key as an array of its 32 bytes.
+    // Impact: ingress daemons parse this JSON off
+    // /api/photos/client/membership. RFC-028 Phase 2 changed it once,
+    // behind the route's version floor; another change needs another floor.
+    // Should: encode a member's key as hex of its suite and 32 bytes.
     #[test]
     fn library_member_json_is_frozen() {
         let member = LibraryMember {
             user_id: 7,
-            pubkey: [3u8; 32],
+            kem_key: PublicKeyBundle::x25519_v1([3; 32]),
         };
-        let expected = format!("{{\"user_id\":7,\"pubkey\":[{}]}}", ["3"; 32].join(","));
+        let expected = format!("{{\"user_id\":7,\"kem_key\":\"0000{}\"}}", "03".repeat(32));
         assert_eq!(serde_json::to_string(&member).unwrap(), expected);
+    }
+
+    // Impact: sync state carries the reader's grant to every sidecar.
+    // Should: encode the metadata grant as hex of its canonical bytes, and
+    // a missing one as null.
+    #[test]
+    fn metadata_grant_json_is_canonical_hex() {
+        let grant = Grant::from_x25519_v1(&[1; 32], &[2; 32], &[3; 48]).unwrap();
+        let hex: String = grant
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut state = EncryptedPhotoState {
+            library_id: None,
+            uploaded_by: 1,
+            encrypted_metadata: vec![],
+            metadata_nonce: [0; 12],
+            deleted_at: None,
+            deleted_by: None,
+            metadata_grant: Some(grant),
+            resources: vec![],
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["metadata_grant"], serde_json::json!(hex));
+        state.metadata_grant = None;
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json["metadata_grant"].is_null());
     }
 }

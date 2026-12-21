@@ -101,8 +101,8 @@ pub(crate) struct GrantWork {
     library_id: CustomUUID,
     target: i32,
     target_pubkey: [u8; 32],
-    /// (photo_id, own ephemeral, own wrapped metadata key)
-    meta: Vec<(CustomUUID, [u8; 32], Vec<u8>)>,
+    /// (photo_id, own metadata-key grant)
+    meta: Vec<(CustomUUID, hopnet_crypto::Grant)>,
     /// Own blob-access rows for blocks the target lacks.
     blobs: Vec<hopnet_storage::BlobAccess>,
 }
@@ -138,15 +138,14 @@ async fn access_pass(
     for work in grants {
         let target_pk = hopnet_crypto::PublicKeyBundle::x25519_v1(work.target_pubkey);
         let mut entries = Vec::with_capacity(work.meta.len());
-        for (photo_id, eph, wrapped) in &work.meta {
+        for (photo_id, own) in &work.meta {
             match hopnet_photos_core::crypto::rewrap_metadata_key(
-                photo_id, eph, wrapped, recipient, &target_pk,
+                photo_id, own, recipient, &target_pk,
             ) {
-                Ok((ephemeral_pubkey, encrypted_metadata_key)) => {
+                Ok(grant) => {
                     entries.push(LibraryMetadataGrant {
                         photo_id: photo_id.clone(),
-                        ephemeral_pubkey,
-                        encrypted_metadata_key,
+                        grant,
                     });
                 }
                 // Own wrap unreadable (key mismatch/corruption): skip the
@@ -355,8 +354,8 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO shared_library_invites
-               (library_id, user_id, invited_by, operation_id, ephemeral_pubkey, wrapped_key)
-             VALUES (?1, 2, 1, 'op', x'00', x'00')",
+               (library_id, user_id, invited_by, operation_id, grant)
+             VALUES (?1, 2, 1, 'op', x'00')",
             rusqlite::params![lib],
         )
         .unwrap();
@@ -376,13 +375,18 @@ mod tests {
             )
             .unwrap();
         }
-        // 32-byte ephemerals: own_metadata_wraps validates the shape.
+        // Real grants: own_metadata_wraps decodes them.
         for uid in [1, 3] {
             // uid 3 = stale wrap holder (neither member nor invitee).
             conn.execute(
-                "INSERT INTO photo_metadata_access (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-                 VALUES (?1, ?2, ?3, x'00')",
-                rusqlite::params![live, uid, vec![0xEEu8; 32]],
+                "INSERT INTO photo_metadata_access (photo_id, user_id, grant)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    live,
+                    uid,
+                    hopnet_crypto::Grant::from_x25519_v1(&[uid as u8; 32], &[0xEE; 32], &[0; 48])
+                        .unwrap()
+                ],
             )
             .unwrap();
         }
@@ -395,7 +399,7 @@ mod tests {
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].target, 2);
         assert_eq!(grants[0].target_pubkey, [2u8; 32]);
-        let granted: Vec<_> = grants[0].meta.iter().map(|(p, _, _)| p.clone()).collect();
+        let granted: Vec<_> = grants[0].meta.iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(
             granted,
             vec![live.clone()],

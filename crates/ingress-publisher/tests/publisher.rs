@@ -328,10 +328,13 @@ async fn start_stub() -> (Arc<Stub>, String) {
             .unwrap()
             .push(("membership".into(), bearer(&headers)));
         stub.membership_queries.lock().unwrap().push(query);
-        let pubkey = [0x42u8; 32];
+        let kem_key = hopnet_crypto::PublicKeyBundle::x25519_v1([0x42; 32]);
         axum::Json(LibraryMembership {
             uploaded_by: 7,
-            members: vec![LibraryMember { user_id: 7, pubkey }],
+            members: vec![LibraryMember {
+                user_id: 7,
+                kem_key,
+            }],
         })
     }
 

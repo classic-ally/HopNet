@@ -2,6 +2,7 @@ use hopnet_photos_core::dispatch::{
     EncryptedPhotoState, LibraryMember, LibraryMembership, PhotoChange, SyncBatch,
 };
 
+use hopnet_crypto::{Grant, PublicKeyBundle};
 use hopnet_photos::db::photos;
 
 /// Batch size for sync queries — well below SQLITE_MAX_VARIABLE_NUMBER.
@@ -108,8 +109,7 @@ fn rows_to_changes(
                     metadata_nonce,
                     deleted_at: r.deleted_at,
                     deleted_by: r.deleted_by,
-                    ephemeral_pubkey: r.eph_pubkey,
-                    encrypted_metadata_key: r.enc_meta_key,
+                    metadata_grant: r.metadata_grant,
                     resources: resources.get(&r.photo_id).cloned().unwrap_or_default(),
                 })
             } else {
@@ -132,21 +132,19 @@ pub struct UserLibraryRow {
     pub library_id: hopnet_common::CustomUUID,
     pub encrypted_name: Vec<u8>,
     pub name_nonce: [u8; 12],
-    pub ephemeral_pubkey: [u8; 32],
-    pub wrapped_key: Vec<u8>,
+    pub key_grant: Grant,
     /// Some(inviter) for a pending invite, None for a membership.
     pub invited_by: Option<i32>,
 }
 
-/// `(library_id, encrypted_name, name_nonce, ephemeral_pubkey, wrapped_key,
+/// `(library_id, encrypted_name, name_nonce, key_grant,
 /// invited_by)` straight off the row, before `finish_library_row` checks the
 /// fixed-size fields.
 type LibraryRowCols = (
     hopnet_common::CustomUUID,
     Vec<u8>,
     Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
+    Grant,
     Option<i32>,
 );
 
@@ -159,13 +157,12 @@ fn map_library_row(
         r.get(1)?,
         r.get(2)?,
         r.get(3)?,
-        r.get(4)?,
         invited_by_col.map(|c| r.get(c)).transpose()?,
     ))
 }
 
 fn finish_library_row(
-    (library_id, encrypted_name, nonce, eph, wrapped_key, invited_by): LibraryRowCols,
+    (library_id, encrypted_name, nonce, key_grant, invited_by): LibraryRowCols,
 ) -> Result<UserLibraryRow, String> {
     Ok(UserLibraryRow {
         library_id,
@@ -173,10 +170,7 @@ fn finish_library_row(
         name_nonce: nonce
             .try_into()
             .map_err(|_| "malformed name nonce".to_string())?,
-        ephemeral_pubkey: eph
-            .try_into()
-            .map_err(|_| "malformed ephemeral pubkey".to_string())?,
-        wrapped_key,
+        key_grant,
         invited_by,
     })
 }
@@ -192,7 +186,7 @@ pub fn read_user_libraries(
 
     let mut stmt = conn
         .prepare(
-            "SELECT l.id, l.encrypted_name, l.name_nonce, k.ephemeral_pubkey, k.wrapped_key
+            "SELECT l.id, l.encrypted_name, l.name_nonce, k.grant
              FROM shared_library_members m
              JOIN shared_libraries l ON l.id = m.library_id
              JOIN shared_library_keys k
@@ -211,7 +205,7 @@ pub fn read_user_libraries(
 
     let mut stmt = conn
         .prepare(
-            "SELECT l.id, l.encrypted_name, l.name_nonce, i.ephemeral_pubkey, i.wrapped_key,
+            "SELECT l.id, l.encrypted_name, l.name_nonce, i.grant,
                     i.invited_by
              FROM shared_library_invites i
              JOIN shared_libraries l ON l.id = i.library_id
@@ -219,7 +213,7 @@ pub fn read_user_libraries(
         )
         .map_err(|e| format!("prepare invites: {e:?}"))?;
     let rows = stmt
-        .query_map(rusqlite::params![user_id], |r| map_library_row(r, Some(5)))
+        .query_map(rusqlite::params![user_id], |r| map_library_row(r, Some(4)))
         .map_err(|e| format!("invites: {e:?}"))?;
     for row in rows {
         out.push(finish_library_row(
@@ -229,33 +223,22 @@ pub fn read_user_libraries(
     Ok(out)
 }
 
-/// `(ephemeral_pubkey, wrapped_key)` — one X25519 key wrap as stored on a row.
-pub type KeyWrap = ([u8; 32], Vec<u8>);
-
 /// The caller's own library-key wrap for one library (membership only).
 pub fn read_own_library_key(
     pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     user_id: i32,
     library_id: &hopnet_common::CustomUUID,
-) -> Result<Option<KeyWrap>, String> {
+) -> Result<Option<Grant>, String> {
     use rusqlite::OptionalExtension;
     let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
     conn.query_row(
-        "SELECT ephemeral_pubkey, wrapped_key FROM shared_library_keys
+        "SELECT grant FROM shared_library_keys
          WHERE library_id = ?1 AND user_id = ?2",
         rusqlite::params![library_id, user_id],
-        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        |r| r.get(0),
     )
     .optional()
-    .map_err(|e| format!("own key: {e:?}"))?
-    .map(|(eph, wrapped)| {
-        Ok((
-            eph.try_into()
-                .map_err(|_| "malformed ephemeral pubkey".to_string())?,
-            wrapped,
-        ))
-    })
-    .transpose()
+    .map_err(|e| format!("own key: {e:?}"))
 }
 
 /// A mesh user's X25519 pubkey (for invite wrapping). None = unknown user.
@@ -584,7 +567,7 @@ pub fn read_library_membership(
                 .map_err(|e| format!("uploader pubkey: {e:?}"))?;
             vec![LibraryMember {
                 user_id,
-                pubkey: pubkey_from_blob(blob)?,
+                kem_key: PublicKeyBundle::x25519_v1(pubkey_from_blob(blob)?),
             }]
         }
         Some(lib) => {
@@ -621,7 +604,7 @@ pub fn read_library_membership(
                 let (uid, blob) = row.map_err(|e| format!("member row: {e:?}"))?;
                 members.push(LibraryMember {
                     user_id: uid,
-                    pubkey: pubkey_from_blob(blob)?,
+                    kem_key: PublicKeyBundle::x25519_v1(pubkey_from_blob(blob)?),
                 });
             }
             members
@@ -637,6 +620,13 @@ pub fn read_library_membership(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A placeholder grant to test user `user_id`, whose key is
+    /// `[user_id; 32]`; `ephemeral` and `wrapped` tell grants apart.
+    fn test_grant(user_id: i32, ephemeral: u8, wrapped: u8) -> hopnet_crypto::Grant {
+        hopnet_crypto::Grant::from_x25519_v1(&[user_id as u8; 32], &[ephemeral; 32], &[wrapped; 48])
+            .unwrap()
+    }
 
     #[test]
     fn extended_boundary_batch_does_not_skip_later_heights() {
@@ -743,8 +733,7 @@ mod tests {
             }],
             metadata_access: vec![hopnet_photos::envelopes::MetadataAccessEntry {
                 user_id: 7,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(7, 0x42, 0xFF),
             }],
             operation_id: hopnet_common::CustomUUID::new(None),
             cloud_fingerprint: None,

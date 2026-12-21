@@ -85,15 +85,13 @@ pub struct PhotoResourceOp {
 }
 
 /// Per-user metadata key wrap for the `photo_metadata_access` table.
-/// Mirrors `BlobAccess` but is user_id-keyed rather than pubkey-keyed
-/// (the photos projection knows users, the substrate doesn't).
+/// Mirrors `BlobAccess` but is user_id-keyed (the photos projection knows
+/// users, the substrate doesn't); the handlers check that the grant names
+/// that user's key.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MetadataAccessEntry {
     pub user_id: i32,
-    /// Fresh per-wrap ephemeral X25519 pubkey (32 bytes).
-    pub ephemeral_pubkey: [u8; 32],
-    /// ChaCha20-Poly1305(wrap_key, nonce, metadata_key) — 48 bytes.
-    pub encrypted_metadata_key: Vec<u8>,
+    pub grant: hopnet_crypto::Grant,
 }
 
 // --- photo_delete ---
@@ -279,17 +277,14 @@ pub struct PhotoCleanupExpiredPayload {
 
 // --- shared-library membership lifecycle ---
 
-/// One user's X25519 ECDH wrap of a library key (`WrapDomain::PHOTO_LIBRARY`,
+/// One user's grant of a library key (`WrapDomain::PHOTO_LIBRARY`,
 /// wrap id = library id bytes). Rides create (creator) and invite
 /// (invitee) payloads; lands in `shared_library_keys` /
 /// `shared_library_invites`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryKeyWrap {
     pub user_id: i32,
-    /// Fresh per-wrap ephemeral X25519 pubkey (32 bytes).
-    pub ephemeral_pubkey: [u8; 32],
-    /// ChaCha20-Poly1305(wrap_key, nonce, library_key) — 48 bytes.
-    pub wrapped_key: Vec<u8>,
+    pub grant: hopnet_crypto::Grant,
 }
 
 /// Mint a shared library: row + creator membership + creator's key wrap.
@@ -356,9 +351,7 @@ pub struct LibraryRemoveMemberPayload {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryMetadataGrant {
     pub photo_id: CustomUUID,
-    pub ephemeral_pubkey: [u8; 32],
-    /// ChaCha20-Poly1305 wrap of the per-photo metadata key — 48 bytes.
-    pub encrypted_metadata_key: Vec<u8>,
+    pub grant: hopnet_crypto::Grant,
 }
 
 /// One data block's blob-key grant for a grant target. The grant names its
@@ -398,9 +391,16 @@ pub struct LibraryAccessRevokePayload {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hopnet_common::Blake3Hash;
+
+    /// A placeholder grant to test user `user_id`, whose key is
+    /// `[user_id; 32]`; `ephemeral` and `wrapped` tell grants apart.
+    pub(crate) fn test_grant(user_id: i32, ephemeral: u8, wrapped: u8) -> hopnet_crypto::Grant {
+        hopnet_crypto::Grant::from_x25519_v1(&[user_id as u8; 32], &[ephemeral; 32], &[wrapped; 48])
+            .unwrap()
+    }
 
     /// Wire-freeze guard: encodes a minimal PhotoDeletePayload (the
     /// simplest payload type — two fixed UUIDs), asserts the exact byte
@@ -440,23 +440,34 @@ mod tests {
         );
     }
 
-    /// Golden bytes for MetadataAccessEntry — pins the fixed-size array
-    /// encoding ([u8; 32] has no length prefix) and the i32 signed-varint
-    /// encoding (user_id=1 → zigzag(1)=2 → varint 0x02).
+    /// How `test_grant(1, ephemeral, wrapped)` lands in a bincode envelope:
+    /// length, suite 0, the recipient's key id, encapsulation, wrapped key.
+    fn expected_grant(ephemeral: u8, wrapped: u8) -> Vec<u8> {
+        let mut out = vec![0x72, 0x00, 0x00]; // len 114 (varint), suite (u16 BE)
+        out.extend_from_slice(&USER_1_KEY_ID);
+        out.extend_from_slice(&[ephemeral; 32]);
+        out.extend_from_slice(&[wrapped; 48]);
+        out
+    }
+
+    /// The key id of the X25519 key `[1; 32]`.
+    const USER_1_KEY_ID: [u8; 32] = [
+        148, 42, 255, 13, 139, 15, 162, 252, 205, 252, 130, 138, 126, 202, 99, 58, 107, 188, 92,
+        23, 214, 69, 253, 250, 144, 114, 14, 239, 207, 223, 49, 82,
+    ];
+
+    // Should: encode MetadataAccessEntry as signed-varint user_id, then the
+    // length-prefixed canonical grant.
     #[test]
     fn metadata_access_entry_golden_bytes() {
         let entry = MetadataAccessEntry {
             user_id: 1,
-            ephemeral_pubkey: [0xAB; 32],
-            encrypted_metadata_key: vec![0xCC; 48],
+            grant: test_grant(1, 0xAB, 0xCC),
         };
         let encoded = bincode::serde::encode_to_vec(&entry, bincode::config::standard())
             .expect("golden encode must succeed");
-        // user_id signed varint(0x02) + [u8; 32] raw + Vec len varint(48) + 48 bytes
         let mut expected = vec![0x02u8]; // user_id = 1 (signed varint zigzag)
-        expected.extend_from_slice(&[0xAB; 32]); // ephemeral_pubkey — no length prefix
-        expected.push(0x30); // vec len 48 (varint)
-        expected.extend_from_slice(&[0xCC; 48]); // encrypted_metadata_key
+        expected.extend(expected_grant(0xAB, 0xCC));
         assert_eq!(encoded, expected, "MetadataAccessEntry wire format changed");
     }
 
@@ -485,8 +496,7 @@ mod tests {
                 }],
                 metadata_access: vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x42; 32],
-                    encrypted_metadata_key: vec![0xFF; 48],
+                    grant: test_grant(1, 0x42, 0xFF),
                 }],
                 operation_id: CustomUUID::retention_cutoff(2),
                 cloud_fingerprint: Some([0x5A; 32]),
@@ -696,22 +706,19 @@ mod tests {
         assert_eq!(scoped_bytes.len(), encoded.len() + 17);
     }
 
-    // Should: encode LibraryKeyWrap as signed-varint user_id, raw 32-byte
-    // ephemeral pubkey (no length prefix), then length-prefixed wrapped key.
+    // Should: encode LibraryKeyWrap as signed-varint user_id, then the
+    // length-prefixed canonical grant.
     // Impact: this struct nests inside create and invite payloads — a
     // positional shift here corrupts both wire formats at once.
     #[test]
     fn library_key_wrap_golden_bytes() {
         let wrap = LibraryKeyWrap {
             user_id: 1,
-            ephemeral_pubkey: [0xAB; 32],
-            wrapped_key: vec![0xCC; 48],
+            grant: test_grant(1, 0xAB, 0xCC),
         };
         let encoded = bincode::serde::encode_to_vec(&wrap, bincode::config::standard()).unwrap();
         let mut expected = vec![0x02u8]; // user_id = 1 (signed varint zigzag)
-        expected.extend_from_slice(&[0xAB; 32]); // ephemeral_pubkey — no length prefix
-        expected.push(0x30); // vec len 48 (varint)
-        expected.extend_from_slice(&[0xCC; 48]);
+        expected.extend(expected_grant(0xAB, 0xCC));
         assert_eq!(encoded, expected, "LibraryKeyWrap wire format changed");
     }
 
@@ -726,8 +733,7 @@ mod tests {
             name_nonce: [0xA1; 12],
             creator_key: LibraryKeyWrap {
                 user_id: 1,
-                ephemeral_pubkey: [0xAB; 32],
-                wrapped_key: vec![0xCC; 48],
+                grant: test_grant(1, 0xAB, 0xCC),
             },
             operation_id: "00000000-0000-0000-0000-0000000000c2".parse().unwrap(),
         };
@@ -739,9 +745,7 @@ mod tests {
         expected.extend_from_slice(&[0xEE; 4]);
         expected.extend_from_slice(&[0xA1; 12]); // name_nonce — no length prefix
         expected.push(0x02); // creator_key.user_id = 1
-        expected.extend_from_slice(&[0xAB; 32]);
-        expected.push(0x30); // wrapped_key len 48
-        expected.extend_from_slice(&[0xCC; 48]);
+        expected.extend(expected_grant(0xAB, 0xCC));
         expected.push(0x10); // varint(16) — operation_id
         expected.extend_from_slice(&[0u8; 15]);
         expected.push(0xc2);
@@ -776,8 +780,7 @@ mod tests {
             library_id: lib.clone(),
             invitee: LibraryKeyWrap {
                 user_id: 2,
-                ephemeral_pubkey: [0x11; 32],
-                wrapped_key: vec![0x22; 48],
+                grant: test_grant(2, 0x11, 0x22),
             },
             operation_id: op.clone(),
         });
@@ -800,8 +803,7 @@ mod tests {
             user_id: 2,
             entries: vec![LibraryMetadataGrant {
                 photo_id: "00000000-0000-0000-0000-0000000000d3".parse().unwrap(),
-                ephemeral_pubkey: [0x33; 32],
-                encrypted_metadata_key: vec![0x44; 48],
+                grant: test_grant(2, 0x33, 0x44),
             }],
             blob_wraps: vec![LibraryBlobGrant {
                 data_block_id: "00000000-0000-0000-0000-0000000000d4".parse().unwrap(),
@@ -822,8 +824,7 @@ mod tests {
     fn access_entry(user_id: i32) -> MetadataAccessEntry {
         MetadataAccessEntry {
             user_id,
-            ephemeral_pubkey: [0x5C; 32],
-            encrypted_metadata_key: vec![0x77; 48],
+            grant: test_grant(user_id, 0x5C, 0x77),
         }
     }
 

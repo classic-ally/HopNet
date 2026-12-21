@@ -141,7 +141,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         conn.execute_batch(
-            "CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT);
+            "CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, x25519_pubkey BLOB);
              CREATE TABLE nodes (node_id INTEGER PRIMARY KEY);",
         )
         .unwrap();

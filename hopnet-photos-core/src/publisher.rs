@@ -364,7 +364,11 @@ pub async fn publish_photo_add(
 
     let membership = dispatch.fetch_library_members(library_id.clone()).await?;
     let uploaded_by = membership.uploaded_by;
-    let recipient_pubkeys: Vec<_> = membership.members.iter().map(|m| m.kem_key()).collect();
+    let recipient_pubkeys: Vec<_> = membership
+        .members
+        .iter()
+        .map(|m| m.kem_key.clone())
+        .collect();
 
     validate_request(
         req.asset,
@@ -415,11 +419,9 @@ pub async fn publish_photo_add(
         .members
         .iter()
         .map(|m| {
-            let (eph, wrapped) = wrap_metadata_key(&photo_id, &m.kem_key(), &metadata_key)?;
             Ok(MetadataAccessEntry {
                 user_id: m.user_id,
-                ephemeral_pubkey: eph,
-                encrypted_metadata_key: wrapped,
+                grant: wrap_metadata_key(&photo_id, &m.kem_key, &metadata_key)?,
             })
         })
         .collect::<Result<_, PhotosCoreError>>()?;
@@ -559,7 +561,11 @@ pub async fn publish_photo_edit(
 
     let membership = dispatch.fetch_library_members(library_id.clone()).await?;
     validate_edit(&req, &membership, library_id.as_ref())?;
-    let recipient_pubkeys: Vec<_> = membership.members.iter().map(|m| m.kem_key()).collect();
+    let recipient_pubkeys: Vec<_> = membership
+        .members
+        .iter()
+        .map(|m| m.kem_key.clone())
+        .collect();
 
     // Fresh key + fresh wraps, or neither. Replacing the ciphertext while
     // leaving the stored wraps pointing at the old key would make the
@@ -572,11 +578,9 @@ pub async fn publish_photo_edit(
                 .members
                 .iter()
                 .map(|m| {
-                    let (eph, wrapped) = wrap_metadata_key(&photo_id, &m.kem_key(), &key)?;
                     Ok(MetadataAccessEntry {
                         user_id: m.user_id,
-                        ephemeral_pubkey: eph,
-                        encrypted_metadata_key: wrapped,
+                        grant: wrap_metadata_key(&photo_id, &m.kem_key, &key)?,
                     })
                 })
                 .collect::<Result<_, PhotosCoreError>>()?;
@@ -690,11 +694,11 @@ mod tests {
     }
 
     fn fixed_members() -> Vec<LibraryMember> {
-        let pubkey = *UserCustody::from_keychain(&[0xAB; 32])
-            .kem_key()
-            .as_legacy_bytes()
-            .unwrap();
-        vec![LibraryMember { user_id: 1, pubkey }]
+        let kem_key = UserCustody::from_keychain(&[0xAB; 32]).kem_key();
+        vec![LibraryMember {
+            user_id: 1,
+            kem_key,
+        }]
     }
 
     impl MockDispatch {
@@ -982,7 +986,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let other_member = LibraryMember {
             user_id: 99,
-            pubkey: fixed_members()[0].pubkey,
+            kem_key: fixed_members()[0].kem_key.clone(),
         };
         let dispatch = MockDispatch::new(dir).with_members(vec![other_member]);
         let asset = test_asset();
@@ -1074,13 +1078,8 @@ mod tests {
         let entry = &decoded.entries[0];
 
         let recipient = UserCustody::from_keychain(&[0xAB; 32]);
-        let key = unwrap_metadata_key(
-            &entry.photo_id,
-            &entry.metadata_access[0].ephemeral_pubkey,
-            &entry.metadata_access[0].encrypted_metadata_key,
-            &recipient,
-        )
-        .unwrap();
+        let key = unwrap_metadata_key(&entry.photo_id, &entry.metadata_access[0].grant, &recipient)
+            .unwrap();
         let decrypted = key
             .decrypt(&entry.metadata_nonce, &entry.encrypted_metadata)
             .unwrap();
@@ -1157,13 +1156,8 @@ mod tests {
         assert_eq!(entry.metadata_access.len(), 1, "one member, one wrap");
 
         let recipient = UserCustody::from_keychain(&[0xAB; 32]);
-        let key = unwrap_metadata_key(
-            &entry.photo_id,
-            &entry.metadata_access[0].ephemeral_pubkey,
-            &entry.metadata_access[0].encrypted_metadata_key,
-            &recipient,
-        )
-        .unwrap();
+        let key = unwrap_metadata_key(&entry.photo_id, &entry.metadata_access[0].grant, &recipient)
+            .unwrap();
         let decrypted = key
             .decrypt(
                 entry.metadata_nonce.as_ref().unwrap(),

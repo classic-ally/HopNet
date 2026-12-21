@@ -1,75 +1,47 @@
 //! Photo key grants over hopnet-crypto (RFC-028).
 //!
 //! Per-photo metadata keys and shared-library keys are sealed under their
-//! own [`WrapDomain`]s, blob keys under the substrate's. Rows and envelopes
-//! keep today's `(ephemeral_pubkey, wrapped_key)` pair (a [`Wrap`]); the
-//! suite-tagged `Grant` encoding is Phase 2's format boundary. Metadata
-//! itself is sealed with [`SymKey::encrypt`].
+//! own [`WrapDomain`]s, blob keys under the substrate's; rows, envelopes and
+//! sync state carry the suite-tagged [`Grant`] itself. Metadata is sealed
+//! with [`SymKey::encrypt`].
 
 use crate::error::PhotosCoreError;
 use hopnet_common::CustomUUID;
 use hopnet_crypto::{Custody, Grant, PublicKeyBundle, SymKey, WrapDomain};
 use hopnet_storage::types::BlobAccess;
 
-/// A row's `(ephemeral_pubkey, wrapped_key)`.
-pub type Wrap = ([u8; 32], Vec<u8>);
-
-fn seal_to(
-    domain: &WrapDomain,
-    id: &CustomUUID,
-    key: &SymKey,
-    to: &PublicKeyBundle,
-) -> Result<Wrap, PhotosCoreError> {
-    let grant = hopnet_crypto::seal(domain, id.as_bytes(), key, to)?;
-    let (ephemeral, wrapped) = grant.to_x25519_v1().ok_or(PhotosCoreError::Encryption)?;
-    Ok((ephemeral, wrapped.to_vec()))
-}
-
-/// A wrap addressed to the custody itself: metadata and library rows don't
-/// store their recipient's key, the reader's own.
-fn own_grant(
-    custody: &dyn Custody,
-    ephemeral: &[u8; 32],
-    wrapped: &[u8],
-) -> Result<Grant, PhotosCoreError> {
-    let own = custody.kem_key();
-    let own = own.as_legacy_bytes().ok_or(PhotosCoreError::Encryption)?;
-    Ok(Grant::from_x25519_v1(own, ephemeral, wrapped)?)
-}
-
 /// Seal a photo's metadata key to a recipient.
 pub fn wrap_metadata_key(
     photo_id: &CustomUUID,
     to: &PublicKeyBundle,
     key: &SymKey,
-) -> Result<Wrap, PhotosCoreError> {
-    seal_to(&WrapDomain::PHOTO_METADATA, photo_id, key, to)
+) -> Result<Grant, PhotosCoreError> {
+    Ok(hopnet_crypto::seal(
+        &WrapDomain::PHOTO_METADATA,
+        photo_id.as_bytes(),
+        key,
+        to,
+    )?)
 }
 
-/// Open the reader's own wrap of a photo's metadata key.
+/// Open the reader's own grant of a photo's metadata key.
 pub fn unwrap_metadata_key(
     photo_id: &CustomUUID,
-    ephemeral_pubkey: &[u8; 32],
-    wrapped: &[u8],
+    grant: &Grant,
     reader: &dyn Custody,
 ) -> Result<SymKey, PhotosCoreError> {
-    let grant = own_grant(reader, ephemeral_pubkey, wrapped)?;
-    Ok(reader.open(&grant, &WrapDomain::PHOTO_METADATA, photo_id.as_bytes())?)
+    Ok(reader.open(grant, &WrapDomain::PHOTO_METADATA, photo_id.as_bytes())?)
 }
 
-/// Convergence: open the reader's own metadata-key wrap and seal it to a
+/// Convergence: open the reader's own metadata-key grant and seal it to a
 /// grant target, without the key leaving custody.
 pub fn rewrap_metadata_key(
     photo_id: &CustomUUID,
-    own_ephemeral: &[u8; 32],
-    own_wrapped: &[u8],
+    own: &Grant,
     reader: &dyn Custody,
     to: &PublicKeyBundle,
-) -> Result<Wrap, PhotosCoreError> {
-    let grant = own_grant(reader, own_ephemeral, own_wrapped)?;
-    let sealed = reader.rewrap(&grant, &WrapDomain::PHOTO_METADATA, photo_id.as_bytes(), to)?;
-    let (ephemeral, wrapped) = sealed.to_x25519_v1().ok_or(PhotosCoreError::Encryption)?;
-    Ok((ephemeral, wrapped.to_vec()))
+) -> Result<Grant, PhotosCoreError> {
+    Ok(reader.rewrap(own, &WrapDomain::PHOTO_METADATA, photo_id.as_bytes(), to)?)
 }
 
 /// Seal a per-blob key to every recipient: one `blob_access` row each.
@@ -108,19 +80,22 @@ pub fn wrap_library_key(
     library_id: &CustomUUID,
     to: &PublicKeyBundle,
     key: &SymKey,
-) -> Result<Wrap, PhotosCoreError> {
-    seal_to(&WrapDomain::PHOTO_LIBRARY, library_id, key, to)
+) -> Result<Grant, PhotosCoreError> {
+    Ok(hopnet_crypto::seal(
+        &WrapDomain::PHOTO_LIBRARY,
+        library_id.as_bytes(),
+        key,
+        to,
+    )?)
 }
 
-/// Open the reader's own wrap of a shared library's key.
+/// Open the reader's own grant of a shared library's key.
 pub fn unwrap_library_key(
     library_id: &CustomUUID,
-    ephemeral_pubkey: &[u8; 32],
-    wrapped: &[u8],
+    grant: &Grant,
     reader: &dyn Custody,
 ) -> Result<SymKey, PhotosCoreError> {
-    let grant = own_grant(reader, ephemeral_pubkey, wrapped)?;
-    Ok(reader.open(&grant, &WrapDomain::PHOTO_LIBRARY, library_id.as_bytes())?)
+    Ok(reader.open(grant, &WrapDomain::PHOTO_LIBRARY, library_id.as_bytes())?)
 }
 
 #[cfg(test)]
@@ -139,14 +114,11 @@ mod tests {
         let (r1, r2) = (reader(1), reader(2));
         let key = SymKey::generate();
         let photo_id = CustomUUID::retention_cutoff(0);
-        let (eph, wrapped) = wrap_metadata_key(&photo_id, &r1.kem_key(), &key).unwrap();
-        assert_eq!(
-            unwrap_metadata_key(&photo_id, &eph, &wrapped, &r1).unwrap(),
-            key
-        );
-        assert!(unwrap_metadata_key(&photo_id, &eph, &wrapped, &r2).is_err());
+        let grant = wrap_metadata_key(&photo_id, &r1.kem_key(), &key).unwrap();
+        assert_eq!(unwrap_metadata_key(&photo_id, &grant, &r1).unwrap(), key);
+        assert!(unwrap_metadata_key(&photo_id, &grant, &r2).is_err());
         let other = CustomUUID::retention_cutoff(1);
-        assert!(unwrap_metadata_key(&other, &eph, &wrapped, &r1).is_err());
+        assert!(unwrap_metadata_key(&other, &grant, &r1).is_err());
     }
 
     // Impact: a metadata-key wrap opened under the library domain (or the
@@ -156,8 +128,8 @@ mod tests {
     fn metadata_and_library_domains_are_separate() {
         let r = reader(1);
         let id = CustomUUID::retention_cutoff(3);
-        let (eph, wrapped) = wrap_metadata_key(&id, &r.kem_key(), &SymKey::generate()).unwrap();
-        assert!(unwrap_library_key(&id, &eph, &wrapped, &r).is_err());
+        let grant = wrap_metadata_key(&id, &r.kem_key(), &SymKey::generate()).unwrap();
+        assert!(unwrap_library_key(&id, &grant, &r).is_err());
     }
 
     // Should: hand the grant target the same metadata key the reader holds.
@@ -166,11 +138,10 @@ mod tests {
         let (owner, member) = (reader(1), reader(2));
         let key = SymKey::generate();
         let photo_id = CustomUUID::retention_cutoff(4);
-        let (eph, wrapped) = wrap_metadata_key(&photo_id, &owner.kem_key(), &key).unwrap();
-        let (eph, wrapped) =
-            rewrap_metadata_key(&photo_id, &eph, &wrapped, &owner, &member.kem_key()).unwrap();
+        let grant = wrap_metadata_key(&photo_id, &owner.kem_key(), &key).unwrap();
+        let grant = rewrap_metadata_key(&photo_id, &grant, &owner, &member.kem_key()).unwrap();
         assert_eq!(
-            unwrap_metadata_key(&photo_id, &eph, &wrapped, &member).unwrap(),
+            unwrap_metadata_key(&photo_id, &grant, &member).unwrap(),
             key
         );
     }

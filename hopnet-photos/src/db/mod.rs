@@ -49,28 +49,39 @@ pub const TABLES: &[&str] = &[
 /// schedule, so two honest nodes legitimately hold different rows.
 /// Nothing here has that property, so `node_local_tables` stays empty
 /// and the trait default is left in place.
-///
-/// Table order matches `TABLES` (dependency order) and is load-bearing:
-/// the section hash rolls up per table in declaration order.
 pub const SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionSpec {
     name: "photos",
+    format_version: 2,
+    tables: SECTION_TABLES,
+};
+
+/// The tables of this projection's section, at every ordinal so far. Order
+/// matches `TABLES` (dependency order) and is load-bearing: the section hash
+/// rolls up per table in declaration order.
+const SECTION_TABLES: &[hopnet_common::TableSpec] = &[
+    hopnet_common::TableSpec::exported("shared_libraries"),
+    hopnet_common::TableSpec::exported("shared_library_members"),
+    hopnet_common::TableSpec::exported("shared_library_keys"),
+    hopnet_common::TableSpec::exported("shared_library_invites"),
+    hopnet_common::TableSpec::exported("photos"),
+    hopnet_common::TableSpec::exported("photo_metadata_access"),
+    hopnet_common::TableSpec::exported("photo_resources"),
+    hopnet_common::TableSpec::exported("photo_operations"),
+    hopnet_common::TableSpec::exported("photo_albums"),
+    hopnet_common::TableSpec::exported("photo_album_entries"),
+    hopnet_common::TableSpec::exported("photo_favorites"),
+    hopnet_common::TableSpec::exported("photo_changes"),
+    hopnet_common::TableSpec::exported("photo_view_changes"),
+    hopnet_common::TableSpec::exported("photo_ingress_responsibility"),
+];
+
+/// The photos section as sealed by 2026.10.14 and 2026.10.15 (ordinal 1):
+/// raw X25519 wraps. FROZEN — the import mapping for photos@1 artifacts;
+/// step 0002 converts their wraps after import.
+pub const PRE_GRANT_SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionSpec {
+    name: "photos",
     format_version: 1,
-    tables: &[
-        hopnet_common::TableSpec::exported("shared_libraries"),
-        hopnet_common::TableSpec::exported("shared_library_members"),
-        hopnet_common::TableSpec::exported("shared_library_keys"),
-        hopnet_common::TableSpec::exported("shared_library_invites"),
-        hopnet_common::TableSpec::exported("photos"),
-        hopnet_common::TableSpec::exported("photo_metadata_access"),
-        hopnet_common::TableSpec::exported("photo_resources"),
-        hopnet_common::TableSpec::exported("photo_operations"),
-        hopnet_common::TableSpec::exported("photo_albums"),
-        hopnet_common::TableSpec::exported("photo_album_entries"),
-        hopnet_common::TableSpec::exported("photo_favorites"),
-        hopnet_common::TableSpec::exported("photo_changes"),
-        hopnet_common::TableSpec::exported("photo_view_changes"),
-        hopnet_common::TableSpec::exported("photo_ingress_responsibility"),
-    ],
+    tables: SECTION_TABLES,
 };
 
 /// This module's schema chain (RFC-020): replay is the only installer.
@@ -78,12 +89,18 @@ pub const SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionS
 /// registry tests.
 pub static CHAIN: hopnet_common::Chain = hopnet_common::Chain {
     module: "photos",
-    steps: &[hopnet_common::Step::sql(
-        1,
-        "init",
-        include_str!("../../migrations/photos/0001_init.sql"),
-    )],
+    steps: &[
+        hopnet_common::Step::sql(
+            1,
+            "init",
+            include_str!("../../migrations/photos/0001_init.sql"),
+        ),
+        hopnet_common::Step::rust(2, "grants", step_0002_grants::grants),
+    ],
 };
+
+#[path = "../../migrations/photos/0002_grants.rs"]
+mod step_0002_grants;
 
 pub mod libraries;
 pub mod photos;
@@ -137,7 +154,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
-             CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT);
+             CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, x25519_pubkey BLOB);
              CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);
              CREATE TABLE nodes (node_id INTEGER PRIMARY KEY);
              CREATE TABLE device_tokens (
@@ -238,15 +255,15 @@ mod tests {
         // signals all hang off shared_libraries + users; dangling parents
         // are rejected.
         conn.execute(
-            "INSERT INTO shared_library_keys (library_id, user_id, ephemeral_pubkey, wrapped_key)
-             VALUES ('lib1', 1, x'00', x'00')",
+            "INSERT INTO shared_library_keys (library_id, user_id, grant)
+             VALUES ('lib1', 1, x'00')",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO shared_library_invites
-               (library_id, user_id, invited_by, operation_id, ephemeral_pubkey, wrapped_key)
-             VALUES ('lib1', 1, 1, 'op-inv', x'00', x'00')",
+               (library_id, user_id, invited_by, operation_id, grant)
+             VALUES ('lib1', 1, 1, 'op-inv', x'00')",
             [],
         )
         .unwrap();
@@ -258,8 +275,8 @@ mod tests {
         .unwrap();
         assert!(
             conn.execute(
-                "INSERT INTO shared_library_keys (library_id, user_id, ephemeral_pubkey, wrapped_key)
-                 VALUES ('nope', 1, x'00', x'00')",
+                "INSERT INTO shared_library_keys (library_id, user_id, grant)
+                 VALUES ('nope', 1, x'00')",
                 [],
             )
             .is_err(),
@@ -268,8 +285,8 @@ mod tests {
         assert!(
             conn.execute(
                 "INSERT INTO shared_library_invites
-                   (library_id, user_id, invited_by, operation_id, ephemeral_pubkey, wrapped_key)
-                 VALUES ('lib1', 99, 1, 'op-x', x'00', x'00')",
+                   (library_id, user_id, invited_by, operation_id, grant)
+                 VALUES ('lib1', 99, 1, 'op-x', x'00')",
                 [],
             )
             .is_err(),
@@ -362,7 +379,9 @@ mod tests {
     fn fingerprint_partial_unique_index_semantics() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;", // isolate index semantics from FK setup
+            // FKs off: isolate index semantics from FK setup.
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE users (user_id INTEGER PRIMARY KEY, x25519_pubkey BLOB);",
         )
         .unwrap();
         CHAIN.install(&conn).unwrap();
@@ -404,7 +423,11 @@ mod tests {
     #[test]
     fn responsibility_partial_unique_index_semantics() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE users (user_id INTEGER PRIMARY KEY, x25519_pubkey BLOB);",
+        )
+        .unwrap();
         CHAIN.install(&conn).unwrap();
 
         let insert = |user: i32, lib: Option<&str>, dev: &str| {
@@ -452,7 +475,11 @@ mod tests {
     #[test]
     fn personal_scope_index_keeps_the_exported_row_order_total() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE users (user_id INTEGER PRIMARY KEY, x25519_pubkey BLOB);",
+        )
+        .unwrap();
         CHAIN.install(&conn).unwrap();
 
         let sql: String = conn
@@ -489,5 +516,102 @@ mod tests {
             .is_err(),
             "two NULL-library rows for one user would make the exported order ambiguous"
         );
+    }
+
+    /// The photos at ordinal 1 with user 2's three raw wraps, all of `raw`
+    /// (ephemeral key, wrapped key).
+    fn v1_wraps(user_key: &[u8; 32], raw: (&[u8], &[u8])) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (user_id INTEGER PRIMARY KEY, x25519_pubkey BLOB);
+             CREATE TABLE device_tokens (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        hopnet_storage::store::CHAIN.install(&conn).unwrap();
+        hopnet_common::chain::replay(&conn, &CHAIN, 1).unwrap();
+        conn.execute("INSERT INTO users VALUES (2, ?1)", [&user_key[..]])
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO shared_libraries VALUES ('lib1', x'00', x'00');
+             INSERT INTO photos (id, uploaded_by, encrypted_metadata, metadata_nonce)
+             VALUES ('ph1', 2, x'00', x'00');",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO photo_metadata_access VALUES ('ph1', 2, ?1, ?2)",
+            "INSERT INTO shared_library_keys VALUES ('lib1', 2, ?1, ?2)",
+            "INSERT INTO shared_library_invites VALUES ('lib1', 2, 2, 'op1', ?1, ?2)",
+        ] {
+            conn.execute(sql, [raw.0, raw.1]).unwrap();
+        }
+        conn
+    }
+
+    // Impact: every photo, library and invite from before the RFC-028
+    // boundary is read through the rows this step writes.
+    // Should: turn raw X25519 wraps into grants that open to the same key
+    // for their user, keeping the invite's other columns.
+    #[test]
+    fn step_0002_converts_raw_wraps_into_grants() {
+        use hopnet_crypto::{Custody, Grant, SymKey, UserCustody, WrapDomain};
+        let bob = UserCustody::from_keychain(&[2; 32]);
+        let key = SymKey::generate();
+        let sealed =
+            hopnet_crypto::seal(&WrapDomain::PHOTO_METADATA, &[7; 16], &key, &bob.kem_key())
+                .unwrap();
+        let (ephemeral, wrapped) = sealed.to_x25519_v1().unwrap();
+        let pubkey = *bob.kem_key().as_legacy_bytes().unwrap();
+        let conn = v1_wraps(&pubkey, (&ephemeral, &wrapped));
+
+        step_0002_grants::grants(&conn).unwrap();
+
+        for table in [
+            "photo_metadata_access",
+            "shared_library_keys",
+            "shared_library_invites",
+        ] {
+            let grant: Grant = conn
+                .query_row(
+                    &format!("SELECT grant FROM {table} WHERE user_id = 2"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(grant.recipient(), bob.kem_key().key_id(), "{table}");
+            let opened = bob
+                .open(&grant, &WrapDomain::PHOTO_METADATA, &[7; 16])
+                .unwrap();
+            assert_eq!(opened, key, "{table}");
+        }
+        let invite: (i32, String) = conn
+            .query_row(
+                "SELECT invited_by, operation_id FROM shared_library_invites",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(invite, (2, "op1".to_string()));
+    }
+
+    // Should: drop a wrap whose user no longer exists.
+    #[test]
+    fn step_0002_drops_wraps_without_a_user() {
+        let conn = v1_wraps(&[2; 32], (&[1; 32], &[3; 48]));
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM users;")
+            .unwrap();
+        step_0002_grants::grants(&conn).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photo_metadata_access", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    // Should not: convert a wrap of the wrong length.
+    #[test]
+    fn step_0002_refuses_a_malformed_wrap() {
+        let conn = v1_wraps(&[2; 32], (&[1; 32], &[3; 47]));
+        assert!(step_0002_grants::grants(&conn).is_err());
     }
 }

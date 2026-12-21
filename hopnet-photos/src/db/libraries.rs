@@ -12,7 +12,7 @@
 
 use crate::envelopes::{LibraryBlobGrant, LibraryMetadataGrant};
 use hopnet_common::CustomUUID;
-use hopnet_crypto::KeyId;
+use hopnet_crypto::{Grant, KeyId};
 use hopnet_projection::DatabaseError;
 use rusqlite::{OptionalExtension, params};
 
@@ -98,15 +98,14 @@ pub fn insert_library_key(
     db_tx: &rusqlite::Transaction,
     library_id: &CustomUUID,
     user_id: i32,
-    ephemeral_pubkey: &[u8; 32],
-    wrapped_key: &[u8],
+    grant: &Grant,
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
             "INSERT OR IGNORE INTO shared_library_keys
-               (library_id, user_id, ephemeral_pubkey, wrapped_key)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![library_id, user_id, ephemeral_pubkey, wrapped_key],
+               (library_id, user_id, grant)
+             VALUES (?1, ?2, ?3)",
+            params![library_id, user_id, grant],
         )
         .map_err(|e| {
             tracing::error!("insert library key ({}, {user_id}) failed: {e}", library_id);
@@ -133,29 +132,20 @@ pub fn delete_library_key(
 }
 
 /// Plain INSERT — a duplicate invite is a deterministic ConflictError.
-#[allow(clippy::too_many_arguments)]
 pub fn insert_invite(
     db_tx: &rusqlite::Transaction,
     library_id: &CustomUUID,
     user_id: i32,
     invited_by: i32,
     operation_id: &CustomUUID,
-    ephemeral_pubkey: &[u8; 32],
-    wrapped_key: &[u8],
+    grant: &Grant,
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
             "INSERT INTO shared_library_invites
-               (library_id, user_id, invited_by, operation_id, ephemeral_pubkey, wrapped_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                library_id,
-                user_id,
-                invited_by,
-                operation_id,
-                ephemeral_pubkey,
-                wrapped_key
-            ],
+               (library_id, user_id, invited_by, operation_id, grant)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![library_id, user_id, invited_by, operation_id, grant],
         )
         .map_err(|e| {
             if is_unique_violation(&e) {
@@ -167,38 +157,23 @@ pub fn insert_invite(
     Ok(())
 }
 
-/// `(ephemeral_pubkey, wrapped_key)` — one X25519 key wrap as stored on a row.
-pub type KeyWrap = ([u8; 32], Vec<u8>);
-
 /// The invitee's library-key wrap parked on the invite row.
 pub fn get_invite_wrap(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
     user_id: i32,
-) -> Result<Option<KeyWrap>, DatabaseError> {
+) -> Result<Option<Grant>, DatabaseError> {
     conn.query_row(
-        "SELECT ephemeral_pubkey, wrapped_key FROM shared_library_invites
+        "SELECT grant FROM shared_library_invites
          WHERE library_id = ?1 AND user_id = ?2",
         params![library_id, user_id],
-        |r| {
-            let eph: Vec<u8> = r.get(0)?;
-            let wrapped: Vec<u8> = r.get(1)?;
-            Ok((eph, wrapped))
-        },
+        |r| r.get(0),
     )
     .optional()
     .map_err(|e| {
         tracing::error!("get invite wrap ({}, {user_id}) failed: {e}", library_id);
         DatabaseError::classified(&e, DatabaseError::RecallError)
-    })?
-    .map(|(eph, wrapped)| {
-        let eph: [u8; 32] = eph.try_into().map_err(|_| {
-            tracing::error!("invite wrap ({library_id}, {user_id}): malformed ephemeral pubkey");
-            DatabaseError::RecallError
-        })?;
-        Ok((eph, wrapped))
     })
-    .transpose()
 }
 
 pub fn delete_invite(
@@ -240,14 +215,9 @@ pub fn insert_metadata_access_grant(
     db_tx
         .execute(
             "INSERT OR IGNORE INTO photo_metadata_access
-               (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                grant.photo_id,
-                user_id,
-                grant.ephemeral_pubkey,
-                grant.encrypted_metadata_key
-            ],
+               (photo_id, user_id, grant)
+             VALUES (?1, ?2, ?3)",
+            params![grant.photo_id, user_id, grant.grant],
         )
         .map_err(|e| {
             tracing::error!(
@@ -559,8 +529,8 @@ pub fn stale_access_rows(
     Ok((photos, blocks))
 }
 
-/// A photo's metadata-key wrap, tagged with the photo it belongs to.
-pub type PhotoMetadataWrap = (CustomUUID, [u8; 32], Vec<u8>);
+/// A photo's metadata-key grant, tagged with the photo it belongs to.
+pub type PhotoMetadataGrant = (CustomUUID, Grant);
 
 /// The worker's own unwrap inputs: its metadata-access rows for a photo
 /// set. Photos the caller has no wrap for are absent from the result
@@ -569,11 +539,11 @@ pub fn own_metadata_wraps(
     conn: &rusqlite::Connection,
     user_id: i32,
     photo_ids: &[CustomUUID],
-) -> Result<Vec<PhotoMetadataWrap>, DatabaseError> {
+) -> Result<Vec<PhotoMetadataGrant>, DatabaseError> {
     let mut out = Vec::with_capacity(photo_ids.len());
     let mut stmt = conn
         .prepare(
-            "SELECT ephemeral_pubkey, encrypted_metadata_key FROM photo_metadata_access
+            "SELECT grant FROM photo_metadata_access
              WHERE photo_id = ?1 AND user_id = ?2",
         )
         .map_err(|e| {
@@ -581,19 +551,15 @@ pub fn own_metadata_wraps(
             DatabaseError::classified(&e, DatabaseError::RecallError)
         })?;
     for photo_id in photo_ids {
-        let row: Option<(Vec<u8>, Vec<u8>)> = stmt
-            .query_row(params![photo_id, user_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let grant: Option<Grant> = stmt
+            .query_row(params![photo_id, user_id], |r| r.get(0))
             .optional()
             .map_err(|e| {
                 tracing::error!("own_metadata_wraps {photo_id}: {e}");
                 DatabaseError::classified(&e, DatabaseError::RecallError)
             })?;
-        if let Some((eph, wrapped)) = row {
-            let eph: [u8; 32] = eph.try_into().map_err(|_| {
-                tracing::error!("own wrap {photo_id}: malformed ephemeral pubkey");
-                DatabaseError::RecallError
-            })?;
-            out.push((photo_id.clone(), eph, wrapped));
+        if let Some(grant) = grant {
+            out.push((photo_id.clone(), grant));
         }
     }
     Ok(out)
@@ -635,7 +601,7 @@ pub fn library_photos_for_member(
             "SELECT p.id, 0,
                     p.id, p.library_id, p.uploaded_by, p.encrypted_metadata,
                     p.metadata_nonce, p.deleted_at, p.deleted_by,
-                    pma.ephemeral_pubkey, pma.encrypted_metadata_key
+                    pma.grant
              FROM photos p
              JOIN photo_metadata_access pma
                  ON pma.photo_id = p.id AND pma.user_id = ?2
@@ -716,6 +682,7 @@ fn collect_query<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelopes::tests::test_grant;
 
     fn fixture() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -772,9 +739,9 @@ mod tests {
 
     fn add_meta_access(conn: &rusqlite::Connection, photo: &str, user: i32) {
         conn.execute(
-            "INSERT INTO photo_metadata_access (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-             VALUES (?1, ?2, x'00', x'00')",
-            params![photo, user],
+            "INSERT INTO photo_metadata_access (photo_id, user_id, grant)
+             VALUES (?1, ?2, ?3)",
+            params![photo, user, test_grant(user, 0, 0)],
         )
         .unwrap();
     }
@@ -799,8 +766,8 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO shared_library_invites
-               (library_id, user_id, invited_by, operation_id, ephemeral_pubkey, wrapped_key)
-             VALUES (?1, 2, 1, 'op', x'00', x'00')",
+               (library_id, user_id, invited_by, operation_id, grant)
+             VALUES (?1, 2, 1, 'op', x'00')",
             params![lib],
         )
         .unwrap();

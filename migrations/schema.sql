@@ -394,31 +394,6 @@ CREATE TABLE shared_library_members (
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
 
-CREATE TABLE shared_library_keys (
-            library_id               TEXT NOT NULL,
-            user_id                  INTEGER NOT NULL,
-            ephemeral_pubkey         BLOB NOT NULL,        -- 32-byte X25519
-            wrapped_key              BLOB NOT NULL,        -- 48 bytes (32 key + 16 tag)
-
-            PRIMARY KEY (library_id, user_id),
-            FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
-            FOREIGN KEY (user_id) REFERENCES users(user_id)
-        );
-
-CREATE TABLE shared_library_invites (
-            library_id               TEXT NOT NULL,
-            user_id                  INTEGER NOT NULL,     -- invitee
-            invited_by               INTEGER NOT NULL,
-            operation_id             TEXT NOT NULL,        -- UUIDv7, audit/ordering
-            ephemeral_pubkey         BLOB NOT NULL,        -- invitee's library-key wrap
-            wrapped_key              BLOB NOT NULL,
-
-            PRIMARY KEY (library_id, user_id),
-            FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
-            FOREIGN KEY (user_id) REFERENCES users(user_id),
-            FOREIGN KEY (invited_by) REFERENCES users(user_id)
-        );
-
 CREATE TABLE photos (
             id                       TEXT PRIMARY KEY,     -- UUIDv7 (upload timestamp)
             library_id               TEXT,                 -- NULL = personal library
@@ -452,17 +427,6 @@ CREATE UNIQUE INDEX idx_photos_fp_personal ON photos(cloud_fingerprint)
 
 CREATE UNIQUE INDEX idx_photos_fp_shared ON photos(library_id, cloud_fingerprint)
             WHERE library_id IS NOT NULL AND cloud_fingerprint IS NOT NULL;
-
-CREATE TABLE photo_metadata_access (
-            photo_id                 TEXT NOT NULL,
-            user_id                  INTEGER NOT NULL,
-            ephemeral_pubkey         BLOB NOT NULL,         -- 32-byte X25519
-            encrypted_metadata_key   BLOB NOT NULL,         -- 48 bytes (32 key + 16 tag)
-
-            PRIMARY KEY (photo_id, user_id),
-            FOREIGN KEY (photo_id) REFERENCES photos(id),
-            FOREIGN KEY (user_id) REFERENCES users(user_id)
-        );
 
 CREATE TABLE photo_resources (
             photo_id                 TEXT NOT NULL,
@@ -566,6 +530,39 @@ CREATE TABLE photo_ingress_responsibility (
 CREATE UNIQUE INDEX idx_ingress_resp_personal
             ON photo_ingress_responsibility(user_id)
             WHERE library_id IS NULL;
+
+CREATE TABLE "photo_metadata_access" (
+            photo_id                 TEXT NOT NULL,
+            user_id                  INTEGER NOT NULL,
+            grant                    BLOB NOT NULL,         -- canonical Grant of the metadata key
+
+            PRIMARY KEY (photo_id, user_id),
+            FOREIGN KEY (photo_id) REFERENCES photos(id),
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
+        );
+
+CREATE TABLE "shared_library_keys" (
+            library_id               TEXT NOT NULL,
+            user_id                  INTEGER NOT NULL,
+            grant                    BLOB NOT NULL,        -- canonical Grant of the library key
+
+            PRIMARY KEY (library_id, user_id),
+            FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
+        );
+
+CREATE TABLE "shared_library_invites" (
+            library_id               TEXT NOT NULL,
+            user_id                  INTEGER NOT NULL,     -- invitee
+            invited_by               INTEGER NOT NULL,
+            operation_id             TEXT NOT NULL,        -- UUIDv7, audit/ordering
+            grant                    BLOB NOT NULL,        -- canonical Grant of the library key to the invitee
+
+            PRIMARY KEY (library_id, user_id),
+            FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
+            FOREIGN KEY (user_id) REFERENCES users(user_id),
+            FOREIGN KEY (invited_by) REFERENCES users(user_id)
+        );
 
 CREATE TABLE takeouts (
             id TEXT PRIMARY KEY,

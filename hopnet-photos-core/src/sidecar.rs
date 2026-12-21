@@ -601,19 +601,14 @@ impl SidecarDb {
         changed_at_height: u64,
         state: &EncryptedPhotoState,
     ) -> Result<(), PhotosCoreError> {
-        let meta = match (&state.ephemeral_pubkey, &state.encrypted_metadata_key) {
-            (Some(eph), Some(wrapped)) => {
-                // A decrypt failure anywhere in this chain records the photo as
-                // undecryptable until a later change or explicit re-sync retries it.
-                unwrap_metadata_key(photo_id, eph, wrapped, &*self.reader)
-                    .and_then(|key| {
-                        Ok(key.decrypt(&state.metadata_nonce, &state.encrypted_metadata)?)
-                    })
-                    .and_then(|pt| PhotoMetadata::from_json(&pt))
-                    .ok()
-            }
-            _ => None,
-        };
+        // A decrypt failure anywhere in this chain records the photo as
+        // undecryptable until a later change or explicit re-sync retries it.
+        let meta = state.metadata_grant.as_ref().and_then(|grant| {
+            unwrap_metadata_key(photo_id, grant, &*self.reader)
+                .and_then(|key| Ok(key.decrypt(&state.metadata_nonce, &state.encrypted_metadata)?))
+                .and_then(|pt| PhotoMetadata::from_json(&pt))
+                .ok()
+        });
 
         let undecryptable = if meta.is_some() { 0 } else { 1 };
         conn.execute(
@@ -721,7 +716,7 @@ mod tests {
     use crate::crypto::wrap_metadata_key;
     use crate::metadata::PhotoMetadata;
     use hopnet_common::CustomUUID;
-    use hopnet_crypto::{SymKey, UserCustody};
+    use hopnet_crypto::{Grant, SymKey, UserCustody};
 
     fn new_reader() -> std::sync::Arc<UserCustody> {
         std::sync::Arc::new(UserCustody::from_keychain(&[0xAB; 32]))
@@ -741,7 +736,7 @@ mod tests {
         };
         let key = SymKey::generate();
         let (nonce, encrypted) = key.encrypt(&meta.to_json().unwrap()).unwrap();
-        let (eph, wrapped) = wrap_metadata_key(photo_id, &reader.kem_key(), &key).unwrap();
+        let grant = wrap_metadata_key(photo_id, &reader.kem_key(), &key).unwrap();
         EncryptedPhotoState {
             library_id: None,
             uploaded_by: 1,
@@ -749,8 +744,7 @@ mod tests {
             metadata_nonce: nonce,
             deleted_at: deleted_at.map(|s| s.to_string()),
             deleted_by: if deleted_at.is_some() { Some(1) } else { None },
-            ephemeral_pubkey: Some(eph),
-            encrypted_metadata_key: Some(wrapped),
+            metadata_grant: Some(grant),
             resources: vec![(0, CustomUUID::retention_cutoff(100))],
         }
     }
@@ -831,8 +825,7 @@ mod tests {
                     metadata_nonce: [0u8; 12],
                     deleted_at: None,
                     deleted_by: None,
-                    ephemeral_pubkey: None,
-                    encrypted_metadata_key: None,
+                    metadata_grant: None,
                     resources: vec![],
                 }),
             }],
@@ -906,8 +899,9 @@ mod tests {
             metadata_nonce: [0xA1; 12],
             deleted_at: None,
             deleted_by: None,
-            ephemeral_pubkey: Some([0x42; 32]),
-            encrypted_metadata_key: Some(vec![0xFF; 48]),
+            metadata_grant: Some(
+                Grant::from_x25519_v1(&[0xAB; 32], &[0x42; 32], &[0xFF; 48]).unwrap(),
+            ),
             resources: vec![],
         };
 
@@ -1027,7 +1021,7 @@ mod tests {
         };
         let key = SymKey::generate();
         let (nonce, encrypted) = key.encrypt(&meta.to_json().unwrap()).unwrap();
-        let (eph, wrapped) = wrap_metadata_key(photo_id, &reader.kem_key(), &key).unwrap();
+        let grant = wrap_metadata_key(photo_id, &reader.kem_key(), &key).unwrap();
         EncryptedPhotoState {
             library_id: None,
             uploaded_by: 1,
@@ -1035,8 +1029,7 @@ mod tests {
             metadata_nonce: nonce,
             deleted_at: None,
             deleted_by: None,
-            ephemeral_pubkey: Some(eph),
-            encrypted_metadata_key: Some(wrapped),
+            metadata_grant: Some(grant),
             resources,
         }
     }
@@ -1336,8 +1329,7 @@ mod tests {
         deleted_state.deleted_at = Some("2025-04-10T00:00:00Z".into());
         deleted_state.deleted_by = Some(1);
         let mut opaque_state = make_state_with(&opaque, &reader, "2025-04-03T00:00:00Z", 0, vec![]);
-        opaque_state.ephemeral_pubkey = None;
-        opaque_state.encrypted_metadata_key = None;
+        opaque_state.metadata_grant = None;
 
         hydrate_all(
             &db,

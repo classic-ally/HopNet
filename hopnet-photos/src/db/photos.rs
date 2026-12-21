@@ -518,26 +518,21 @@ fn upsert_metadata_access_row(
     photo_id: &CustomUUID,
     entry: &MetadataAccessEntry,
 ) -> Result<(), DatabaseError> {
-    db_tx.execute(
-        "INSERT INTO photo_metadata_access (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(photo_id, user_id) DO UPDATE SET
-             ephemeral_pubkey = ?3, encrypted_metadata_key = ?4",
-        params![
-            photo_id,
-            entry.user_id,
-            entry.ephemeral_pubkey,
-            entry.encrypted_metadata_key,
-        ],
-    )
-    .map_err(|e| {
-        tracing::error!(
-            "upsert photo_metadata_access ({}, user {}) failed: {e}",
-            photo_id,
-            entry.user_id,
-        );
-        DatabaseError::classified(&e, DatabaseError::InsertError)
-    })?;
+    db_tx
+        .execute(
+            "INSERT INTO photo_metadata_access (photo_id, user_id, grant)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(photo_id, user_id) DO UPDATE SET grant = ?3",
+            params![photo_id, entry.user_id, entry.grant],
+        )
+        .map_err(|e| {
+            tracing::error!(
+                "upsert photo_metadata_access ({}, user {}) failed: {e}",
+                photo_id,
+                entry.user_id,
+            );
+            DatabaseError::classified(&e, DatabaseError::InsertError)
+        })?;
     Ok(())
 }
 
@@ -1025,13 +1020,12 @@ pub struct ChangeRow {
     pub metadata_nonce: Option<[u8; 12]>,
     pub deleted_at: Option<String>,
     pub deleted_by: Option<i32>,
-    pub eph_pubkey: Option<[u8; 32]>,
-    pub enc_meta_key: Option<Vec<u8>>,
+    /// The user's own grant of the photo's metadata key, if any.
+    pub metadata_grant: Option<hopnet_crypto::Grant>,
 }
 
 pub(crate) fn map_change_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRow> {
     let nonce_blob: Option<Vec<u8>> = row.get(6)?;
-    let eph_blob: Option<Vec<u8>> = row.get(9)?;
     Ok(ChangeRow {
         photo_id: row.get(0)?,
         changed_at_height: row.get(1)?,
@@ -1042,8 +1036,7 @@ pub(crate) fn map_change_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Change
         metadata_nonce: nonce_blob.and_then(|b| b.try_into().ok()),
         deleted_at: row.get(7)?,
         deleted_by: row.get(8)?,
-        eph_pubkey: eph_blob.and_then(|b| b.try_into().ok()),
-        enc_meta_key: row.get(10)?,
+        metadata_grant: row.get(9)?,
     })
 }
 
@@ -1062,7 +1055,7 @@ pub fn query_changes(
             "SELECT pc.photo_id, pc.changed_at_height,
                     p.id, p.library_id, p.uploaded_by, p.encrypted_metadata,
                     p.metadata_nonce, p.deleted_at, p.deleted_by,
-                    pma.ephemeral_pubkey, pma.encrypted_metadata_key
+                    pma.grant
              FROM photo_changes pc
              LEFT JOIN photos p ON p.id = pc.photo_id
              LEFT JOIN photo_metadata_access pma
@@ -1123,7 +1116,7 @@ pub fn query_changes(
                 "SELECT pc.photo_id, pc.changed_at_height,
                         p.id, p.library_id, p.uploaded_by, p.encrypted_metadata,
                         p.metadata_nonce, p.deleted_at, p.deleted_by,
-                        pma.ephemeral_pubkey, pma.encrypted_metadata_key
+                        pma.grant
                  FROM photo_changes pc
                  LEFT JOIN photos p ON p.id = pc.photo_id
                  LEFT JOIN photo_metadata_access pma
@@ -1218,6 +1211,7 @@ pub fn read_current_height(conn: &rusqlite::Connection) -> Result<u64, DatabaseE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelopes::tests::test_grant;
     use crate::envelopes::{PhotoAddEntry, PhotoResourceOp};
     use hopnet_common::Blake3Hash;
     use hopnet_crypto::Custody;
@@ -1278,8 +1272,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1322,8 +1315,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1389,8 +1381,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1450,8 +1441,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1526,8 +1516,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1567,8 +1556,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1654,8 +1642,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
@@ -1717,9 +1704,9 @@ mod tests {
         for uid in [1, 2] {
             conn.execute(
                 "INSERT INTO photo_metadata_access
-                   (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-                 VALUES (?1, ?2, x'00', x'00')",
-                rusqlite::params![photo_id, uid],
+                   (photo_id, user_id, grant)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![photo_id, uid, test_grant(uid, 0, 0)],
             )
             .unwrap();
         }
@@ -1748,9 +1735,9 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO photo_metadata_access
-               (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-             VALUES (?1, 2, x'00', x'00')",
-            rusqlite::params![filler],
+               (photo_id, user_id, grant)
+             VALUES (?1, 2, ?2)",
+            rusqlite::params![filler, test_grant(2, 0, 0)],
         )
         .unwrap();
         conn.execute(
@@ -1781,9 +1768,9 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO photo_metadata_access
-                    (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key)
-                 VALUES (?1, 1, ?2, ?3)",
-                rusqlite::params![photo_id, [1u8; 32], vec![2u8; 48]],
+                    (photo_id, user_id, grant)
+                 VALUES (?1, 1, ?2)",
+                rusqlite::params![photo_id, test_grant(1, 1, 2)],
             )
             .unwrap();
             conn.execute(
@@ -1852,8 +1839,7 @@ mod tests {
             }],
             metadata_access: vec![crate::envelopes::MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::new(None),
             cloud_fingerprint: None,

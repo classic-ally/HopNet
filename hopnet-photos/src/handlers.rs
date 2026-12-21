@@ -80,6 +80,53 @@ fn validate_edit_shape(
     Ok(())
 }
 
+/// Refuse a grant that is not sealed to `user_id`'s own key. The key comes
+/// from consensus state, never the wire: a grant filed under a user who
+/// cannot open it looks like access to every later check.
+fn check_recipient(
+    db_tx: &rusqlite::Transaction,
+    user_id: i32,
+    grant: &hopnet_crypto::Grant,
+) -> Result<(), DatabaseError> {
+    if libraries::user_key_id(db_tx, user_id)? != Some(grant.recipient()) {
+        tracing::warn!("grant for user {user_id} is not sealed to their key");
+        return Err(DatabaseError::InvalidPayload);
+    }
+    Ok(())
+}
+
+/// Check every grant one add or edit entry carries: metadata grants against
+/// the user each names and, when the entry names its readers that way, blob
+/// grants against those readers. (Storage refuses a grant for a blob other
+/// than the one it rides with.)
+fn check_entry_grants(
+    db_tx: &rusqlite::Transaction,
+    metadata: &[crate::envelopes::MetadataAccessEntry],
+    resources: &[crate::envelopes::PhotoResourceOp],
+) -> Result<(), DatabaseError> {
+    for access in metadata {
+        check_recipient(db_tx, access.user_id, &access.grant)?;
+    }
+    if metadata.is_empty() {
+        return Ok(());
+    }
+    for op in resources.iter().map(|r| &r.op) {
+        for access in &op.access {
+            let named = metadata
+                .iter()
+                .any(|m| m.grant.recipient() == access.recipient());
+            if !named {
+                tracing::warn!(
+                    "blob {}: grant to a reader the entry does not name",
+                    op.blob_id
+                );
+                return Err(DatabaseError::InvalidPayload);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse an edit whose metadata wraps would leave an entitled holder
 /// unable to read the new ciphertext. See
 /// [`crate::db::photos::uncovered_wrap_holders`] for why the comparison is
@@ -232,6 +279,7 @@ impl TransactionHandler for PhotoAddHandler {
                 tracing::warn!("photo_add: user {user_id} is not a member of library {lib}",);
                 return Err(DatabaseError::AuthorizationError);
             }
+            check_entry_grants(db_tx, &entry.metadata_access, &entry.resources)?;
             insert_photo_entry(db_tx, entry, &ctx.into())?;
         }
 
@@ -506,6 +554,7 @@ impl TransactionHandler for PhotoEditContentHandler {
                     &entry.metadata_access,
                 )?;
             }
+            check_entry_grants(db_tx, &entry.metadata_access, &entry.resources)?;
             edit_photo_content(db_tx, entry, &ctx.into(), user_id)?;
         }
         Ok(())
@@ -556,6 +605,7 @@ impl TransactionHandler for PhotoEditMetadataHandler {
                 uploaded_by,
                 &entry.metadata_access,
             )?;
+            check_entry_grants(db_tx, &entry.metadata_access, &[])?;
             edit_photo_metadata(db_tx, entry, user_id)?;
         }
         Ok(())
@@ -827,6 +877,7 @@ impl TransactionHandler for CreateSharedLibraryHandler {
             );
             return Err(DatabaseError::AuthorizationError);
         }
+        check_recipient(db_tx, user_id, &payload.creator_key.grant)?;
 
         libraries::insert_library(
             db_tx,
@@ -839,8 +890,7 @@ impl TransactionHandler for CreateSharedLibraryHandler {
             db_tx,
             &payload.library_id,
             user_id,
-            &payload.creator_key.ephemeral_pubkey,
-            &payload.creator_key.wrapped_key,
+            &payload.creator_key.grant,
         )?;
         Ok(())
     }
@@ -878,10 +928,8 @@ impl TransactionHandler for LibraryInviteHandler {
         if invitee == user_id || libraries::is_member(db_tx, &payload.library_id, invitee)? {
             return Err(DatabaseError::ConflictError);
         }
-        // Invitee must be a known mesh user with a wrappable pubkey.
-        if libraries::user_x25519_pubkey(db_tx, invitee)?.is_none() {
-            return Err(DatabaseError::InvalidPayload);
-        }
+        // Invitee must be a known mesh user, and the grant sealed to them.
+        check_recipient(db_tx, invitee, &payload.invitee.grant)?;
 
         libraries::insert_invite(
             db_tx,
@@ -889,8 +937,7 @@ impl TransactionHandler for LibraryInviteHandler {
             invitee,
             user_id,
             &payload.operation_id,
-            &payload.invitee.ephemeral_pubkey,
-            &payload.invitee.wrapped_key,
+            &payload.invitee.grant,
         )
     }
 }
@@ -922,12 +969,12 @@ impl TransactionHandler for LibraryInviteAcceptHandler {
 
         // Consent: only the invitee's own signature accepts. Re-delivery
         // is deterministic — the invite row is gone, so NotFound.
-        let (eph, wrapped) = libraries::get_invite_wrap(db_tx, &payload.library_id, user_id)?
+        let grant = libraries::get_invite_wrap(db_tx, &payload.library_id, user_id)?
             .ok_or(DatabaseError::NotFound)?;
 
         libraries::insert_member(db_tx, &payload.library_id, user_id)?;
         // Promote the invite-parked wrap; OR IGNORE tolerates a re-grant.
-        libraries::insert_library_key(db_tx, &payload.library_id, user_id, &eph, &wrapped)?;
+        libraries::insert_library_key(db_tx, &payload.library_id, user_id, &grant)?;
         libraries::delete_invite(db_tx, &payload.library_id, user_id)?;
         // Signal the new member's sidecar to backfill the library. No
         // photo_changes writes — the photos did not change; the view did.
@@ -1073,6 +1120,9 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             if !libraries::photo_in_library_live(db_tx, &grant.photo_id, &payload.library_id)? {
                 return Err(DatabaseError::ValidationError);
             }
+            if grant.grant.recipient() != target_key {
+                return Err(DatabaseError::InvalidPayload);
+            }
             libraries::insert_metadata_access_grant(db_tx, grant, target)?;
         }
         for grant in &payload.blob_wraps {
@@ -1145,6 +1195,7 @@ inventory::submit! { &LibraryAccessRevokeHandler as &dyn TransactionHandler }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelopes::tests::test_grant;
     use crate::envelopes::{
         MetadataAccessEntry, PhotoAddEntry, PhotoCleanupExpiredPayload, PhotoDeleteEntry,
         PhotoEditContentEntry, PhotoFavoriteEntry, PhotoResourceOp, PhotoRestoreEntry,
@@ -1248,8 +1299,7 @@ mod tests {
                 }],
                 metadata_access: vec![MetadataAccessEntry {
                     user_id: uploaded_by,
-                    ephemeral_pubkey: [0x42; 32],
-                    encrypted_metadata_key: vec![0xFF; 48],
+                    grant: test_grant(uploaded_by, 0x42, 0xFF),
                 }],
                 operation_id: op_id,
                 cloud_fingerprint: None,
@@ -1318,6 +1368,54 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    // Impact: a grant filed under someone who cannot open it reads as
+    // access to every later check, and access rows replace what is there,
+    // so a grant for another blob would overwrite someone's access to it.
+    // Should: accept grants sealed to the users the entry names.
+    // Should not: accept a metadata grant sealed to another key, a blob
+    // grant to a reader the entry does not name, or one for another blob.
+    #[test]
+    fn photo_add_checks_every_grant_it_carries() {
+        let conn = fixture();
+        let blob_id = CustomUUID::retention_cutoff(1);
+        let add = |metadata_to: i32, blob_to: i32, blob: &CustomUUID| {
+            let mut op = make_blob_op(blob_id.clone());
+            op.access = vec![hopnet_storage::BlobAccess {
+                blob_id: blob.clone(),
+                grant: test_grant(blob_to, 0x43, 0xFE),
+            }];
+            let payload = PhotoAddPayload {
+                entries: vec![PhotoAddEntry {
+                    photo_id: CustomUUID::retention_cutoff(0),
+                    library_id: None,
+                    uploaded_by: 1,
+                    encrypted_metadata: b"enc_meta".to_vec(),
+                    metadata_nonce: [0u8; 12],
+                    resources: vec![PhotoResourceOp {
+                        resource_type: 0,
+                        op,
+                    }],
+                    metadata_access: vec![MetadataAccessEntry {
+                        user_id: 1,
+                        grant: test_grant(metadata_to, 0x42, 0xFF),
+                    }],
+                    operation_id: CustomUUID::retention_cutoff(2),
+                    cloud_fingerprint: None,
+                }],
+            };
+            let bytes =
+                bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap();
+            validate(&conn, &PhotoAddHandler, "photo_add", &bytes, Some(1))
+        };
+
+        add(1, 1, &blob_id).unwrap();
+        let other = CustomUUID::retention_cutoff(3);
+        for refused in [add(2, 2, &blob_id), add(1, 2, &blob_id)] {
+            assert!(matches!(refused, Err(DatabaseError::InvalidPayload)));
+        }
+        assert!(add(1, 1, &other).is_err());
     }
 
     /// photo_add: uploaded_by must equal tx.user_id.
@@ -2018,8 +2116,7 @@ mod tests {
                 b"recropped_meta".to_vec(),
                 vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x99; 32],
-                    encrypted_metadata_key: vec![0xAB; 48],
+                    grant: test_grant(1, 0x99, 0xAB),
                 }],
             )),
             CustomUUID::retention_cutoff(4),
@@ -2032,10 +2129,10 @@ mod tests {
             Some(1),
         );
 
-        let (rows, pubkey, meta): (i32, Vec<u8>, Vec<u8>) = conn
+        let (rows, grant, meta): (i32, hopnet_crypto::Grant, Vec<u8>) = conn
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM photo_metadata_access WHERE photo_id = ?1), \
-                        a.ephemeral_pubkey, p.encrypted_metadata \
+                        a.grant, p.encrypted_metadata \
                  FROM photo_metadata_access a JOIN photos p ON p.id = a.photo_id \
                  WHERE a.photo_id = ?1 AND a.user_id = 1",
                 rusqlite::params![photo_id],
@@ -2043,7 +2140,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 1, "the wrap is replaced, not duplicated");
-        assert_eq!(pubkey, vec![0x99; 32], "wrap re-minted for the fresh key");
+        assert_eq!(
+            grant,
+            test_grant(1, 0x99, 0xAB),
+            "grant re-minted for the fresh key"
+        );
         assert_eq!(meta, b"recropped_meta".to_vec());
     }
 
@@ -2385,9 +2486,9 @@ mod tests {
         // is what `library_access_grant` mints once they join.
         conn.execute(
             "INSERT INTO photo_metadata_access \
-             (photo_id, user_id, ephemeral_pubkey, encrypted_metadata_key) \
-             VALUES (?1, 2, x'11', x'22')",
-            rusqlite::params![photo_id],
+             (photo_id, user_id, grant) \
+             VALUES (?1, 2, ?2)",
+            rusqlite::params![photo_id, test_grant(2, 0x11, 0x22)],
         )
         .unwrap();
         library_id
@@ -2416,8 +2517,7 @@ mod tests {
                 b"recropped_meta".to_vec(),
                 vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x99; 32],
-                    encrypted_metadata_key: vec![0xAB; 48],
+                    grant: test_grant(1, 0x99, 0xAB),
                 }],
             )),
             CustomUUID::retention_cutoff(6),
@@ -2449,8 +2549,7 @@ mod tests {
                 operation_id: CustomUUID::retention_cutoff(7),
                 metadata_access: vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x77; 32],
-                    encrypted_metadata_key: vec![0xCD; 48],
+                    grant: test_grant(1, 0x77, 0xCD),
                 }],
             }],
         };
@@ -2493,8 +2592,7 @@ mod tests {
                 b"recropped_meta".to_vec(),
                 vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x99; 32],
-                    encrypted_metadata_key: vec![0xAB; 48],
+                    grant: test_grant(1, 0x99, 0xAB),
                 }],
             )),
             CustomUUID::retention_cutoff(6),
@@ -2538,13 +2636,11 @@ mod tests {
                 vec![
                     MetadataAccessEntry {
                         user_id: 1,
-                        ephemeral_pubkey: [0x99; 32],
-                        encrypted_metadata_key: vec![0xAB; 48],
+                        grant: test_grant(1, 0x99, 0xAB),
                     },
                     MetadataAccessEntry {
                         user_id: 2,
-                        ephemeral_pubkey: [0x9A; 32],
-                        encrypted_metadata_key: vec![0xAC; 48],
+                        grant: test_grant(2, 0x9A, 0xAC),
                     },
                 ],
             )),
@@ -2558,15 +2654,15 @@ mod tests {
             Some(1),
         );
 
-        let second: Vec<u8> = conn
+        let second: hopnet_crypto::Grant = conn
             .query_row(
-                "SELECT ephemeral_pubkey FROM photo_metadata_access \
+                "SELECT grant FROM photo_metadata_access \
                  WHERE photo_id = ?1 AND user_id = 2",
                 rusqlite::params![photo_id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(second, vec![0x9A; 32]);
+        assert_eq!(second, test_grant(2, 0x9A, 0xAC));
     }
 
     // Should: rewrap the metadata key on a metadata-only edit too.
@@ -2591,8 +2687,7 @@ mod tests {
                 operation_id: CustomUUID::retention_cutoff(7),
                 metadata_access: vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x77; 32],
-                    encrypted_metadata_key: vec![0xCD; 48],
+                    grant: test_grant(1, 0x77, 0xCD),
                 }],
             }],
         };
@@ -2605,17 +2700,17 @@ mod tests {
             Some(1),
         );
 
-        let (rows, pubkey): (i32, Vec<u8>) = conn
+        let (rows, grant): (i32, hopnet_crypto::Grant) = conn
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM photo_metadata_access WHERE photo_id = ?1), \
-                        ephemeral_pubkey \
+                        grant \
                  FROM photo_metadata_access WHERE photo_id = ?1 AND user_id = 1",
                 rusqlite::params![photo_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(rows, 1);
-        assert_eq!(pubkey, vec![0x77; 32]);
+        assert_eq!(grant, test_grant(1, 0x77, 0xCD));
     }
 
     #[test]
@@ -2761,8 +2856,7 @@ mod tests {
                 }],
                 metadata_access: vec![MetadataAccessEntry {
                     user_id: 1,
-                    ephemeral_pubkey: [0x42; 32],
-                    encrypted_metadata_key: vec![0xFF; 48],
+                    grant: test_grant(1, 0x42, 0xFF),
                 }],
                 operation_id: op_id,
                 cloud_fingerprint: fingerprint,
@@ -3184,8 +3278,7 @@ mod tests {
     fn key_wrap(user_id: i32) -> LibraryKeyWrap {
         LibraryKeyWrap {
             user_id,
-            ephemeral_pubkey: [0x11; 32],
-            wrapped_key: vec![0x22; 48],
+            grant: test_grant(user_id, 0x11, 0x22),
         }
     }
 
@@ -3240,6 +3333,52 @@ mod tests {
 
     fn count(conn: &Connection, sql: &str) -> i64 {
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    // Impact: the creator's and invitee's grants are the only way into a
+    // library; one sealed to another key locks them out of it.
+    // Should not: accept a creator or invitee grant sealed to another key.
+    #[test]
+    fn library_keys_must_be_sealed_to_the_user_they_name() {
+        let conn = fixture();
+        let misdirected = |user_id: i32| LibraryKeyWrap {
+            user_id,
+            grant: test_grant(3, 0x11, 0x22),
+        };
+        let create = enc(&CreateSharedLibraryPayload {
+            library_id: CustomUUID::retention_cutoff(0x100),
+            encrypted_name: vec![0xEE; 8],
+            name_nonce: [0u8; 12],
+            creator_key: misdirected(1),
+            operation_id: CustomUUID::retention_cutoff(0x101),
+        });
+        assert!(matches!(
+            validate(
+                &conn,
+                &CreateSharedLibraryHandler,
+                "create_shared_library",
+                &create,
+                Some(1)
+            ),
+            Err(DatabaseError::InvalidPayload)
+        ));
+
+        let lib = create_library(&conn, 1, 0x200);
+        let invite = enc(&LibraryInvitePayload {
+            library_id: lib,
+            invitee: misdirected(2),
+            operation_id: CustomUUID::retention_cutoff(0x202),
+        });
+        assert!(matches!(
+            validate(
+                &conn,
+                &LibraryInviteHandler,
+                "library_invite",
+                &invite,
+                Some(1)
+            ),
+            Err(DatabaseError::InvalidPayload)
+        ));
     }
 
     // Should: create the library row, the creator's membership, and the
@@ -3533,43 +3672,41 @@ mod tests {
         );
         apply(&conn, &PhotoAddHandler, "photo_add", &add, Some(1));
 
-        // Fixture user n holds the key [n; 32].
-        let grant_to = |target: i32, sealed_to: u8, photo: &CustomUUID, block: &CustomUUID| {
-            enc(&LibraryAccessGrantPayload {
-                library_id: lib.clone(),
-                user_id: target,
-                entries: vec![LibraryMetadataGrant {
-                    photo_id: photo.clone(),
-                    ephemeral_pubkey: [0x77; 32],
-                    encrypted_metadata_key: vec![0x88; 48],
-                }],
-                blob_wraps: vec![LibraryBlobGrant {
-                    data_block_id: block.clone(),
-                    grant: hopnet_crypto::Grant::from_x25519_v1(
-                        &[sealed_to; 32],
-                        &[0x99; 32],
-                        &[0xAA; 48],
-                    )
-                    .unwrap(),
-                }],
-                operation_id: CustomUUID::retention_cutoff(0x703),
-            })
-        };
+        // `sealed_to`: who the metadata grant and the blob grant open for.
+        let grant_to =
+            |target: i32, sealed_to: (i32, i32), photo: &CustomUUID, block: &CustomUUID| {
+                enc(&LibraryAccessGrantPayload {
+                    library_id: lib.clone(),
+                    user_id: target,
+                    entries: vec![LibraryMetadataGrant {
+                        photo_id: photo.clone(),
+                        grant: test_grant(sealed_to.0, 0x77, 0x88),
+                    }],
+                    blob_wraps: vec![LibraryBlobGrant {
+                        data_block_id: block.clone(),
+                        grant: test_grant(sealed_to.1, 0x99, 0xAA),
+                    }],
+                    operation_id: CustomUUID::retention_cutoff(0x703),
+                })
+            };
         let grant = |target: i32, photo: &CustomUUID, block: &CustomUUID| {
-            grant_to(target, target as u8, photo, block)
+            grant_to(target, (target, target), photo, block)
         };
 
-        // A blob wrap sealed to someone other than the target rejected.
-        assert!(matches!(
-            validate(
-                &conn,
-                &LibraryAccessGrantHandler,
-                "library_access_grant",
-                &grant_to(2, 3, &photo_id, &blob_id),
-                Some(1)
-            ),
-            Err(DatabaseError::InvalidPayload)
-        ));
+        // A metadata or blob grant sealed to someone other than the target
+        // rejected.
+        for sealed_to in [(3, 2), (2, 3)] {
+            assert!(matches!(
+                validate(
+                    &conn,
+                    &LibraryAccessGrantHandler,
+                    "library_access_grant",
+                    &grant_to(2, sealed_to, &photo_id, &blob_id),
+                    Some(1)
+                ),
+                Err(DatabaseError::InvalidPayload)
+            ));
+        }
         // Stranger target rejected.
         assert!(matches!(
             validate(
@@ -3681,8 +3818,7 @@ mod tests {
             user_id: 2,
             entries: vec![LibraryMetadataGrant {
                 photo_id: photo_id.clone(),
-                ephemeral_pubkey: [0x77; 32],
-                encrypted_metadata_key: vec![0x88; 48],
+                grant: test_grant(2, 0x77, 0x88),
             }],
             blob_wraps: vec![],
             operation_id: CustomUUID::retention_cutoff(0x803),

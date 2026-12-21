@@ -635,7 +635,7 @@ async fn post_create_library(
     let (name_nonce, encrypted_name) = library_key
         .encrypt(body.name.as_bytes())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encrypt: {e}")))?;
-    let (ephemeral_pubkey, wrapped_key) = hopnet_photos_core::crypto::wrap_library_key(
+    let grant = hopnet_photos_core::crypto::wrap_library_key(
         &library_id,
         &session.custody.kem_key(),
         &library_key,
@@ -648,8 +648,7 @@ async fn post_create_library(
         name_nonce,
         creator_key: hopnet_photos::envelopes::LibraryKeyWrap {
             user_id: uid,
-            ephemeral_pubkey,
-            wrapped_key,
+            grant,
         },
         operation_id: hopnet_common::CustomUUID::new(None),
     };
@@ -686,8 +685,7 @@ async fn get_libraries(
             // failing the listing — one bad wrap must not hide the rest.
             let name = hopnet_photos_core::crypto::unwrap_library_key(
                 &row.library_id,
-                &row.ephemeral_pubkey,
-                &row.wrapped_key,
+                &row.key_grant,
                 &*session.custody,
             )
             .ok()
@@ -742,14 +740,10 @@ async fn post_library_invite(
     // Rewrap the library key for the invitee AT INVITE TIME — accept must
     // work with the inviter offline, and the invite listing must render
     // the library name.
-    let library_key = hopnet_photos_core::crypto::unwrap_library_key(
-        &library_id,
-        &own_wrap.0,
-        &own_wrap.1,
-        &*session.custody,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("unwrap: {e}")))?;
-    let (ephemeral_pubkey, wrapped_key) = hopnet_photos_core::crypto::wrap_library_key(
+    let library_key =
+        hopnet_photos_core::crypto::unwrap_library_key(&library_id, &own_wrap, &*session.custody)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("unwrap: {e}")))?;
+    let grant = hopnet_photos_core::crypto::wrap_library_key(
         &library_id,
         &hopnet_crypto::PublicKeyBundle::x25519_v1(invitee_pubkey),
         &library_key,
@@ -760,8 +754,7 @@ async fn post_library_invite(
         library_id,
         invitee: hopnet_photos::envelopes::LibraryKeyWrap {
             user_id: invitee,
-            ephemeral_pubkey,
-            wrapped_key,
+            grant,
         },
         operation_id: hopnet_common::CustomUUID::new(None),
     };
@@ -1279,20 +1272,15 @@ async fn post_client_resolve(
             // A member without a wrap is convergence lag (another
             // member's worker hasn't granted yet) — machine-parseable so
             // the daemon can back off distinctly from non-membership.
-            let (eph, wrapped) =
-                wrap.ok_or((StatusCode::FORBIDDEN, "library_key_pending".to_string()))?;
-            let library_key = hopnet_photos_core::crypto::unwrap_library_key(
-                lib,
-                &eph,
-                &wrapped,
-                &*session.custody,
-            )
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("library key: {e}"),
-                )
-            })?;
+            let grant = wrap.ok_or((StatusCode::FORBIDDEN, "library_key_pending".to_string()))?;
+            let library_key =
+                hopnet_photos_core::crypto::unwrap_library_key(lib, &grant, &*session.custody)
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("library key: {e}"),
+                        )
+                    })?;
             hopnet_crypto::FingerprintKey::for_library(&library_key)
         }
     };

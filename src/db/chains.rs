@@ -1216,6 +1216,40 @@ mod tests {
     const STEP_FIXTURE_DRIVE_0002_HASH: &str =
         "ed2ce05874479f4b86df8627be9219cd005f08e49060868ac919486d96570104";
 
+    // Impact: every node of a crossing mesh converts its own copy of the
+    // photo wraps; they must land byte-identical or the mesh diverges at
+    // its first post-boundary height.
+    // Should: produce the pinned dump hash for photos/0002 over a raw
+    // metadata wrap, library-key wrap and invite.
+    #[test]
+    fn step_fixture_photos_0002_grants() {
+        let (key1, key2) = ("11".repeat(32), "12".repeat(32));
+        let wrap = format!("X'{}', X'{}'", "22".repeat(32), "33".repeat(48));
+        let hash = run_step_fixture(
+            "photos",
+            2,
+            &format!(
+                "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
+                 VALUES (1, 'a', X'01', X'{key1}', X'03', X'04'), (2, 'b', X'05', X'{key2}', X'07', X'08');
+                 INSERT INTO shared_libraries VALUES ('lib1', X'11', X'12');
+                 INSERT INTO photos (id, library_id, uploaded_by, encrypted_metadata, metadata_nonce)
+                 VALUES ('ph1', 'lib1', 1, X'17', X'18');
+                 INSERT INTO shared_library_keys VALUES ('lib1', 1, {wrap});
+                 INSERT INTO shared_library_invites VALUES ('lib1', 2, 1, 'op1', {wrap});
+                 INSERT INTO photo_metadata_access VALUES ('ph1', 1, {wrap}), ('ph1', 2, {wrap});"
+            ),
+        );
+        assert_eq!(
+            hash, STEP_FIXTURE_PHOTOS_0002_HASH,
+            "photos/0002 output moved — a released step may never change \
+             (contract rules 1-2); if this is an intentional pre-release \
+             redefinition, re-pin in the same commit"
+        );
+    }
+
+    const STEP_FIXTURE_PHOTOS_0002_HASH: &str =
+        "baa5e51eaf94007e5d41d0b17e264b7e82bbfca30d0482736e0cd5fd91494ec6";
+
     // Should: land the documented backfill values, not just a stable hash.
     #[test]
     fn storage_0002_backfill_values() {
@@ -1272,7 +1306,7 @@ mod tests {
             // table (its frozen spec is the import mapping for it).
             &hopnet_storage::store::PRE_LIFECYCLE_SNAPSHOT_SECTION,
             &hopnet_drive::db::PRE_GRANT_SNAPSHOT_SECTION,
-            &hopnet_photos::db::SNAPSHOT_SECTION,
+            &hopnet_photos::db::PRE_GRANT_SNAPSHOT_SECTION,
             &hopnet_takeout::db::SNAPSHOT_SECTION,
         ];
         let (artifact, _manifest) =
@@ -1497,6 +1531,32 @@ mod tests {
         assert_eq!(access.recipient(), user);
         assert_eq!(ephemeral, vec![0xAD]);
         assert_eq!(grant, None);
+    }
+
+    // Impact: 2026.10.14 and 2026.10.15 sealed photos@1 with raw X25519
+    // wraps; members must still open their photos and libraries after the
+    // crossing.
+    // Should: resolve a photos@1 artifact to the frozen v1 spec at ordinal
+    // 1, build and verify it against its own hash, and leave every photo,
+    // library and invite wrap as a grant to its user after step 0002.
+    #[test]
+    fn photos_v1_artifact_builds_against_its_own_hash() {
+        let built = build_module_artifact(&hopnet_photos::db::PRE_GRANT_SNAPSHOT_SECTION);
+        let user = hopnet_crypto::PublicKeyBundle::x25519_v1([0xBB; 32]).key_id();
+        for table in [
+            "photo_metadata_access",
+            "shared_library_keys",
+            "shared_library_invites",
+        ] {
+            let grant: hopnet_crypto::Grant = built
+                .query_row(
+                    &format!("SELECT grant FROM {table} WHERE user_id = 1"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(grant.recipient(), user, "{table}");
+        }
     }
 
     // Should: refuse artifact headers this binary cannot place — an

@@ -144,6 +144,13 @@ mod tests {
     use hopnet_common::Blake3Hash;
     use hopnet_photos::envelopes::MetadataAccessEntry;
 
+    /// A placeholder grant to test user `user_id`, whose key is
+    /// `[user_id; 32]`; `ephemeral` and `wrapped` tell grants apart.
+    fn test_grant(user_id: i32, ephemeral: u8, wrapped: u8) -> hopnet_crypto::Grant {
+        hopnet_crypto::Grant::from_x25519_v1(&[user_id as u8; 32], &[ephemeral; 32], &[wrapped; 48])
+            .unwrap()
+    }
+
     fn make_draft() -> PhotoAddDraft {
         PhotoAddDraft {
             photo_id: CustomUUID::retention_cutoff(0),
@@ -164,8 +171,7 @@ mod tests {
             }],
             metadata_access: vec![MetadataAccessEntry {
                 user_id: 1,
-                ephemeral_pubkey: [0x42; 32],
-                encrypted_metadata_key: vec![0xFF; 48],
+                grant: test_grant(1, 0x42, 0xFF),
             }],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: Some([0x5A; 32]),
@@ -239,8 +245,7 @@ mod tests {
             metadata_nonce: Some([0x11; 12]),
             metadata_access: vec![MetadataAccessEntry {
                 user_id: 3,
-                ephemeral_pubkey: [0x21; 32],
-                encrypted_metadata_key: vec![0x31; 48],
+                grant: test_grant(3, 0x21, 0x31),
             }],
             remove_resources: vec![1, 5],
             operation_id: CustomUUID::retention_cutoff(6),
@@ -261,8 +266,7 @@ mod tests {
             metadata_nonce: [0x41; 12],
             metadata_access: vec![MetadataAccessEntry {
                 user_id: 4,
-                ephemeral_pubkey: [0x51; 32],
-                encrypted_metadata_key: vec![0x61; 48],
+                grant: test_grant(4, 0x51, 0x61),
             }],
             operation_id: CustomUUID::retention_cutoff(8),
         }]);

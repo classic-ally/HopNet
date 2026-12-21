@@ -64,8 +64,8 @@ export interface EncryptedPhotoState {
     metadata_nonce: number[];
     deleted_at: string | null;
     deleted_by: number | null;
-    ephemeral_pubkey: number[] | null;
-    encrypted_metadata_key: number[] | null;
+    /** Hex of the reader's grant of the metadata key. */
+    metadata_grant: string | null;
     resources: [number, string][];
 }
 

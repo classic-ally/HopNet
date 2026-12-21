@@ -201,6 +201,16 @@ pub fn resolve_import_plan(headers: &[(String, u32)]) -> Result<ImportPlan, Stri
                 plan.expected.insert(name.clone(), *fv);
                 plan.targets.insert("drive", *fv);
             }
+            "photos" if *fv == hopnet_photos::db::PRE_GRANT_SNAPSHOT_SECTION.format_version => {
+                // Wrap reshape (photos step 0002, RFC-028 Phase 2): same
+                // covered tables, raw X25519 wrap columns, so photos@1
+                // imports with the frozen v1 spec at ordinal 1, then step
+                // 0002 turns its wraps into grants.
+                plan.specs
+                    .push(&hopnet_photos::db::PRE_GRANT_SNAPSHOT_SECTION);
+                plan.expected.insert(name.clone(), *fv);
+                plan.targets.insert("photos", *fv);
+            }
             "storage"
                 if *fv
                     == hopnet_storage::store::PRE_ROTATION_HISTORY_SNAPSHOT_SECTION
@@ -400,7 +410,7 @@ pub(crate) mod tests {
         conn.execute_batch(
             "INSERT INTO sequences VALUES ('users', 2);
              INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
-             VALUES (1, 'alice', X'AA01', X'BB02', X'CC03', X'DD04');
+             VALUES (1, 'alice', X'AA01', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CC03', X'DD04');
              INSERT INTO nodes VALUES (1, 'n1', 1, X'0A', 20260800, NULL, 3);
              INSERT INTO nodes VALUES (2, 'n2', 1, X'0B', NULL, NULL, NULL);
              INSERT INTO metrics VALUES (1, 2, '2026-01-01T00:00:00Z', 10.5, 0.25, 0.125, 1000, 5, 1, 100, 50);
@@ -433,10 +443,7 @@ pub(crate) mod tests {
              -- boundary, with every test still green.
              INSERT INTO shared_libraries VALUES ('lib1', X'11', X'12');
              INSERT INTO shared_library_members VALUES ('lib1', 1);
-             INSERT INTO shared_library_keys VALUES ('lib1', 1, X'13', X'14');
-             INSERT INTO shared_library_invites VALUES ('lib1', 1, 1, 'op1', X'15', X'16');
              INSERT INTO photos VALUES ('ph1', 'lib1', 1, X'17', X'18', NULL, NULL, 'fp1');
-             INSERT INTO photo_metadata_access VALUES ('ph1', 1, X'19', X'1A');
              INSERT INTO photo_resources VALUES ('ph1', 0, 'blob1');
              INSERT INTO photo_operations
                  VALUES ('pop1', 'lib1', 'ph1', 0, 0, NULL, 'blob1', X'1B', 1);
@@ -465,6 +472,43 @@ pub(crate) mod tests {
         }
         seed_wraps(conn);
         seed_incoming_share(conn);
+        seed_photo_wraps(conn);
+    }
+
+    /// The seed's photo key wraps, all user 1's: a photo's metadata key, a
+    /// library key and an invite. Raw X25519 columns before photos step
+    /// 0002, the same wraps as grants from it.
+    fn seed_photo_wraps(conn: &rusqlite::Connection) {
+        let has_grants: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('photo_metadata_access')
+                                WHERE name = 'grant')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for (table, row, eph) in [
+            ("shared_library_keys", "'lib1', 1", 0xE4u8),
+            ("shared_library_invites", "'lib1', 1, 1, 'op1'", 0xE5),
+            ("photo_metadata_access", "'ph1', 1", 0xE6),
+        ] {
+            let (eph, wrapped) = ([eph; 32], [0x7A; 48]);
+            if has_grants {
+                let grant =
+                    hopnet_crypto::Grant::from_x25519_v1(&[0xBB; 32], &eph, &wrapped).unwrap();
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES ({row}, ?1)"),
+                    rusqlite::params![grant],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES ({row}, ?1, ?2)"),
+                    rusqlite::params![eph, wrapped],
+                )
+                .unwrap();
+            }
+        }
     }
 
     /// The seed's pending share to user 1, with a v0 display name. Its file
@@ -671,7 +715,7 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "5400c1473b75c5963e89004c75b7aa4781bcd47f559ee28321d1a3747947a068";
+    const EMPTY_TOP_HASH: &str = "4d1c8cc19071329b27338223ce4f17dd934cc76f9f7c925b27ca381b3d671843";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
@@ -698,7 +742,7 @@ pub(crate) mod tests {
         ),
         (
             "photos",
-            "9b442521498105dd6fbdc4952e9935599c9f9d9e7b61bbaa41e298c5223935a9",
+            "ec35afd19df53552db950b733aac4f302c38436f6202d5bcb6162bbd390312b8",
         ),
         (
             "takeout",
@@ -726,9 +770,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "df3d3e391bb524120720b9a58f1a0372f08ffa1ed8010dd82e6a3007b3486151";
+        "15788eadcff708ac5218994262ce572487ff87d1c7845c0406f5fb9a8babf12f";
     const SEEDED_ARTIFACT_HASH: &str =
-        "4dbd37ef2921a6fc06e362390f45f79cd63b24b8e86b30dd3e37dd1ce9ea0c3d";
+        "2854b10a040e3a04ce36b34065f727b741ff8dd6fea220d4adf575494427999e";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -740,8 +784,9 @@ pub(crate) mod tests {
     // grants keyed by key id (blob and mesh-key access) and a bundle mesh
     // key, in place of the old placeholder bytes; + 154 for the pending
     // share's file access, a real bincode grant in place of one byte, and
-    // its NULL display-name grant.
-    const SEEDED_ARTIFACT_LEN: usize = 5754;
+    // its NULL display-name grant; + 250 for the photo metadata, library and
+    // invite wraps as real grants, and user 1's key at its real length.
+    const SEEDED_ARTIFACT_LEN: usize = 6004;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently
