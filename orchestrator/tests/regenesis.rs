@@ -1876,7 +1876,8 @@ impl TestScenario for StragglerRejoin {
 /// straggler can only build it from the artifact the previous release
 /// sealed — the staged-join path the macbook's 2026.10.5 join failed on
 /// (consensus-bugs.md 19). Data sealed to several users crosses with it
-/// (`crossing_data`). Load the old image first:
+/// (`crossing_data`). The mesh then crosses once more within this build,
+/// and a new node joins across both hops. Load the old image first:
 /// `scripts/build-release-image.sh v<PREVIOUS_RELEASE>`, plus the usual
 /// `orchestrator load-image` for the current one.
 pub struct ReleaseCrossing;
@@ -1901,7 +1902,7 @@ impl TestScenario for ReleaseCrossing {
     }
 
     fn description(&self) -> &'static str {
-        "Previous-release mesh crosses into this build; a node offline through the seal rejoins through the old artifact (release gate)"
+        "Previous-release mesh crosses into this build; a node offline through the seal rejoins through the old artifact; a second crossing and a fresh join follow (release gate)"
     }
 
     async fn run(&self, mesh_id: u32, nodes: &[NodeInfo], _flags: &[String]) -> Result<TestResult> {
@@ -2110,6 +2111,70 @@ impl TestScenario for ReleaseCrossing {
             &mut result,
             Check {
                 name: "Rejoined mesh converges and is coherent".to_string(),
+                passed: converged && coherent,
+                detail: Some(format!("heights: {heights:?}, {detail}")),
+            },
+        );
+
+        // 8. A second crossing, sealed by this build alone. Its record is
+        //    the first one holding only what this release writes: tagged
+        //    signatures, chain-bound transactions, its own sections.
+        let Some((second_seal, on_epoch3)) =
+            cross_boundary(&mut result, &docker, mesh_id, &all_nodes, "3").await?
+        else {
+            return Ok(result);
+        };
+
+        // 9. A new node joins from nothing. It verifies the whole chain, a
+        //    hop sealed by each release, and imports the second artifact.
+        //    HOPNET_ORCH_IMAGE still names the previous release's image.
+        unsafe {
+            std::env::set_var("HOPNET_ORCH_IMAGE", &new_image);
+            for (key, value) in crossed_env {
+                std::env::set_var(key, value);
+            }
+        }
+        let runtime = crate::sys::detect_runtime(&docker).await?;
+        crate::add_nodes_to_mesh(&docker, mesh_id, 1, runtime).await?;
+        let joined = reauth_node(
+            &docker,
+            mesh_id,
+            &NodeInfo {
+                node_id: nodes.len() as u32,
+                ip_address: String::new(),
+                port: 0,
+                jwt_token: String::new(),
+            },
+        )
+        .await?;
+        let on_latest = wait_for_epoch(&joined, "3", Duration::from_secs(300)).await?;
+        let ordinals = ordinal_map(&regenesis_status(&joined).await?);
+        print_and_add_check(
+            &mut result,
+            Check {
+                name: "A fresh node joins across both hops, the previous release's and this one's"
+                    .to_string(),
+                passed: on_latest && ordinals == expected,
+                detail: Some(format!("epoch 3: {on_latest}, ordinals: {ordinals:?}")),
+            },
+        );
+        if !on_latest {
+            return Ok(result);
+        }
+
+        let mut everyone = on_epoch3;
+        everyone.push(joined);
+        let tip = decided_height(&everyone[0]).await.unwrap_or(second_seal);
+        let (converged, heights) = wait_for_convergence(&everyone, tip, 180).await;
+        for node in &everyone {
+            data.check_reads(&mut result, node).await;
+        }
+        let snapshots = fetch_state_snapshots(&everyone).await?;
+        let (coherent, detail) = coherence(&snapshots);
+        print_and_add_check(
+            &mut result,
+            Check {
+                name: "The mesh and its new node converge and are coherent in epoch 3".to_string(),
                 passed: converged && coherent,
                 detail: Some(format!("heights: {heights:?}, {detail}")),
             },
