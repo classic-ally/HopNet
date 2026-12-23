@@ -24,7 +24,7 @@ use hopnet_consensus::config::QuorumProfile;
 use hopnet_consensus::context::{HopNetContext, HopNetValidatorSet, Validator};
 use hopnet_consensus::store;
 use hopnet_consensus::types::{
-    Blake3Hash, Block, BlockData, RpcCall, SignedIdentity, Transaction, Transactions,
+    Blake3Hash, Block, BlockData, RpcCall, SignedIdentity, Transaction, Transactions, TxAuth,
 };
 
 use crate::db::regenesis::{RegenesisPhase, read_regenesis_state};
@@ -205,12 +205,14 @@ pub fn genesis_block_for(record: &EpochGenesisRecord) -> Result<Block, String> {
             function: EPOCH_GENESIS_FN.to_string(),
             payload,
         },
-        submitter: SignedIdentity {
-            id: -1,
-            signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
-        },
-        user: None,
         nonce: CustomUUID::from_fixed_bytes(nonce),
+        auth: TxAuth::V1 {
+            submitter: SignedIdentity {
+                id: -1,
+                signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+            },
+            user: None,
+        },
     };
     Block::new(BlockData {
         height: record.seal_height,
@@ -362,6 +364,25 @@ pub struct LineageRecord {
     pub record: EpochGenesisRecord,
     pub final_block: Vec<u8>,
     pub final_cert: Vec<u8>,
+}
+
+impl LineageRecord {
+    /// Whether a compat generation-1 release can decode every layer: the
+    /// first record format, format-1 transactions, untagged signatures.
+    pub fn reads_on_generation_1(&self) -> bool {
+        use hopnet_consensus::codec::{WireSig, decode};
+        let block = decode::<Block>(&self.final_block);
+        let cert = decode::<WireCommitCertificate>(&self.final_cert);
+        let (Ok(block), Ok(cert)) = (block, cert) else {
+            return false;
+        };
+        self.record.format_version == 1
+            && !block.data.transactions.iter().any(|tx| tx.is_chain_bound())
+            && cert
+                .signatures
+                .iter()
+                .all(|(_, sig)| matches!(sig, WireSig::Untagged(_)))
+    }
 }
 
 pub fn lineage_path(dir: &std::path::Path, epoch: u64) -> std::path::PathBuf {
@@ -689,6 +710,7 @@ pub fn verify_lineage_chain(
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+    use hopnet_consensus::codec::WireSig;
     use hopnet_consensus::context::Height;
     use hopnet_consensus::types::PrivKey;
     use hopnet_consensus::verify::wire_commit_signature;
@@ -763,14 +785,16 @@ pub(crate) mod tests {
             function: "regenesis_commit".to_string(),
             payload,
         };
-        let signature = rpc.sign(&PrivKey(key(1))).unwrap();
+        let signature = rpc.sign_v1(&PrivKey(key(1))).unwrap();
         Transaction {
             rpc,
-            submitter: SignedIdentity { id: 1, signature },
-            user: None,
             nonce: "00000000-0000-7000-8000-000000000001"
                 .parse::<CustomUUID>()
                 .unwrap(),
+            auth: TxAuth::V1 {
+                submitter: SignedIdentity { id: 1, signature },
+                user: None,
+            },
         }
     }
 
@@ -1064,8 +1088,7 @@ pub(crate) mod tests {
         let mut bad = cert.clone();
         let mut flipped = bad.signatures[0].1.ed25519().unwrap();
         flipped[0] ^= 1;
-        bad.signatures[0].1 =
-            hopnet_consensus::codec::WireSig::Tagged(hopnet_crypto::Sig::ed25519_v1(flipped));
+        bad.signatures[0].1 = WireSig::Tagged(hopnet_crypto::Sig::ed25519_v1(flipped));
         assert!(verify_lineage(&lineage.record, &final_block, &bad, &valset, &profile).is_err());
 
         // Sub-quorum: majority of 2 needs both signatures.
@@ -1210,10 +1233,21 @@ pub(crate) mod tests {
     /// the hop's own seated set over the PREVIOUS epoch's chain id, and
     /// each epoch's chain id derived from the record before it — the same
     /// derivation the verifier performs.
-    fn build_chain(
+    pub(crate) fn build_chain(
         start_chain: [u8; 32],
         start_epoch: u64,
         hops: &[(&[u8], &str)],
+    ) -> Vec<LineageRecord> {
+        build_chain_across(start_chain, start_epoch, hops, usize::MAX)
+    }
+
+    /// [`build_chain`] on a mesh whose releases sign tagged, chain-bound
+    /// formats (compat generation 2) from hop `generation_2_from` on.
+    pub(crate) fn build_chain_across(
+        start_chain: [u8; 32],
+        start_epoch: u64,
+        hops: &[(&[u8], &str)],
+        generation_2_from: usize,
     ) -> Vec<LineageRecord> {
         let mut chain = start_chain;
         let mut out = Vec::new();
@@ -1221,6 +1255,20 @@ pub(crate) mod tests {
             let epoch = start_epoch + 1 + i as u64;
             let seal_height = H + i as u64 * 10;
             let snapshot_hash = [epoch as u8; 32];
+            let domain = Blake3Hash::from_bytes(chain);
+            let generation_2 = i >= generation_2_from;
+            let mut seal_tx = commit_tx(snapshot_hash, seal_height);
+            if generation_2 {
+                seal_tx = Transaction::sign(
+                    &domain,
+                    seal_tx.rpc,
+                    seal_tx.nonce,
+                    1,
+                    &PrivKey(key(1)),
+                    None,
+                )
+                .unwrap();
+            }
             // Each hop's block must carry the commit its record claims —
             // `verify_lineage` binds the two, so an empty block here would
             // make every hop unverifiable.
@@ -1228,10 +1276,9 @@ pub(crate) mod tests {
                 height: seal_height,
                 round: 0,
                 parent_hash: Some(Blake3Hash::from_bytes([2; 32])),
-                transactions: Transactions(vec![commit_tx(snapshot_hash, seal_height)]),
+                transactions: Transactions(vec![seal_tx]),
             })
             .unwrap();
-            let domain = Blake3Hash::from_bytes(chain);
             let cert = WireCommitCertificate {
                 height: seal_height,
                 round: 0,
@@ -1239,13 +1286,18 @@ pub(crate) mod tests {
                 signatures: ids
                     .iter()
                     .map(|&id| {
-                        wire_commit_signature(
+                        let (address, sig) = wire_commit_signature(
                             &domain,
                             &PrivKey(key(id)),
                             Height(seal_height),
                             final_block.block_hash,
                             id as i32,
-                        )
+                        );
+                        let sig = match sig.ed25519() {
+                            Some(bytes) if !generation_2 => WireSig::Untagged(bytes),
+                            _ => sig,
+                        };
+                        (address, sig)
                     })
                     .collect(),
             };
@@ -1280,6 +1332,21 @@ pub(crate) mod tests {
             },
             profile: profile.to_string(),
         }
+    }
+
+    // Impact: a node that was away for the crossing onto generation 2 and
+    // for the next one verifies both hops in one go; the second is sealed
+    // under a chain id that hashes the first.
+    // Should: verify a chain whose first boundary was sealed in the old
+    // formats and whose second in the new, and tell the two apart.
+    #[test]
+    fn a_chain_may_change_formats_between_hops() {
+        let hops: [(&[u8], &str); 2] = [(&[1, 2, 3], "bft"), (&[1, 2, 3], "bft")];
+        let chain = build_chain_across(PREV_CHAIN, 1, &hops, 1);
+        assert!(chain[0].reads_on_generation_1());
+        assert!(!chain[1].reads_on_generation_1());
+        let target = verify_lineage_chain(&chain, anchor_at(Some(&[1, 2, 3]), "bft")).unwrap();
+        assert_eq!(target.record.epoch, 3);
     }
 
     // Impact: this is weak subjectivity in one assertion — a straggler

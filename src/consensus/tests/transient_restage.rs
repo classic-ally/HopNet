@@ -84,6 +84,7 @@ transient_once_handler!(
 fn signed_tx(network: &MockNetwork, function: &str) -> Transaction {
     let node = &network.nodes[0];
     Transaction::new(
+        &node.chain_id(),
         function.to_string(),
         Vec::new(),
         node.node_id,

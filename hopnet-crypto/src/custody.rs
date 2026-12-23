@@ -48,6 +48,9 @@ pub trait Custody: Send + Sync {
     /// Sign `msg`.
     fn sign(&self, msg: &[u8]) -> Result<Sig, CryptoError>;
 
+    /// The key [`Custody::sign`] signs with (a user's `users.pubkey`).
+    fn sig_key(&self) -> Result<PublicKeyBundle, CryptoError>;
+
     /// The holder's drive path cipher.
     fn path_cipher(&self) -> Result<PathCipher, CryptoError>;
 

@@ -161,6 +161,10 @@ impl Custody for UserCustody {
         Ok(crate::sig::sign_ed25519(&self.signing, msg))
     }
 
+    fn sig_key(&self) -> Result<PublicKeyBundle, CryptoError> {
+        Ok(UserCustody::sig_key(self))
+    }
+
     fn path_cipher(&self) -> Result<PathCipher, CryptoError> {
         Ok(self.path.clone())
     }

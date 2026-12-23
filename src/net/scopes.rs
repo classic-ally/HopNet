@@ -75,7 +75,7 @@ pub fn build_registry(app_state: &AppState) -> ScopeRegistry {
     // default: each admission has a named cross-version consumer. status:
     // diagnosing any mismatched peer (the Pong is the policy readout);
     // regenesis: RFC-019 S7 stragglers staging on the old binary. The
-    // class-pin test below is the table's enforcement. Generation 1 is
+    // class-pin test below is the table's enforcement. Generation 1 of status is
     // served by the same handler as the head while the vocabularies are
     // byte-identical (the generation-2 equality tests are the license).
     let status: Arc<dyn hopnet_comms::RpcHandler> =
@@ -83,11 +83,14 @@ pub fn build_registry(app_state: &AppState) -> ScopeRegistry {
             app_state: app_state.clone(),
         });
     scopes.rpc_compat("status", status.clone(), status);
-    let regenesis: Arc<dyn hopnet_comms::RpcHandler> =
-        Arc::new(crate::regenesis::rpc::RegenesisScope {
-            app_state: app_state.clone(),
-        });
-    scopes.rpc_compat("regenesis", regenesis.clone(), regenesis);
+    let regenesis = || crate::regenesis::rpc::RegenesisScope {
+        app_state: app_state.clone(),
+    };
+    scopes.rpc_compat(
+        "regenesis",
+        Arc::new(regenesis()),
+        Arc::new(crate::regenesis::rpc::RegenesisScopeG1(regenesis())),
+    );
     scopes
 }
 

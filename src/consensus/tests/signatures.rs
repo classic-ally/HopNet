@@ -13,11 +13,17 @@ mod signature_tests {
         let function = "test_function".to_string();
         let payload = b"test payload".to_vec();
 
-        let tx = Transaction::new(function, payload, node.node_id, &node.signing_key)
-            .expect("Failed to create transaction");
+        let tx = Transaction::new(
+            &node.chain_id(),
+            function,
+            payload,
+            node.node_id,
+            &node.signing_key,
+        )
+        .expect("Failed to create transaction");
 
         // Verify the signature using the node's public key
-        let result = tx.verify_signature(&node.verifying_key);
+        let result = tx.verify_signature(&node.chain_id(), &node.verifying_key.bundle());
 
         // Assert that signature verification succeeds
         assert!(result.is_ok(), "Valid node signature should be accepted");
@@ -33,11 +39,17 @@ mod signature_tests {
         let function = "test_function".to_string();
         let payload = b"test payload".to_vec();
 
-        let tx = Transaction::new(function, payload, node1.node_id, &node1.signing_key)
-            .expect("Failed to create transaction");
+        let tx = Transaction::new(
+            &node1.chain_id(),
+            function,
+            payload,
+            node1.node_id,
+            &node1.signing_key,
+        )
+        .expect("Failed to create transaction");
 
         // Try to verify the signature using node2's public key (should fail)
-        let result = tx.verify_signature(&node2.verifying_key);
+        let result = tx.verify_signature(&node1.chain_id(), &node2.verifying_key.bundle());
 
         // Assert that signature verification fails
         assert!(result.is_err(), "Invalid node signature should be rejected");
@@ -54,6 +66,7 @@ mod signature_tests {
         let payload = b"test payload".to_vec();
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -64,8 +77,8 @@ mod signature_tests {
         .expect("Failed to create transaction");
 
         // Verify both signatures
-        let node_result = tx.verify_signature(&node.verifying_key);
-        let user_result = tx.verify_user_signature(&user.verifying_key);
+        let node_result = tx.verify_signature(&node.chain_id(), &node.verifying_key.bundle());
+        let user_result = tx.verify_user_signature(&node.chain_id(), &user.verifying_key.bundle());
 
         // Assert that both signature verifications succeed
         assert!(
@@ -86,12 +99,18 @@ mod signature_tests {
         let function = "test_function".to_string();
         let payload = b"test payload".to_vec();
 
-        let tx = Transaction::new(function, payload, node.node_id, &node.signing_key)
-            .expect("Failed to create transaction");
+        let tx = Transaction::new(
+            &node.chain_id(),
+            function,
+            payload,
+            node.node_id,
+            &node.signing_key,
+        )
+        .expect("Failed to create transaction");
 
-        // Verify that tx.user is None
+        // Verify that the transaction names no user
         assert!(
-            tx.user.is_none(),
+            tx.user_id().is_none(),
             "Node-only transaction should have no user signature"
         );
 
@@ -99,7 +118,7 @@ mod signature_tests {
         let user = MockUser::new(100);
 
         // Attempting to verify user signature should fail (no user signature present)
-        let result = tx.verify_user_signature(&user.verifying_key);
+        let result = tx.verify_user_signature(&node.chain_id(), &user.verifying_key.bundle());
 
         assert!(result.is_err(), "Missing user signature should be rejected");
     }
@@ -116,6 +135,7 @@ mod signature_tests {
 
         // Attacker creates transaction signed with user1's key but claims to be user2
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -126,7 +146,7 @@ mod signature_tests {
         .expect("Failed to create transaction");
 
         // When we verify with user2's public key (the claimed identity), it should fail
-        let result = tx.verify_user_signature(&user2.verifying_key);
+        let result = tx.verify_user_signature(&node.chain_id(), &user2.verifying_key.bundle());
 
         // Assert that forged signature is rejected
         assert!(result.is_err(), "Forged user signature should be rejected");
@@ -140,14 +160,20 @@ mod signature_tests {
         let function = "test_function".to_string();
         let payload = b"original payload".to_vec();
 
-        let mut tx = Transaction::new(function, payload, node.node_id, &node.signing_key)
-            .expect("Failed to create transaction");
+        let mut tx = Transaction::new(
+            &node.chain_id(),
+            function,
+            payload,
+            node.node_id,
+            &node.signing_key,
+        )
+        .expect("Failed to create transaction");
 
         // Attacker modifies the payload after signing
         tx.rpc.payload = b"tampered payload".to_vec();
 
         // Signature verification should fail (signature doesn't match modified payload)
-        let result = tx.verify_signature(&node.verifying_key);
+        let result = tx.verify_signature(&node.chain_id(), &node.verifying_key.bundle());
 
         assert!(
             result.is_err(),
@@ -163,14 +189,20 @@ mod signature_tests {
         let function = "original_function".to_string();
         let payload = b"test payload".to_vec();
 
-        let mut tx = Transaction::new(function, payload, node.node_id, &node.signing_key)
-            .expect("Failed to create transaction");
+        let mut tx = Transaction::new(
+            &node.chain_id(),
+            function,
+            payload,
+            node.node_id,
+            &node.signing_key,
+        )
+        .expect("Failed to create transaction");
 
         // Attacker modifies the function name after signing
         tx.rpc.function = "tampered_function".to_string();
 
         // Signature verification should fail (signature doesn't match modified function)
-        let result = tx.verify_signature(&node.verifying_key);
+        let result = tx.verify_signature(&node.chain_id(), &node.verifying_key.bundle());
 
         assert!(
             result.is_err(),

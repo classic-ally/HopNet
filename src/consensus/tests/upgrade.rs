@@ -48,6 +48,7 @@ fn node_staged_version_authorized() {
     let node = MockNode::new(3);
     register_node(&node);
     let tx = Transaction::new(
+        &node.chain_id(),
         "node_staged_version".to_string(),
         payload(&attestation(3, 20260800, None, 5)),
         node.node_id,
@@ -70,6 +71,7 @@ fn node_staged_version_unauthorized() {
     let node = MockNode::new(3);
     register_node(&node);
     let tx = Transaction::new(
+        &node.chain_id(),
         "node_staged_version".to_string(),
         payload(&attestation(4, 20260800, None, 5)),
         node.node_id,
@@ -99,6 +101,7 @@ fn node_staged_version_overwrites_and_self_cleans() {
     let submit = |conn: &mut r2d2::PooledConnection<crate::db::SqliteConnectionManager>,
                   report: &NodeStagedVersion| {
         let tx = Transaction::new(
+            &node.chain_id(),
             "node_staged_version".to_string(),
             payload(report),
             3,
@@ -153,6 +156,7 @@ fn node_staged_version_rejects_malformed_claims() {
         attestation(3, 20260800, Some(20260800), 5), // staged repeats running
     ] {
         let tx = Transaction::new(
+            &node.chain_id(),
             "node_staged_version".to_string(),
             payload(&report),
             3,

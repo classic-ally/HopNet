@@ -658,7 +658,13 @@ impl Sim {
                             .decided_blocks()
                             .last()
                             .map(|(_, h)| *h);
-                        let block = build_block(height, round, self.nodes[i].node_id, parent);
+                        let block = build_block(
+                            &self.chain_id,
+                            height,
+                            round,
+                            self.nodes[i].node_id,
+                            parent,
+                        );
                         self.nodes[i].core.propose(height, round, block)?;
                     }
                     HostOutput::RoundStarted { .. } => {}
@@ -1084,6 +1090,7 @@ fn build_node(
 }
 
 fn build_block(
+    chain_id: &Blake3Hash,
     height: Height,
     round: malachitebft_core_types::Round,
     proposer: i32,
@@ -1096,6 +1103,7 @@ fn build_block(
         round: round.as_u32().unwrap_or(0),
         parent_hash: parent,
         transactions: Transactions(vec![crate::types::Transaction::new(
+            chain_id,
             "noop".into(),
             tx_bytes,
             proposer,

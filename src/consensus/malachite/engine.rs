@@ -166,15 +166,9 @@ pub fn spawn_engine(app_state: &AppState) -> Result<(), String> {
             });
             return Ok(());
         }
-        let chain_bytes = store::meta_get(&conn, store::META_CHAIN_ID)
-            .map_err(|e| format!("spawn_engine: {e}"))?
+        let chain_id = store::chain_id(&conn)
+            .map_err(|e| format!("spawn_engine: chain id: {e}"))?
             .ok_or("spawn_engine: no chain id in consensus_meta")?;
-        let chain_id = Blake3Hash::from_bytes(
-            chain_bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| "spawn_engine: malformed chain id".to_string())?,
-        );
         let profile = match store::meta_get(&conn, store::META_QUORUM_PROFILE)
             .map_err(|e| format!("spawn_engine: {e}"))?
         {

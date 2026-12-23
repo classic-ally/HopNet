@@ -84,6 +84,7 @@ fn register_extra_seated(node: &MockNode, node_id: i32, running: Option<u32>) {
 /// Validate-then-apply through the real dispatch path; commits on Ok.
 fn apply(node: &MockNode, function: &str, payload: Vec<u8>) -> Result<(), DatabaseError> {
     let tx = Transaction::new(
+        &node.chain_id(),
         function.to_string(),
         payload,
         node.node_id,
@@ -267,6 +268,7 @@ fn queue_refuses_new_submissions_during_moratorium() {
     }
 
     let tx = Transaction::new(
+        &node.chain_id(),
         "node_staged_version".to_string(),
         vec![],
         node.node_id,
@@ -412,6 +414,7 @@ fn commit_block_vote_iff_match_and_shape() {
 
     let commit_tx = |hash: [u8; 32], seal_height: u64| {
         Transaction::new(
+            &node.chain_id(),
             "regenesis_commit".to_string(),
             commit_payload(hash, seal_height, 20260800),
             node.node_id,
@@ -443,6 +446,7 @@ fn commit_block_vote_iff_match_and_shape() {
 
     // The commit must ride alone.
     let bystander = Transaction::new(
+        &node.chain_id(),
         "node_staged_version".to_string(),
         vec![],
         node.node_id,
@@ -464,6 +468,7 @@ fn commit_block_vote_iff_match_and_shape() {
         db_tx.commit().unwrap();
     }
     let ordinary = Transaction::new(
+        &node.chain_id(),
         "node_staged_version".to_string(),
         vec![],
         node.node_id,
@@ -1003,6 +1008,7 @@ fn a_forward_is_refused_against_the_receivers_moratorium() {
         db_tx.commit().unwrap();
     }
     let tx = Transaction::new(
+        &node.chain_id(),
         "attest_fragments".to_string(),
         vec![],
         node.node_id,

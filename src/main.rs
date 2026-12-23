@@ -563,6 +563,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 decoding_key: decodingkey,
                 private_key: PrivKey(privatekey),
                 public_key: PubKey(publickey),
+                chain_id: Arc::new(OnceCell::new()),
                 node_id: Arc::new(OnceCell::new()),
                 user_id: Arc::new(OnceCell::new()),
                 fragments_dir,

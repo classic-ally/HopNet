@@ -255,4 +255,78 @@ mod tests {
             })
         );
     }
+
+    /// One lineage record as a generation-2 release seals it: a chain-bound
+    /// (format 2) `regenesis_commit` and suite-tagged commit signatures.
+    /// Pinned bytes, deliberately decoupled from the fixture builders —
+    /// fixture drift must never edit a frozen file. 600 bytes.
+    const LINEAGE_RECORD_HEX: &str = concat!(
+        "0102fcc0273501030303030303030303030303030303030303030303030303",
+        "03030303030303038e744d1480f1d67a9d6f3ac637f68f129c98ccbc2c8ff2",
+        "eaa0860cd9a01f5d5807020202020202020202020202020202020202020202",
+        "0202020202020202020202086d616a6f7269747902028a88e3dd7409f195fd",
+        "52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c048139770ea87d17",
+        "5f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394f6208e744d14",
+        "80f1d67a9d6f3ac637f68f129c98ccbc2c8ff2eaa0860cd9a01f5d58070001",
+        "20020202020202020202020202020202020202020202020202020202020202",
+        "020201000210726567656e657369735f636f6d6d6974260202020202020202",
+        "02020202020202020202020202020202020202020202020207fcc027350110",
+        "0000000000007000800000000000000102343cacccf041ef35a1b015038ef8",
+        "344a9af3e9140f708fcaf8f299ec303700ce420001d43b2212602cc2c00591",
+        "433988b4f95c3bb53fc52fa6fd2dddf3c4c4a980c7c6abe24beedd67f85bf9",
+        "7c11c7218781c03e6d5c8d613073b38d1ec2767850bd0d00ac0700208e744d",
+        "1480f1d67a9d6f3ac637f68f129c98ccbc2c8ff2eaa0860cd9a01f5d580202",
+        "42000165894713bcfea79436adbf14d21a4c147144223b0b6384df34fd9ed7",
+        "53ee7ce78a59697a2b429169982c809c157528ea27f06307ca946eb1aaa1c8",
+        "be53cb68090442000105ddcae5353bfcbe43e76f1ed18a1db816f21181512b",
+        "befae283402253887fa4a21bb3ea4fdd0c12a946422d60fb03e768f4406c9c",
+        "c2d8170edd48fec3c02002",
+    );
+
+    // Impact: the reached-into encoding (RFC-025 §Scope Classes) — a
+    // straggler's OLD binary parses these bytes hop by hop, so this golden
+    // transitively pins LineageRecord, EpochGenesisRecord, Block, the
+    // format-2 Transaction with its KeyId and tagged Sig, and the
+    // certificate's tagged WireSig. Reshaping ANY of them strands every
+    // straggler while the wire-type goldens still pass.
+    // Should: decode the pinned record, verify its content, and re-encode
+    // every layer back to the identical bytes.
+    #[test]
+    fn lineage_record_closure_golden() {
+        let bytes = hex::decode(LINEAGE_RECORD_HEX).unwrap();
+        let record = crate::regenesis::genesis::decode_lineage(&bytes).unwrap();
+        assert_eq!(record.record.epoch, 2);
+        assert_eq!(record.record.seal_height, 7);
+        assert_eq!(record.record.snapshot_hash, [2; 32]);
+        assert_eq!(record.record.quorum_profile, "majority");
+        assert_eq!(record.record.seated.len(), 2);
+        assert_eq!(encode(&record), bytes, "lineage wire format drifted");
+
+        let block: hopnet_consensus::types::Block =
+            hopnet_consensus::codec::decode(&record.final_block).unwrap();
+        block.verify().unwrap();
+        let tx = &block.data.transactions[0];
+        assert_eq!(tx.rpc.function, "regenesis_commit");
+        assert!(tx.is_chain_bound());
+        assert_eq!(tx.submitter_node(), 1);
+        assert_eq!(
+            hopnet_consensus::codec::encode(&block).unwrap(),
+            record.final_block,
+            "final_block encoding drifted"
+        );
+
+        let cert: hopnet_consensus::codec::WireCommitCertificate =
+            hopnet_consensus::codec::decode(&record.final_cert).unwrap();
+        assert_eq!(cert.signatures.len(), 2);
+        assert!(
+            cert.signatures
+                .iter()
+                .all(|(_, sig)| matches!(sig, hopnet_consensus::codec::WireSig::Tagged(_)))
+        );
+        assert_eq!(
+            hopnet_consensus::codec::encode(&cert).unwrap(),
+            record.final_cert,
+            "final_cert encoding drifted"
+        );
+    }
 }

@@ -997,6 +997,7 @@ fn seal_mesh_end_to_end(label: &str, compute_delay: Duration) {
         // (the pool push wakes that node's on-demand engine — wake rule
         // 1; the settler resolves the notifier on decide).
         let start_tx = crate::consensus::types::Transaction::new(
+            &network.nodes[0].chain_id(),
             "regenesis_start".to_string(),
             bincode::serde::encode_to_vec(
                 &crate::regenesis::RegenesisStart {
@@ -1207,8 +1208,12 @@ fn regenesis_transition_restarts_into_epoch_2() {
     };
     let node_priv = node_keys.signing_key.clone();
     let node_priv2 = node_keys.signing_key.clone();
-    fn build_start_tx(key: &crate::db::PrivKey) -> crate::consensus::types::Transaction {
+    fn build_start_tx(
+        chain: &hopnet_consensus::types::Blake3Hash,
+        key: &crate::db::PrivKey,
+    ) -> crate::consensus::types::Transaction {
         crate::consensus::types::Transaction::new(
+            chain,
             "regenesis_start".to_string(),
             bincode::serde::encode_to_vec(
                 &crate::regenesis::RegenesisStart {
@@ -1240,7 +1245,10 @@ fn regenesis_transition_restarts_into_epoch_2() {
             .await;
             app_state
                 .consensus_queue
-                .enqueue_forwarded(vec![build_start_tx(&node_priv)])
+                .enqueue_forwarded(vec![build_start_tx(
+                    &app_state.chain_id().unwrap(),
+                    &node_priv,
+                )])
                 .await;
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -1374,7 +1382,10 @@ fn regenesis_transition_restarts_into_epoch_2() {
             // the whole drain->commit->seal cycle again on its own.
             app_state2
                 .consensus_queue
-                .enqueue_forwarded(vec![build_start_tx(&node_priv2)])
+                .enqueue_forwarded(vec![build_start_tx(
+                    &app_state2.chain_id().unwrap(),
+                    &node_priv2,
+                )])
                 .await;
             wait_decided(&mut engine, seal_height + 1, 120).await;
 
@@ -1533,6 +1544,7 @@ fn straggler_rejoins_across_an_epoch_boundary() {
             mesh.consensus_queue
                 .enqueue_forwarded(vec![
                     crate::consensus::types::Transaction::new(
+                        &mesh.chain_id().unwrap(),
                         "regenesis_start".to_string(),
                         bincode::serde::encode_to_vec(
                             &crate::regenesis::RegenesisStart {

@@ -1293,12 +1293,14 @@ mod preflight_resolution_tests {
                 function: "test.noop".into(),
                 payload: Vec::new(),
             },
-            submitter: crate::consensus::types::SignedIdentity {
-                id: 1,
-                signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
-            },
-            user: None,
             nonce,
+            auth: crate::consensus::types::TxAuth::V1 {
+                submitter: crate::consensus::types::SignedIdentity {
+                    id: 1,
+                    signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+                },
+                user: None,
+            },
         };
         let (mut queued, result_rx) = QueuedTransaction::new(tx);
         queued.transient_attempts = attempts;

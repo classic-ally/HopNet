@@ -122,8 +122,10 @@ pub fn post_initial_setup(
             },
         )?;
 
-    // Create genesis transaction (signed by node)
+    // Create genesis transaction (signed by node). Its own block is what the
+    // chain id hashes, so it signs for the zero chain id.
     let genesis_tx = Transaction::new(
+        &hopnet_consensus::types::Blake3Hash::from_bytes([0; 32]),
         "insert_genesis".to_string(),
         payload_bytes,
         0, // Genesis node_id

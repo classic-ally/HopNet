@@ -25,6 +25,7 @@ pub mod signing;
 pub mod sim;
 pub mod store;
 pub mod traits;
+pub mod transaction;
 pub mod types;
 pub mod validators;
 pub mod verify;

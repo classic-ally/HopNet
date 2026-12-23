@@ -25,7 +25,14 @@ fn hash(byte: u8) -> Blake3Hash {
 }
 
 fn test_block() -> Block {
-    let tx = Transaction::new("insert_files".into(), vec![1, 2, 3], 0, &key(0)).unwrap();
+    let tx = Transaction::new(
+        &chain_id(),
+        "insert_files".into(),
+        vec![1, 2, 3],
+        0,
+        &key(0),
+    )
+    .unwrap();
     Block::new(BlockData {
         height: 4,
         round: 1,

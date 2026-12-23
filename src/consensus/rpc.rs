@@ -94,6 +94,11 @@ pub async fn handle_transaction_forward(
     for (i, tx) in req.transactions.into_iter().enumerate() {
         if committed_nonces.contains(&tx.nonce.to_string()) {
             results_map[i] = Some(TransactionForwardResult::Committed);
+        } else if !tx.is_chain_bound() {
+            // Only this exact release forwards here, and it signs format 2.
+            results_map[i] = Some(TransactionForwardResult::Rejected {
+                reason: "transaction format 1 is no longer accepted".into(),
+            });
         } else if let Some(reason) = moratorium_refusal(boundary.as_ref(), &tx.rpc.function, || {
             pool.contains_nonce(&tx.nonce)
         }) {

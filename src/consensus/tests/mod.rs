@@ -46,6 +46,13 @@ impl MockNode {
             app_state: create_test_app_state_with_keys(priv_key, pub_key),
         }
     }
+
+    /// The chain this node signs for; zero before it has a genesis.
+    pub fn chain_id(&self) -> hopnet_consensus::types::Blake3Hash {
+        self.app_state
+            .chain_id()
+            .unwrap_or_else(|_| hopnet_consensus::types::Blake3Hash::from_bytes([0; 32]))
+    }
 }
 
 /// A user custody holding `key`, for signing transactions as that user.
@@ -499,6 +506,7 @@ fn create_test_app_state_on_manager(
         decoding_key,
         private_key: signing_key,
         public_key: verifying_key,
+        chain_id: Arc::new(OnceCell::new()),
         node_id: Arc::new(OnceCell::new()),
         user_id: Arc::new(OnceCell::new()),
         fragments_dir: "/tmp/test_fragments".to_string(),

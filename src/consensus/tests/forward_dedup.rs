@@ -14,6 +14,7 @@ use crate::consensus::types::Transaction;
 fn signed_tx(network: &MockNetwork) -> Transaction {
     let node = &network.nodes[0];
     Transaction::new(
+        &node.chain_id(),
         "test.noop".to_string(),
         Vec::new(),
         node.node_id,

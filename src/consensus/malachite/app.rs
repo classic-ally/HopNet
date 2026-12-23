@@ -196,23 +196,33 @@ impl HopNetApplication {
             return Err("parent hash does not extend the decided chain".into());
         }
 
-        // Per-transaction signature verification against the registered keys.
-        let node_keys = pubkeys(db_tx, "SELECT node_id, pubkey FROM nodes")
+        // Per-transaction signature verification against the registered
+        // keys, under this epoch's chain id. Format-1 signatures bind
+        // neither chain nor nonce, so nothing new may carry one; a decided
+        // block being replayed is judged by its certificate.
+        let chain_id = hopnet_consensus::store::chain_id(db_tx)
+            .map_err(|e| db_failure("chain id", &e))?
+            .ok_or("no consensus genesis installed")?;
+        let node_keys = sig_keys(db_tx, "SELECT node_id, pubkey FROM nodes")
             .map_err(|e| db_failure("node keys", &e))?;
-        let user_keys = pubkeys(db_tx, "SELECT user_id, pubkey FROM users")
+        let user_keys = sig_keys(db_tx, "SELECT user_id, pubkey FROM users")
             .map_err(|e| db_failure("user keys", &e))?;
         for tx in block.data.transactions.iter() {
+            if origin == ValidationOrigin::Live && !tx.is_chain_bound() {
+                return Err(format!("transaction {} is format 1", tx.rpc.function).into());
+            }
+            let node_id = tx.submitter_node();
             let key = node_keys
-                .get(&tx.submitter.id)
-                .ok_or_else(|| format!("unknown submitter node {}", tx.submitter.id))?;
-            tx.verify_signature(key)
-                .map_err(|_| format!("bad node signature (node {})", tx.submitter.id))?;
-            if let Some(ref user) = tx.user {
+                .get(&node_id)
+                .ok_or_else(|| format!("unknown submitter node {node_id}"))?;
+            tx.verify_signature(&chain_id, key)
+                .map_err(|_| format!("bad node signature (node {node_id})"))?;
+            if let Some(user_id) = tx.user_id() {
                 let key = user_keys
-                    .get(&user.id)
-                    .ok_or_else(|| format!("unknown user {}", user.id))?;
-                tx.verify_user_signature(key)
-                    .map_err(|_| format!("bad user signature (user {})", user.id))?;
+                    .get(&user_id)
+                    .ok_or_else(|| format!("unknown user {user_id}"))?;
+                tx.verify_user_signature(&chain_id, key)
+                    .map_err(|_| format!("bad user signature (user {user_id})"))?;
             }
         }
 
@@ -247,7 +257,7 @@ impl HopNetApplication {
                         db_tx,
                         &tx.rpc.function,
                         &tx.rpc.payload,
-                        tx.submitter.id,
+                        tx.submitter_node(),
                     )
                     .map_err(|e| format!("membership guard ({}): {e}", tx.rpc.function))?;
                 }
@@ -318,12 +328,14 @@ impl From<&str> for ValidateFailure {
     }
 }
 
-fn pubkeys(
+fn sig_keys(
     db_tx: &rusqlite::Transaction<'_>,
     sql: &str,
-) -> Result<HashMap<i32, crate::db::PubKey>, rusqlite::Error> {
+) -> Result<HashMap<i32, hopnet_crypto::PublicKeyBundle>, rusqlite::Error> {
     let mut stmt = db_tx.prepare_cached(sql)?;
-    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get::<_, crate::db::PubKey>(1)?.bundle()))
+    })?;
     rows.collect()
 }
 
@@ -661,7 +673,7 @@ pub(crate) fn build_value_with_budget(
                         &db_tx,
                         &tx.rpc.function,
                         &tx.rpc.payload,
-                        tx.submitter.id,
+                        tx.submitter_node(),
                     )
             {
                 failed.push((
@@ -687,8 +699,8 @@ pub(crate) fn build_value_with_budget(
                     let meta = crate::handlers::TxMeta {
                         function: &tx.rpc.function,
                         payload: &tx.rpc.payload,
-                        submitter_node: tx.submitter.id,
-                        user_id: tx.user.as_ref().map(|u| u.id),
+                        submitter_node: tx.submitter_node(),
+                        user_id: tx.user_id(),
                     };
                     let notifier = crate::handlers::HostNotifier {
                         test_mode: app_state.test_mode,

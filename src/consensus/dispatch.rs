@@ -10,6 +10,7 @@ use super::*;
 use crate::DISPATCH_TABLE;
 use crate::handlers::HandlerResult;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use hopnet_consensus::types::Blake3Hash;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 
@@ -36,6 +37,15 @@ pub enum ConsensusError {
     TransactionRejected(String), // Business logic rejection (permanent)
 }
 
+/// The chain a transaction signed now is bound to. Fails on a node that has
+/// no genesis yet.
+fn signing_chain(app_state: &AppState) -> Result<Blake3Hash, ConsensusError> {
+    app_state.chain_id().map_err(|e| {
+        tracing::warn!("cannot sign a transaction: {e}");
+        ConsensusError::DatabaseError
+    })
+}
+
 // Create a node-only transaction (for automated operations)
 pub fn create_signed_transaction(
     app_state: &AppState,
@@ -45,8 +55,15 @@ pub fn create_signed_transaction(
     let node_id = app_state
         .get_node_id()
         .map_err(|_| ConsensusError::DatabaseError)?;
-    Transaction::new(function, payload, node_id, &app_state.private_key)
-        .map_err(|_| ConsensusError::SigningError)
+    let chain_id = signing_chain(app_state)?;
+    Transaction::new(
+        &chain_id,
+        function,
+        payload,
+        node_id,
+        &app_state.private_key,
+    )
+    .map_err(|_| ConsensusError::SigningError)
 }
 
 // Create a user-initiated transaction (for user operations)
@@ -65,6 +82,7 @@ pub async fn create_signed_user_transaction(
         .map_err(|_| ConsensusError::DatabaseError)?;
 
     Transaction::new_with_user(
+        &signing_chain(app_state)?,
         function,
         payload,
         node_id,
@@ -191,8 +209,8 @@ pub fn process_transaction(
         let meta = crate::handlers::TxMeta {
             function: &tx.rpc.function,
             payload: &tx.rpc.payload,
-            submitter_node: tx.submitter.id,
-            user_id: tx.user.as_ref().map(|u| u.id),
+            submitter_node: tx.submitter_node(),
+            user_id: tx.user_id(),
         };
         let notifier = crate::handlers::HostNotifier {
             test_mode: app_state.test_mode,

@@ -43,6 +43,7 @@ mod authorization_tests {
         .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -92,6 +93,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -137,6 +139,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -193,6 +196,7 @@ mod authorization_tests {
         .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -241,6 +245,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -288,6 +293,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -339,8 +345,14 @@ mod authorization_tests {
         let payload = bincode::serde::encode_to_vec(vec![metric], bincode::config::standard())
             .expect("Failed to encode payload");
 
-        let tx = Transaction::new(function, payload, node.node_id, &node.signing_key)
-            .expect("Failed to create transaction");
+        let tx = Transaction::new(
+            &node.chain_id(),
+            function,
+            payload,
+            node.node_id,
+            &node.signing_key,
+        )
+        .expect("Failed to create transaction");
 
         let mut conn = app_state
             .db_pool
@@ -387,8 +399,14 @@ mod authorization_tests {
         let payload = bincode::serde::encode_to_vec(vec![metric], bincode::config::standard())
             .expect("Failed to encode payload");
 
-        let tx = Transaction::new(function, payload, node1.node_id, &node1.signing_key)
-            .expect("Failed to create transaction");
+        let tx = Transaction::new(
+            &node1.chain_id(),
+            function,
+            payload,
+            node1.node_id,
+            &node1.signing_key,
+        )
+        .expect("Failed to create transaction");
 
         let mut conn = app_state
             .db_pool
@@ -429,6 +447,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -480,6 +499,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -532,6 +552,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node1.chain_id(),
             function,
             payload,
             node1.node_id,
@@ -581,6 +602,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -630,6 +652,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node.chain_id(),
             function,
             payload,
             node.node_id,
@@ -680,6 +703,7 @@ mod authorization_tests {
             .expect("Failed to encode payload");
 
         let tx = Transaction::new_with_user(
+            &node1.chain_id(),
             function,
             payload,
             node1.node_id,

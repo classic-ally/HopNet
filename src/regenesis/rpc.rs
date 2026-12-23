@@ -67,6 +67,58 @@ impl RpcHandler for RegenesisScope {
     }
 }
 
+/// The same scope for peers on compat generation 1. The vocabulary is
+/// identical; what differs is the encodings inside a lineage record, which
+/// such a peer cannot read once a boundary was sealed by a generation-2
+/// release. It gets everything up to that point unchanged, which covers the
+/// crossing that takes the mesh off its release.
+pub struct RegenesisScopeG1(pub(crate) RegenesisScope);
+
+impl RpcHandler for RegenesisScopeG1 {
+    fn handle(&self, peer: PeerRef, payload: Vec<u8>) -> BoxFuture<'_, Vec<u8>> {
+        Box::pin(
+            async move { encode_payload(&for_generation_1(self.0.serve(peer, payload).await)) },
+        )
+    }
+
+    fn dedup(&self) -> bool {
+        self.0.dedup()
+    }
+}
+
+/// Refuse a chain a generation-1 release would fail to decode, naming the
+/// release to install: its join status shows the reason.
+fn for_generation_1(response: RegenesisNetResponse) -> RegenesisNetResponse {
+    let RegenesisNetResponse::Lineage { records } = response else {
+        return response;
+    };
+    let mut needed = None;
+    for bytes in &records {
+        match genesis::decode_lineage(bytes) {
+            Ok(lineage) => {
+                if needed.is_some() || !lineage.reads_on_generation_1() {
+                    needed = Some(lineage.record.required_version_code);
+                }
+            }
+            Err(e) => {
+                return RegenesisNetResponse::Error {
+                    message: format!("own lineage record unreadable: {e}"),
+                };
+            }
+        }
+    }
+    match needed {
+        None => RegenesisNetResponse::Lineage { records },
+        Some(code) => RegenesisNetResponse::NotAvailable {
+            reason: format!(
+                "this node was away for more than one upgrade and its release cannot read \
+                 the newer lineage records: install v{} here to rejoin",
+                hopnet_common::version::format_code(code)
+            ),
+        },
+    }
+}
+
 /// The whole server side over explicit paths — plain connections, no pool
 /// (a parked node's serving must not depend on app wiring, and tests
 /// drive it over temp-dir databases directly).
@@ -350,6 +402,47 @@ mod tests {
                 genesis::decode_lineage(&records[0]).unwrap();
             }
             _ => panic!("expected Lineage"),
+        }
+    }
+
+    fn lineage_response(generation_2_from: usize) -> (Vec<Vec<u8>>, RegenesisNetResponse) {
+        let hops: [(&[u8], &str); 2] = [(&[1, 2], "majority"), (&[1, 2], "majority")];
+        let records: Vec<Vec<u8>> =
+            genesis::tests::build_chain_across([0x11; 32], 1, &hops, generation_2_from)
+                .iter()
+                .map(|r| bincode::serde::encode_to_vec(r, bincode::config::standard()).unwrap())
+                .collect();
+        let response = RegenesisNetResponse::Lineage {
+            records: records.clone(),
+        };
+        (records, response)
+    }
+
+    // Impact: the crossing that takes the mesh off a generation-1 release is
+    // sealed by that release; a node that missed it learns the version it
+    // needs from this record, on its old binary.
+    // Should: serve records sealed in the old formats byte for byte.
+    #[test]
+    fn generation_1_gets_the_records_it_can_read() {
+        let (records, response) = lineage_response(usize::MAX);
+        match for_generation_1(response) {
+            RegenesisNetResponse::Lineage { records: served } => assert_eq!(served, records),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    // Should: refuse a chain with a boundary sealed in the new formats,
+    // naming the release to install.
+    // Should not: send the readable part of it, which would park the node
+    // awaiting a release the mesh has already left.
+    #[test]
+    fn generation_1_is_told_what_to_install_past_its_formats() {
+        let (_, response) = lineage_response(1);
+        match for_generation_1(response) {
+            RegenesisNetResponse::NotAvailable { reason } => {
+                assert!(reason.contains("install v"), "{reason}");
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 

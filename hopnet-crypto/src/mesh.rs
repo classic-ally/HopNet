@@ -85,6 +85,10 @@ impl Custody for MeshCustody {
         Err(CryptoError::NotAvailable("signing"))
     }
 
+    fn sig_key(&self) -> Result<PublicKeyBundle, CryptoError> {
+        Err(CryptoError::NotAvailable("signing"))
+    }
+
     fn path_cipher(&self) -> Result<PathCipher, CryptoError> {
         Err(CryptoError::NotAvailable("a path cipher"))
     }

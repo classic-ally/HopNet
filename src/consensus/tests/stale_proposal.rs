@@ -5,7 +5,7 @@ use crate::consensus::dispatch::{MAX_TRANSACTION_AGE, PROPOSAL_AGE_MARGIN};
 use crate::consensus::malachite::app::build_value;
 use crate::consensus::queue::RejectReason;
 use crate::consensus::tests::MockNetwork;
-use crate::consensus::types::Transaction;
+use crate::consensus::types::{RpcCall, Transaction};
 use crate::handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 use hopnet_consensus::Round;
 use hopnet_consensus::context::Height;
@@ -29,25 +29,27 @@ inventory::submit! {
     &AlwaysOk as &dyn TransactionHandler
 }
 
-/// A signed transaction whose nonce was minted `age` ago. The nonce is not
-/// covered by the signature, so back-dating it models a transaction that sat
-/// in the queue that long.
+/// A transaction signed under a nonce minted `age` ago, as one that sat in
+/// the queue that long.
 fn tx_aged(network: &MockNetwork, function: &str, age: chrono::TimeDelta) -> Transaction {
     let node = &network.nodes[0];
-    let mut tx = Transaction::new(
-        function.to_string(),
-        Vec::new(),
+    let minted = (chrono::Utc::now() - age).timestamp() as u64;
+    Transaction::sign(
+        &node.chain_id(),
+        RpcCall {
+            function: function.to_string(),
+            payload: Vec::new(),
+        },
+        hopnet_common::CustomUUID::new(Some(&uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            minted,
+            0,
+        ))),
         node.node_id,
         &node.signing_key,
+        None,
     )
-    .expect("sign transaction");
-    let minted = (chrono::Utc::now() - age).timestamp() as u64;
-    tx.nonce = hopnet_common::CustomUUID::new(Some(&uuid::Timestamp::from_unix(
-        uuid::NoContext,
-        minted,
-        0,
-    )));
-    tx
+    .expect("sign transaction")
 }
 
 fn is_stale_rejection(reason: &RejectReason) -> bool {

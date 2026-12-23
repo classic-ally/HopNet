@@ -16,7 +16,7 @@ pub mod status_compat_g2;
 /// The transaction envelope, owned by the consensus crate.
 pub mod types {
     pub use hopnet_consensus::types::{
-        RpcCall, SignedIdentity, Transaction, TransactionError, Transactions,
+        RpcCall, SignedIdentity, Transaction, TransactionError, Transactions, TxAuth,
     };
 }
 

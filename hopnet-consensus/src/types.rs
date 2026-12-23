@@ -9,10 +9,14 @@ use std::ops::Deref;
 use bincode::config;
 use bincode::serde::encode_to_vec;
 use blake3::Hasher;
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
-use hopnet_common::CustomUUID;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub use crate::transaction::{
+    Authority, AuthorityAuth, RpcCall, SignedIdentity, SubmitterAuth, Transaction,
+    TransactionError, Transactions, TxAuth,
+};
 
 // ---------------------------------------------------------------------------
 // Blake3Hash
@@ -153,6 +157,11 @@ impl ToSql for Blake3Hash {
 pub struct PubKey(pub VerifyingKey);
 
 impl PubKey {
+    /// The key with its suite, as signature checks take it.
+    pub fn bundle(&self) -> hopnet_crypto::PublicKeyBundle {
+        hopnet_crypto::PublicKeyBundle::ed25519_v1(self.0.to_bytes())
+    }
+
     pub fn from_hex(hex_str: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let bytes = hex::decode(hex_str)?;
         let array: [u8; 32] = bytes
@@ -309,218 +318,6 @@ impl FromSql for PrivKey {
 }
 
 // ---------------------------------------------------------------------------
-// Transactions
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct RpcCall {
-    pub function: String,
-    pub payload: Vec<u8>,
-}
-
-impl RpcCall {
-    pub fn encode(&self) -> Result<Vec<u8>, TransactionError> {
-        encode_to_vec(self, config::standard()).map_err(|_| TransactionError::EncodingError)
-    }
-
-    pub fn sign(&self, private_key: &PrivKey) -> Result<Signature, TransactionError> {
-        use ed25519_dalek::Signer;
-        let data = &self.encode()?;
-        private_key
-            .try_sign(data)
-            .map_err(|_| TransactionError::SigningError)
-    }
-
-    /// Sign as a user, through their custody: the same 64-byte Ed25519
-    /// signature the untagged transaction format carries.
-    pub fn sign_as_user(
-        &self,
-        custody: &dyn hopnet_crypto::Custody,
-    ) -> Result<Signature, TransactionError> {
-        let sig = custody
-            .sign(&self.encode()?)
-            .map_err(|_| TransactionError::SigningError)?;
-        let bytes = sig
-            .as_legacy_bytes()
-            .ok_or(TransactionError::SigningError)?;
-        Ok(Signature::from_bytes(&bytes))
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SignedIdentity {
-    pub id: i32,
-    #[serde(with = "signature_tuple")]
-    pub signature: Signature,
-}
-
-/// The serde encoding of an Ed25519 signature inside transactions: a
-/// 64-element tuple of bytes, as `ed25519` serialized it before 3.0.
-///
-/// `ed25519` 3.0 switched `Signature`'s serde to `serdect` (a length-
-/// prefixed byte string in bincode, a hex string in JSON). Transactions
-/// live inside decided blocks, sealed snapshots and lineage records, so
-/// their bytes are frozen: this pins the old encoding regardless of the
-/// library's. RFC-028's tagged signature format replaces it at transaction
-/// v2.
-pub mod signature_tuple {
-    use ed25519_dalek::Signature;
-    use serde::de::{self, SeqAccess, Visitor};
-    use serde::ser::SerializeTuple;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(sig: &Signature, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_tuple(Signature::BYTE_SIZE)?;
-        for byte in sig.to_bytes() {
-            seq.serialize_element(&byte)?;
-        }
-        seq.end()
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Signature, D::Error> {
-        struct TupleVisitor;
-
-        impl<'de> Visitor<'de> for TupleVisitor {
-            type Value = Signature;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a 64-byte Ed25519 signature tuple")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Signature, A::Error> {
-                let mut bytes = [0u8; Signature::BYTE_SIZE];
-                for (i, byte) in bytes.iter_mut().enumerate() {
-                    *byte = seq
-                        .next_element()?
-                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
-                }
-                Ok(Signature::from_bytes(&bytes))
-            }
-        }
-
-        deserializer.deserialize_tuple(Signature::BYTE_SIZE, TupleVisitor)
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Transaction {
-    pub rpc: RpcCall,
-    /// Node that submitted this transaction.
-    pub submitter: SignedIdentity,
-    /// User who initiated this (if a user operation).
-    pub user: Option<SignedIdentity>,
-    /// UUIDv7 nonce for dedup (prevents stale resubmission).
-    pub nonce: CustomUUID,
-}
-
-impl Transaction {
-    pub fn new(
-        function: String,
-        payload: Vec<u8>,
-        submitter_id: i32,
-        submitter_key: &PrivKey,
-    ) -> Result<Self, TransactionError> {
-        let rpc = RpcCall { function, payload };
-        let signature = rpc.sign(submitter_key)?;
-
-        Ok(Transaction {
-            rpc,
-            submitter: SignedIdentity {
-                id: submitter_id,
-                signature,
-            },
-            user: None,
-            nonce: CustomUUID::new(None),
-        })
-    }
-
-    pub fn verify_signature(&self, submitter_pubkey: &PubKey) -> Result<(), TransactionError> {
-        let message = self.rpc.encode()?;
-        submitter_pubkey
-            .verify_strict(&message, &self.submitter.signature)
-            .map_err(|_| TransactionError::InvalidSignature)
-    }
-
-    /// Create a user-initiated transaction.
-    pub fn new_with_user(
-        function: String,
-        payload: Vec<u8>,
-        submitter_id: i32,
-        submitter_key: &PrivKey,
-        user_id: i32,
-        user_custody: &dyn hopnet_crypto::Custody,
-    ) -> Result<Self, TransactionError> {
-        let rpc = RpcCall { function, payload };
-        let submitter_signature = rpc.sign(submitter_key)?;
-        let user_signature = rpc.sign_as_user(user_custody)?;
-
-        Ok(Transaction {
-            rpc,
-            submitter: SignedIdentity {
-                id: submitter_id,
-                signature: submitter_signature,
-            },
-            user: Some(SignedIdentity {
-                id: user_id,
-                signature: user_signature,
-            }),
-            nonce: CustomUUID::new(None),
-        })
-    }
-
-    pub fn verify_user_signature(&self, user_pubkey: &PubKey) -> Result<(), TransactionError> {
-        let user = self
-            .user
-            .as_ref()
-            .ok_or(TransactionError::InvalidSignature)?;
-        let message = self.rpc.encode()?;
-        user_pubkey
-            .verify_strict(&message, &user.signature)
-            .map_err(|_| TransactionError::InvalidSignature)
-    }
-}
-
-#[derive(Debug)]
-pub enum TransactionError {
-    SigningError,
-    EncodingError,
-    InvalidSignature,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct Transactions(pub Vec<Transaction>);
-
-impl Deref for Transactions {
-    type Target = Vec<Transaction>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl ToSql for Transactions {
-    fn to_sql(&self) -> Result<ToSqlOutput<'_>, rusqlite::Error> {
-        match bincode::serde::encode_to_vec(self, bincode::config::standard()) {
-            Ok(data) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Blob(data))),
-            Err(e) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e))),
-        }
-    }
-}
-
-impl FromSql for Transactions {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        match value {
-            ValueRef::Blob(b) => {
-                match bincode::serde::decode_from_slice(b, bincode::config::standard()) {
-                    Ok((data, _)) => Ok(Transactions(data)),
-                    Err(_) => Err(FromSqlError::InvalidType),
-                }
-            }
-            _ => Err(FromSqlError::InvalidType),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Blocks
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -607,33 +404,4 @@ impl malachitebft_core_types::Value for Block {
 pub enum BlockError {
     EncodingError,
     HashMismatch,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Impact: transactions are frozen inside decided blocks, sealed
-    // snapshots and lineage records; a library upgrade that re-encodes the
-    // signature makes every existing block undecodable (ed25519 3.0 did).
-    // Should: encode a transaction signature as 64 bare bytes in bincode,
-    // with no length prefix, and decode those bytes back.
-    #[test]
-    fn signed_identity_signature_keeps_the_tuple_encoding() {
-        let bytes: [u8; 64] = std::array::from_fn(|i| i as u8);
-        let identity = SignedIdentity {
-            id: 7,
-            signature: Signature::from_bytes(&bytes),
-        };
-        let encoded = encode_to_vec(&identity, config::standard()).unwrap();
-        // bincode standard: id 7 as a zigzag varint (one byte), then the
-        // 64 signature bytes with no length prefix.
-        let mut expected = vec![14u8];
-        expected.extend_from_slice(&bytes);
-        assert_eq!(encoded, expected);
-
-        let (decoded, _): (SignedIdentity, usize) =
-            bincode::serde::decode_from_slice(&encoded, config::standard()).unwrap();
-        assert_eq!(decoded.signature.to_bytes(), bytes);
-    }
 }

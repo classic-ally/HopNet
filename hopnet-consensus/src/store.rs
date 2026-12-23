@@ -25,7 +25,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::codec::{self, WireCommitCertificate, WireWalEntry};
 use crate::context::Height;
 use crate::traits::{ApplyError, Storage};
-use crate::types::Block;
+use crate::types::{Blake3Hash, Block};
 
 /// How `decide_atomically` commits its transaction. HopNet passes a wrapper
 /// that records commit latency; tests pass `|tx| tx.commit()`.
@@ -240,6 +240,18 @@ pub fn last_decided_height(conn: &Connection) -> Result<Option<Height>, StoreErr
         )
         .optional()?;
     Ok(v.map(Height::from_db))
+}
+
+/// This epoch's chain id: the hash of its genesis block, mixed into every
+/// vote and transaction signature. `None` until a genesis is installed.
+pub fn chain_id(conn: &Connection) -> Result<Option<Blake3Hash>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT value FROM consensus_meta WHERE key = ?",
+        [META_CHAIN_ID],
+        |row| row.get(0),
+    )
+    .map(Blake3Hash::from_bytes)
+    .optional()
 }
 
 /// Read an arbitrary `consensus_meta` value (chain id, quorum profile, ...).

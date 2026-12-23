@@ -55,6 +55,9 @@ pub struct AppState {
     pub decoding_key: DecodingKey,
     pub private_key: PrivKey,
     pub public_key: PubKey,
+    /// The chain id of this process's epoch, read once: a crossing restarts
+    /// the process. Use [`AppState::chain_id`].
+    pub chain_id: Arc<OnceCell<hopnet_consensus::types::Blake3Hash>>,
     pub node_id: Arc<OnceCell<i32>>,
     pub user_id: Arc<OnceCell<i32>>,
     pub fragments_dir: String,
@@ -142,6 +145,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The chain id transactions are signed for: this epoch's genesis hash.
+    /// An error until the node has a genesis.
+    pub fn chain_id(&self) -> Result<hopnet_consensus::types::Blake3Hash, String> {
+        self.chain_id
+            .get_or_try_init(|| {
+                let conn = self.db_pool.get().map_err(|e| format!("pool: {e}"))?;
+                hopnet_consensus::store::chain_id(&conn)
+                    .map_err(|e| format!("chain id: {e}"))?
+                    .ok_or_else(|| "no consensus genesis installed".to_string())
+            })
+            .copied()
+    }
+
     pub fn get_node_id(&self) -> Result<i32, axum::http::StatusCode> {
         self.node_id
             .get()

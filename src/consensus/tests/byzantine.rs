@@ -17,6 +17,10 @@ use hopnet_consensus::types as engine;
 
 type PoolStorage = SqliteStorage<r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>>;
 
+/// A function whose handler accepts everything, so that only the checks
+/// under test can refuse a block.
+const ACCEPTED_FN: &str = "test.stale_proposal_ok";
+
 /// Build the engine-shape block at height 1 (parent = the installed genesis)
 /// containing `txs`, then run the receiver-side Rule-8 validation the way the
 /// host does: inside a rolled-back DB transaction. Shared with the regenesis
@@ -67,22 +71,15 @@ fn test_forged_node_signature() {
     let node0 = &network.nodes[0];
     let node1 = &network.nodes[1];
 
-    let rpc = crate::consensus::types::RpcCall {
-        function: "test_function".to_string(),
-        payload: vec![1, 2, 3],
-    };
-    let forged_signature = rpc
-        .sign(&node1.signing_key)
-        .expect("Failed to sign with node1's key");
-    let forged_tx = crate::consensus::types::Transaction {
-        rpc,
-        submitter: crate::consensus::types::SignedIdentity {
-            id: node0.node_id,           // Claims to be node0
-            signature: forged_signature, // But signed with node1's key
-        },
-        user: None,
-        nonce: hopnet_common::CustomUUID::new(None),
-    };
+    // Claims to be node 0, signed with node 1's key.
+    let forged_tx = crate::consensus::types::Transaction::new(
+        &node0.chain_id(),
+        ACCEPTED_FN.to_string(),
+        vec![1, 2, 3],
+        node0.node_id,
+        &node1.signing_key,
+    )
+    .expect("sign");
 
     assert_eq!(
         validate_at_height_1(&node0.app_state, vec![forged_tx]),
@@ -120,29 +117,17 @@ fn test_forged_user_signature() {
         ).expect("Failed to insert user1");
     }
 
-    let rpc = crate::consensus::types::RpcCall {
-        function: "test_function".to_string(),
-        payload: vec![1, 2, 3],
-    };
-    let node_signature = rpc
-        .sign(&node.signing_key)
-        .expect("Failed to sign with node key");
-    let forged_user_signature = rpc
-        .sign(&user1.signing_key)
-        .expect("Failed to sign with user1's key");
-
-    let forged_tx = crate::consensus::types::Transaction {
-        rpc,
-        submitter: crate::consensus::types::SignedIdentity {
-            id: node.node_id,
-            signature: node_signature,
-        },
-        user: Some(crate::consensus::types::SignedIdentity {
-            id: user0.user_id,                // Claims to be user0
-            signature: forged_user_signature, // But signed with user1's key
-        }),
-        nonce: hopnet_common::CustomUUID::new(None),
-    };
+    // Claims to be user 0, signed with user 1's key.
+    let forged_tx = crate::consensus::types::Transaction::new_with_user(
+        &node.chain_id(),
+        ACCEPTED_FN.to_string(),
+        vec![1, 2, 3],
+        node.node_id,
+        &node.signing_key,
+        user0.user_id,
+        &super::custody_of(&user1.signing_key),
+    )
+    .expect("sign");
 
     assert_eq!(
         validate_at_height_1(&node.app_state, vec![forged_tx]),
@@ -166,7 +151,8 @@ fn test_one_invalid_tx_rejects_block() {
     let mut transactions = Vec::new();
     for i in 0..5 {
         let tx = crate::consensus::types::Transaction::new(
-            format!("valid_function_{}", i),
+            &node0.chain_id(),
+            ACCEPTED_FN.to_string(),
             vec![i as u8; 10],
             node0.node_id,
             &node0.signing_key,
@@ -176,17 +162,14 @@ fn test_one_invalid_tx_rejects_block() {
     }
 
     // 1 transaction with a corrupted (wrong-key) signature
-    let mut invalid_tx = crate::consensus::types::Transaction::new(
-        "invalid_function".to_string(),
+    let invalid_tx = crate::consensus::types::Transaction::new(
+        &node0.chain_id(),
+        ACCEPTED_FN.to_string(),
         vec![99; 10],
         node0.node_id,
-        &node0.signing_key,
+        &node1.signing_key,
     )
     .expect("Failed to create transaction");
-    invalid_tx.submitter.signature = invalid_tx
-        .rpc
-        .sign(&node1.signing_key)
-        .expect("Failed to sign with wrong key");
     transactions.push(invalid_tx);
 
     assert_eq!(
@@ -194,4 +177,101 @@ fn test_one_invalid_tx_rejects_block() {
         ValidationVerdict::Invalid,
         "Block containing one forged transaction must be rejected wholesale"
     );
+}
+
+fn signed(node: &super::MockNode, chain_id: &engine::Blake3Hash) -> engine::Transaction {
+    engine::Transaction::new(
+        chain_id,
+        ACCEPTED_FN.to_string(),
+        vec![7],
+        node.node_id,
+        &node.signing_key,
+    )
+    .expect("sign")
+}
+
+// Should: accept a block of transactions signed for this chain.
+#[test]
+fn a_block_signed_for_this_chain_is_votable() {
+    let network = MockNetwork::setup_with_validators(1);
+    let node = &network.nodes[0];
+    assert_eq!(
+        validate_at_height_1(&node.app_state, vec![signed(node, &node.chain_id())]),
+        ValidationVerdict::Valid,
+    );
+}
+
+// Impact: before format 2 a decided transaction could be replayed under a
+// fresh nonce, in a later epoch, or in another mesh sharing a key.
+// Should: refuse a block carrying a genuine transaction under another nonce,
+// or one signed for another chain.
+#[test]
+fn a_replayed_transaction_is_refused() {
+    let network = MockNetwork::setup_with_validators(1);
+    let node = &network.nodes[0];
+
+    let mut renonced = signed(node, &node.chain_id());
+    renonced.nonce = hopnet_common::CustomUUID::new(None);
+    assert_eq!(
+        validate_at_height_1(&node.app_state, vec![renonced]),
+        ValidationVerdict::Invalid,
+        "a fresh nonce must not revive a signature"
+    );
+
+    let elsewhere = engine::Blake3Hash::from_bytes([0x5A; 32]);
+    assert_eq!(
+        validate_at_height_1(&node.app_state, vec![signed(node, &elsewhere)]),
+        ValidationVerdict::Invalid,
+        "a signature for another chain must not count here"
+    );
+}
+
+/// A transaction as releases before compat generation 2 signed it.
+fn signed_v1(node: &super::MockNode) -> engine::Transaction {
+    let rpc = engine::RpcCall {
+        function: ACCEPTED_FN.to_string(),
+        payload: vec![7],
+    };
+    let signature = rpc.sign_v1(&node.signing_key).expect("sign");
+    engine::Transaction {
+        rpc,
+        nonce: hopnet_common::CustomUUID::new(None),
+        auth: engine::TxAuth::V1 {
+            submitter: engine::SignedIdentity {
+                id: node.node_id,
+                signature,
+            },
+            user: None,
+        },
+    }
+}
+
+// Impact: format-1 signatures bind neither chain nor nonce; accepting one
+// anywhere new keeps the replay open.
+// Should: refuse a proposed block and a forward carrying a correctly signed
+// format-1 transaction.
+#[test]
+fn format_1_is_refused_in_new_blocks_and_forwards() {
+    let network = MockNetwork::setup_with_validators(1);
+    let node = &network.nodes[0];
+    assert_eq!(
+        validate_at_height_1(&node.app_state, vec![signed_v1(node)]),
+        ValidationVerdict::Invalid,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let response = rt.block_on(crate::consensus::rpc::handle_transaction_forward(
+        crate::consensus::rpc::TransactionForwardRequest {
+            transactions: vec![signed_v1(node)],
+            height: 1,
+        },
+        &node.app_state,
+    ));
+    assert!(matches!(
+        response.results.as_slice(),
+        [crate::consensus::rpc::TransactionForwardResult::Rejected { .. }]
+    ));
 }

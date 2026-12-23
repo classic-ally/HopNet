@@ -427,6 +427,7 @@ pub fn build_block(
         round: round.as_u32().unwrap_or(0),
         parent_hash: parent,
         transactions: Transactions(vec![hopnet_consensus::types::Transaction::new(
+            &chain_id(),
             "noop".into(),
             height.0.to_le_bytes().to_vec(),
             proposer,

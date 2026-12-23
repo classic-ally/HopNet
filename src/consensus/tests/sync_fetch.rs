@@ -34,6 +34,7 @@ fn seed_fat_chain(node: &MockNode, heights: u64, payload_len: usize) {
             parent_hash: parent,
             transactions: Transactions(vec![
                 Transaction::new(
+                    &node.chain_id(),
                     "test.fat".into(),
                     vec![h as u8; payload_len],
                     node.node_id,

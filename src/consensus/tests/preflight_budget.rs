@@ -41,6 +41,7 @@ fn candidates(network: &MockNetwork, n: u8) -> Vec<Transaction> {
     (0..n)
         .map(|i| {
             Transaction::new(
+                &node.chain_id(),
                 "test.budget_noop".to_string(),
                 vec![i],
                 node.node_id,
