@@ -1900,7 +1900,8 @@ impl TestScenario for StragglerRejoin {
 /// build. The crossed pair builds epoch 2 from its own sealed file; the
 /// straggler can only build it from the artifact the previous release
 /// sealed — the staged-join path the macbook's 2026.10.5 join failed on
-/// (consensus-bugs.md 19). Load the old image first:
+/// (consensus-bugs.md 19). Data sealed to several users crosses with it
+/// (`crossing_data`). Load the old image first:
 /// `scripts/build-release-image.sh v<PREVIOUS_RELEASE>`, plus the usual
 /// `orchestrator load-image` for the current one.
 pub struct ReleaseCrossing;
@@ -1969,6 +1970,14 @@ impl TestScenario for ReleaseCrossing {
             b"written by the previous release".to_vec(),
         )
         .await?;
+        let Some(data) = crate::tests::photos_shared_library::record(
+            &mut result,
+            "The previous release holds shares, a photo library and photos",
+            crate::tests::crossing_data::seed(nodes).await,
+            |_| None,
+        ) else {
+            return Ok(result);
+        };
         let straggler = nodes[2].clone();
         crate::tests::persistence::stop_node(&docker, mesh_id, straggler.node_id).await?;
 
@@ -2105,9 +2114,17 @@ impl TestScenario for ReleaseCrossing {
             },
         );
 
-        // 6. One mesh again: converged and coherent.
+        // 6. What users had on the previous release opens on every node,
+        //    from its own sealed file or the artifact alike, and what they
+        //    left open there can be finished here.
         let mut all_nodes = crossed.clone();
         all_nodes.push(rejoined);
+        for node in &all_nodes {
+            data.check_reads(&mut result, node).await;
+        }
+        data.check_continues(&mut result, &all_nodes).await;
+
+        // 7. One mesh again: converged and coherent.
         let tip = decided_height(&crossed[0]).await.unwrap_or(seal_height);
         let (converged, heights) = wait_for_convergence(&all_nodes, tip, 180).await;
         let snapshots = fetch_state_snapshots(&all_nodes).await?;

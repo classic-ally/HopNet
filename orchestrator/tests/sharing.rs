@@ -16,7 +16,11 @@ use crate::tests::{get_max_view, wait_for_minimum_view};
 
 /// POST /shares — share a file with another user by inode_id.
 /// Returns Ok(status_code) so callers can assert on 200 vs 409 etc.
-async fn share_file(node: &NodeInfo, inode_id: &str, recipient_username: &str) -> Result<u16> {
+pub(crate) async fn share_file(
+    node: &NodeInfo,
+    inode_id: &str,
+    recipient_username: &str,
+) -> Result<u16> {
     let client = crate::insecure_client();
     let url = format!("https://{}:{}/api/shares", node.ip_address, node.port);
 
@@ -36,7 +40,7 @@ async fn share_file(node: &NodeInfo, inode_id: &str, recipient_username: &str) -
 }
 
 /// GET /shares/incoming — list pending incoming shares.
-async fn get_incoming_shares(node: &NodeInfo) -> Result<Vec<serde_json::Value>> {
+pub(crate) async fn get_incoming_shares(node: &NodeInfo) -> Result<Vec<serde_json::Value>> {
     let client = crate::insecure_client();
     let url = format!(
         "https://{}:{}/api/shares/incoming",
@@ -95,7 +99,11 @@ async fn get_incoming_share_count(node: &NodeInfo) -> Result<i64> {
 }
 
 /// POST /shares/{id}/accept — accept a pending share.
-async fn accept_share(node: &NodeInfo, share_id: &str, placement_path: &str) -> Result<u16> {
+pub(crate) async fn accept_share(
+    node: &NodeInfo,
+    share_id: &str,
+    placement_path: &str,
+) -> Result<u16> {
     let client = crate::insecure_client();
     let url = format!(
         "https://{}:{}/api/shares/{}/accept",
@@ -197,7 +205,7 @@ async fn login_on_all_nodes(
 }
 
 /// Extract inode_id for a file from a listing response.
-fn extract_inode_id(listing: &serde_json::Value, filename: &str) -> Option<String> {
+pub(crate) fn extract_inode_id(listing: &serde_json::Value, filename: &str) -> Option<String> {
     let path = format!("/{}", filename);
     listing
         .as_array()?

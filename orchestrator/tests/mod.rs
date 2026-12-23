@@ -15,6 +15,7 @@ mod attestation_refresh;
 mod auto_seam;
 mod client_version_skew;
 mod consensus_queue;
+mod crossing_data;
 mod db_pragma_bench;
 mod device_tokens;
 mod documentprovider_write;

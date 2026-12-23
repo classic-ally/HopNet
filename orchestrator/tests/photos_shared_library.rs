@@ -25,7 +25,7 @@ const MONTHS: u32 = 3;
 /// mesh-wide, any node serves.
 pub struct PhotosSharedLibrary;
 
-fn base_url(node: &NodeInfo) -> String {
+pub(crate) fn base_url(node: &NodeInfo) -> String {
     format!("https://{}:{}", node.ip_address, node.port)
 }
 
@@ -143,7 +143,7 @@ pub(crate) async fn post_member_action(
 
 /// Multipart ingest into a shared library — same wire shape as
 /// `dev_seed::post_photo` plus the `library_id` query param.
-async fn ingest_into_library(
+pub(crate) async fn ingest_into_library(
     client: &Client,
     node: &NodeInfo,
     photo: &dev_seed::GeneratedPhoto,
@@ -231,7 +231,7 @@ async fn gallery_photo_ids(client: &Client, node: &NodeInfo) -> Result<HashSet<S
 
 /// Poll the caller's gallery until every `required` id is present AND every
 /// `forbidden` id is absent (sidecar backfill / purge both run on ticks).
-async fn wait_for_gallery(
+pub(crate) async fn wait_for_gallery(
     client: &Client,
     node: &NodeInfo,
     required: &[&str],
@@ -322,7 +322,7 @@ async fn wait_for_resource_status(
 /// Fetch a resource until it returns 200 with the exact expected bytes;
 /// non-200s retry (first fetches on a non-publishing node trigger remote
 /// fragment discovery over iroh). A 200 with WRONG bytes fails immediately.
-async fn fetch_matching_resource(
+pub(crate) async fn fetch_matching_resource(
     client: &Client,
     node: &NodeInfo,
     photo_id: &str,

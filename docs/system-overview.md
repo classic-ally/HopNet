@@ -610,7 +610,9 @@ apply functions inside consensus handlers.
       (consensus-bugs.md 18). The disk-truth sweep is rolling: one shard
       per step, a 60-minute rotation, honest per-shard heights, a
       node-local cursor (storage@5), and a required cross-release gate
-      before every tag (`release-crossing`, CLAUDE.md "Releases"). The
+      before every tag (`release-crossing`, CLAUDE.md "Releases"; since
+      RFC-028 it crosses shares, photo libraries and photos of several
+      users and opens them on every node). The
       sweep never deletes this node's own unconfirmed upload: every
       `api::put` site ledgers each fragment before its file is written
       (node-local upload ledger, storage step 0006, storage@6), a
