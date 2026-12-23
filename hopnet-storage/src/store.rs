@@ -181,7 +181,7 @@ pub const PRE_ROTATION_HISTORY_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
         tables: STORAGE_TABLES,
     };
 
-/// The storage section as sealed by 2026.10.14 and 2026.10.15 (ordinal 7):
+/// The storage section as sealed by 2026.10.14 to 2026.12.1 (ordinal 7):
 /// raw X25519 wraps. FROZEN — the import mapping for storage@7 artifacts
 /// (the seals from those releases and the previous-release join fixture);
 /// step 0008 converts their wraps after import.

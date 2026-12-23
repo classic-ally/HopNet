@@ -23,6 +23,7 @@ pub mod client_compat;
 pub mod dev_seed;
 pub mod fileprovider;
 pub mod handlers;
+pub mod launch;
 pub mod metrics;
 pub mod net;
 pub mod nodes;

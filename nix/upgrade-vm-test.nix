@@ -1,11 +1,14 @@
 # RFC-021 end-to-end, declaratively: a relay + 3-node NixOS mesh crosses
 # a REAL upgrade boundary through the module's profile flip — the systemd
 # restart into a genuinely different binary that neither unit tests nor
-# orchestrator containers can exercise. The only stub is `nix build`
-# itself (VM tests have no network): staging symlinks a pre-built
-# hopnet-next from the closure, and everything downstream — availability
-# poll, auto-stage, provenance, verified attestation, the quorum-decided
-# start, seal, flip, exit 75, restart, Gate 1, epoch 2 — is shipping code.
+# orchestrator containers can exercise. The only stub is `nix` itself (VM
+# tests have no network): staging symlinks a pre-built hopnet-next from
+# the closure, and everything downstream — availability poll, the core
+# manifest fetch and verification (RFC-029 S4), auto-stage, provenance,
+# verified attestation, the quorum-decided start, seal, flip, exit 75,
+# restart, Gate 1, epoch 2 — is shipping code. The stub refuses any ref
+# that isn't pinned to the manifest's rev, and answers `flake metadata`
+# with the manifest's narHash.
 { self }:
 { pkgs, lib, ... }:
 let
@@ -15,7 +18,7 @@ let
   # The "next release": the same tree with Cargo.toml's version patched,
   # so the compile-time version string, --version output, and Gate 1 all
   # see genuinely different bytes. A real second build, nix-cached.
-  nextVersion = "2026.12.99";
+  nextVersion = import ./next-version.nix;
   hopnet-next = hopnet.overrideAttrs (old: {
     version = nextVersion;
     postPatch = (old.postPatch or "") + ''
@@ -24,16 +27,64 @@ let
     '';
   });
 
-  # Hermetic stage(): "nix build <ref> --out-link <link> --print-out-paths"
-  # becomes a symlink to the pre-built next generation. Interpolating
-  # hopnet-next also roots it in the VM's closure.
+  # The release's core manifest (RFC-029) and its envelope, as
+  # scripts/publish-release-linux.sh attaches them. The rev and narHash
+  # are fixed stand-ins: the stub nix is what checks them.
+  fakeRev = "0123456789abcdef0123456789abcdef01234567";
+  fakeNarHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  coreName = "hopnet-release-v${nextVersion}.json";
+  coreManifest = pkgs.writeText coreName ''
+    {
+      "format": 1,
+      "version": "${nextVersion}",
+      "version_code": 20261299,
+      "rev": "${fakeRev}",
+      "narHash": "${fakeNarHash}"
+    }
+  '';
+  releaseAssets = pkgs.runCommand "release-assets" { } ''
+    mkdir $out
+    cp ${coreManifest} $out/${coreName}
+    sha=$(sha256sum $out/${coreName} | cut -d' ' -f1)
+    printf '{"format":1,"manifest_sha256":"%s","signatures":[]}\n' "$sha" \
+      > $out/${coreName}.sig
+  '';
+
+  # Hermetic stage(): `flake metadata --json <ref>` answers the manifest's
+  # narHash, and `build <ref> --out-link <link> --print-out-paths` becomes
+  # a symlink to the pre-built next generation; both refuse a ref not
+  # pinned to the manifest's rev. Interpolating hopnet-next also roots it
+  # in the VM's closure.
   fakeNix = pkgs.writeShellScriptBin "nix" ''
     set -eu
-    ln -sfn ${hopnet-next} "$4"
-    echo ${hopnet-next}
+    pinned() {
+      case "$1" in
+        *"?ref=refs/tags/v${nextVersion}&rev=${fakeRev}") ;;
+        *) echo "stub nix: ref not pinned to the manifest's rev: $1" >&2; exit 1 ;;
+      esac
+    }
+    case "$1" in
+      flake)
+        pinned "$4"
+        echo '{"locked":{"narHash":"${fakeNarHash}"}}'
+        ;;
+      build)
+        pinned "$2"
+        ln -sfn ${hopnet-next} "$4"
+        echo ${hopnet-next}
+        ;;
+      *) echo "stub nix: unexpected $*" >&2; exit 1 ;;
+    esac
   '';
 
   releasesJson = ''[{"tag_name":"v${nextVersion}"}]'';
+  releaseJson = builtins.toJSON {
+    tag_name = "v${nextVersion}";
+    assets = map (name: {
+      inherit name;
+      browser_download_url = "http://relay/assets/${name}";
+    }) [ coreName "${coreName}.sig" ];
+  };
 
   nodeConfig = { ... }: {
     imports = [ self.nixosModules.hopnet ];
@@ -72,10 +123,15 @@ in
       services.nginx = {
         enable = true;
         virtualHosts."relay" = {
-          locations."/releases".extraConfig = ''
+          locations."= /releases".extraConfig = ''
             default_type application/json;
             return 200 '${releasesJson}';
           '';
+          locations."= /releases/tags/v${nextVersion}".extraConfig = ''
+            default_type application/json;
+            return 200 '${releaseJson}';
+          '';
+          locations."/assets/".alias = "${releaseAssets}/";
         };
       };
       networking.firewall.enable = false;
@@ -180,6 +236,14 @@ in
         "| jq -e '(.mesh | length) == 3 and ([.mesh[].staged] | all(. == \"${nextVersion}\"))'",
         timeout=120,
     )
+    # RFC-029 S4: each node staged the manifest's rev, checked against
+    # its narHash, under the unsigned policy (the stub refused any other
+    # ref, so staging at all proves the pin reached nix).
+    for n in nodes:
+        n.succeed(
+            "jq -e '.rev == \"${fakeRev}\" and .nar_hash == \"${fakeNarHash}\" "
+            "and .policy == \"unsigned\"' /var/lib/hopnet/staged/v${nextVersion}.json"
+        )
     # The deployment advertises its capabilities.
     node0.succeed(
         f"curl -ksf {API}/views/upgrade-readiness {auth} "

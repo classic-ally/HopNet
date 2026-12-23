@@ -1278,8 +1278,8 @@ mod tests {
 
         // Per hook call: the batch, and whether any of its files already
         // existed when the hook ran.
-        type HookCalls = Arc<Mutex<Vec<(Vec<Blake3Hash>, bool)>>>;
-        let seen: HookCalls = Arc::new(Mutex::new(Vec::new()));
+        type HookCalls = Vec<(Vec<Blake3Hash>, bool)>;
+        let seen: Arc<Mutex<HookCalls>> = Arc::default();
         let hook_dir = dir.clone();
         let hook_seen = seen.clone();
         let outcome = put_with(
@@ -1299,15 +1299,14 @@ mod tests {
         .await
         .unwrap();
 
-        let ledgered: std::collections::HashSet<Blake3Hash> = {
-            let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 2, "originals, then recovery, for one chunk");
-            assert!(
-                seen.iter().all(|(_, on_disk)| !on_disk),
-                "no batch had a file on disk when the hook ran"
-            );
-            seen.iter().flat_map(|(h, _)| h.iter().copied()).collect()
-        };
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 2, "originals, then recovery, for one chunk");
+        assert!(
+            seen.iter().all(|(_, on_disk)| !on_disk),
+            "no batch had a file on disk when the hook ran"
+        );
+        let ledgered: std::collections::HashSet<Blake3Hash> =
+            seen.iter().flat_map(|(h, _)| h.iter().copied()).collect();
         assert_eq!(ledgered.len(), outcome.fragments.len());
         for f in &outcome.fragments {
             assert!(ledgered.contains(&f.fragment_hash));

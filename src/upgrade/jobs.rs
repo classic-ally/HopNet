@@ -84,6 +84,9 @@ pub async fn poll_provider(app_state: &AppState) -> bool {
         Some(crate::upgrade::ActivationEnv::MacApp(env)) => Box::new(
             crate::upgrade::macos_app::MacAppProvider::new(env.clone(), url),
         ),
+        Some(crate::upgrade::ActivationEnv::LinuxArtifact(env)) => Box::new(
+            crate::upgrade::linux_artifact::ArtifactProvider::new(env.clone(), url),
+        ),
         None => Box::new(crate::upgrade::git_release::GitReleaseProvider::new(url)),
     };
 

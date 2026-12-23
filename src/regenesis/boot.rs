@@ -106,6 +106,12 @@ pub enum ParkReason {
     /// partial flags makes the self-check report a mass removal. The
     /// reconcile-pending marker stays, so the next boot retries.
     FragmentReconcile { detail: String },
+    /// The launcher ran the seed in place of the profile because the data
+    /// directory is unusable (RFC-029: noexec, unwritable, an unknown
+    /// layout, a refused release with nothing to fall back to). The
+    /// database is fine, so nothing about it changes; the engine stays
+    /// down until a human fixes the volume.
+    LaunchFault { detail: String },
 }
 
 /// Last boundary error, for the status surface (latest wins — in
@@ -380,8 +386,23 @@ fn activate_or_park(
 /// never touch process env; the production wrapper also resolves the
 /// deployment's activation contract from env.
 pub fn boot_transition(db_path: &str, running_code: u32) -> BootOutcome {
+    if let Some(parked) = launch_fault_park(std::env::var(crate::launch::ENV_FAULT).ok()) {
+        return parked;
+    }
     let activation = crate::upgrade::ActivationEnv::from_env();
     boot_transition_with(db_path, running_code, activation.as_ref())
+}
+
+/// The launcher's fault, if it named one, parks before anything else:
+/// the bytes running are the seed's, not the profile's, so no boundary
+/// step may act on them.
+fn launch_fault_park(fault: Option<String>) -> Option<BootOutcome> {
+    let detail = fault.filter(|f| !f.trim().is_empty())?;
+    tracing::error!("the launcher ran the seed because of a fault: {detail}");
+    if let Ok(mut slot) = BOUNDARY_ERROR.lock() {
+        *slot = Some(format!("launch: {detail}"));
+    }
+    Some(BootOutcome::Parked(ParkReason::LaunchFault { detail }))
 }
 
 /// `boot_transition` with the activation contract injected (None = no
@@ -2613,6 +2634,23 @@ pub(crate) mod tests {
     // dial as a mysteriously idle node; ALPN contained it, nothing
     // named it at boot. One-directional: ahead parks, behind boots
     // (stragglers must stage — RFC-019 S7).
+    // Should: park with the launcher's reason, surfaced as a `launch:`
+    // boundary error.
+    // Should not: park when the launcher named no fault.
+    #[test]
+    fn launch_fault_parks_with_its_reason() {
+        let parked = launch_fault_park(Some("data directory /data is noexec".into()));
+        assert!(matches!(
+            parked,
+            Some(BootOutcome::Parked(ParkReason::LaunchFault { ref detail }))
+                if detail == "data directory /data is noexec"
+        ));
+        assert!(boundary_error().is_some_and(|e| e.starts_with("launch: ")));
+
+        assert!(launch_fault_park(None).is_none());
+        assert!(launch_fault_park(Some("  ".into())).is_none());
+    }
+
     // Should: park a set-up node whose binary is ahead of the recorded
     // agreement, naming both versions, database untouched.
     // Should not: write the awaiting-upgrade marker (nothing is

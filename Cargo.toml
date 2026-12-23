@@ -9,7 +9,7 @@ exclude = ["hopnet-crypto/fuzz"]
 # via version.workspace = true (RFC-023), release tags are v{version},
 # the node attests it in consensus, and the epoch boot gate compares it
 # by exact equality. See common/src/version.rs for the integer encoding.
-version = "2026.10.15"
+version = "2026.12.1"
 
 [package]
 name = "hopnet"
@@ -137,6 +137,8 @@ security-framework = "3.3.0"
 jemalloc_pprof = "0.9"
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "profiling"] }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms", "background_threads"] }
+# `hopnet launch` (RFC-029): pdeathsig, signal forwarding, reaping.
+rustix = { version = "1.0", features = ["process"] }
 
 # jemalloc's configure builds with -Werror, and Nix's gcc wrapper adds
 # -D_FORTIFY_SOURCE, which warns at -O0: an unoptimised dev build of

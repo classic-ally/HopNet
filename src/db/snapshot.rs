@@ -37,7 +37,7 @@ pub const IDENTITY_SECTION: SectionSpec = SectionSpec {
     ],
 };
 
-/// The identity section as sealed from 2026.8.6 to 2026.10.15 (ordinal 1):
+/// The identity section as sealed from 2026.8.6 to 2026.12.1 (ordinal 1):
 /// no `node_keys`. FROZEN — the import mapping for identity@1 artifacts;
 /// step 0002 derives the table after import.
 pub const PRE_NODE_KEYS_IDENTITY_SECTION: SectionSpec = SectionSpec {

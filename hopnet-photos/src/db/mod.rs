@@ -75,7 +75,7 @@ const SECTION_TABLES: &[hopnet_common::TableSpec] = &[
     hopnet_common::TableSpec::exported("photo_ingress_responsibility"),
 ];
 
-/// The photos section as sealed by 2026.10.14 and 2026.10.15 (ordinal 1):
+/// The photos section as sealed by 2026.10.14 to 2026.12.1 (ordinal 1):
 /// raw X25519 wraps. FROZEN — the import mapping for photos@1 artifacts;
 /// step 0002 converts their wraps after import.
 pub const PRE_GRANT_SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionSpec {

@@ -6,6 +6,8 @@
 
 use serde::Deserialize;
 
+pub mod manifest;
+
 /// The subset of a Forgejo release entry the upgrade channels read.
 #[derive(Debug, Deserialize)]
 pub struct ForgejoRelease {
@@ -38,17 +40,46 @@ pub fn app_asset_names(version: &str) -> (String, String) {
     (zip, sha)
 }
 
+/// The download URL of a release's asset by name, if attached.
+fn asset_url(release: &ForgejoRelease, name: &str) -> Option<String> {
+    release
+        .assets
+        .iter()
+        .find(|a| a.name == name)
+        .map(|a| a.browser_download_url.clone())
+}
+
 /// Find a release's app-zip + sha256 asset URLs, if both are attached.
 pub fn app_asset_urls(release: &ForgejoRelease, version: &str) -> Option<(String, String)> {
     let (zip_name, sha_name) = app_asset_names(version);
-    let url_of = |name: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name == name)
-            .map(|a| a.browser_download_url.clone())
-    };
-    Some((url_of(&zip_name)?, url_of(&sha_name)?))
+    Some((
+        asset_url(release, &zip_name)?,
+        asset_url(release, &sha_name)?,
+    ))
+}
+
+/// Find a release's static binary + envelope URLs for one target
+/// (RFC-029), if both are attached.
+pub fn static_asset_urls(
+    release: &ForgejoRelease,
+    version: &str,
+    target: &str,
+) -> Option<(String, String)> {
+    let asset = manifest::static_asset_name(version, target);
+    Some((
+        asset_url(release, &asset)?,
+        asset_url(release, &manifest::envelope_name(&asset))?,
+    ))
+}
+
+/// Find a release's core manifest + envelope URLs (RFC-029), if both are
+/// attached; a release without them has nothing to stage yet.
+pub fn core_asset_urls(release: &ForgejoRelease, version: &str) -> Option<(String, String)> {
+    let manifest = manifest::core_manifest_name(version);
+    Some((
+        asset_url(release, &manifest)?,
+        asset_url(release, &manifest::envelope_name(&manifest))?,
+    ))
 }
 
 /// A published release as the channels see it.
@@ -125,6 +156,16 @@ pub fn flake_ref(repository: &str) -> String {
 /// at once, with the fake `nix` in every test happily ignoring the ref.
 pub fn tag_ref(flake_ref: &str, version: &str) -> String {
     format!("{flake_ref}?ref=refs/tags/v{version}")
+}
+
+/// The flake ref for a release pinned by its core manifest (RFC-029 S4):
+/// the tag's ref, so nix fetches the history the tag lives in (a hotfix
+/// tag off master included), and the manifest's `rev`, which fixes the
+/// commit whatever the tag points at now. The manifest's `narHash` is
+/// checked apart, against `nix flake metadata`: nix's git URLs don't
+/// take it as a query attribute.
+pub fn pinned_ref(flake_ref: &str, version: &str, rev: &str) -> String {
+    format!("{}&rev={rev}", tag_ref(flake_ref, version))
 }
 
 #[cfg(test)]
@@ -240,6 +281,72 @@ mod tests {
         assert_eq!(
             tag_ref("git+https://example.invalid/HopNet.git", "2026.8.1"),
             "git+https://example.invalid/HopNet.git?ref=refs/tags/v2026.8.1"
+        );
+    }
+
+    // Impact: the rev is what closes the tag-move gap (RFC-029 S4): nix
+    // builds that commit whatever the tag points at now.
+    // Should: keep the tag's ref and pin the manifest's rev.
+    #[test]
+    fn pinned_ref_fixes_the_commit() {
+        assert_eq!(
+            pinned_ref(
+                "git+https://example.invalid/HopNet.git",
+                "2026.8.1",
+                "0123456789abcdef0123456789abcdef01234567"
+            ),
+            "git+https://example.invalid/HopNet.git?ref=refs/tags/v2026.8.1\
+             &rev=0123456789abcdef0123456789abcdef01234567"
+        );
+    }
+
+    // Should: return both core asset URLs when the manifest and its
+    // envelope are attached.
+    // Should not: return anything when either is missing.
+    #[test]
+    fn core_asset_urls_require_manifest_and_envelope() {
+        let full: ForgejoRelease = serde_json::from_str(
+            r#"{"tag_name": "v2026.12.1", "assets": [
+                {"name": "hopnet-release-v2026.12.1.json", "browser_download_url": "https://x/m"},
+                {"name": "hopnet-release-v2026.12.1.json.sig", "browser_download_url": "https://x/s"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            core_asset_urls(&full, "2026.12.1"),
+            Some(("https://x/m".into(), "https://x/s".into()))
+        );
+
+        let manifest_only: ForgejoRelease = serde_json::from_str(
+            r#"{"tag_name": "v2026.12.1", "assets": [
+                {"name": "hopnet-release-v2026.12.1.json", "browser_download_url": "https://x/m"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(core_asset_urls(&manifest_only, "2026.12.1"), None);
+    }
+
+    // Should: return a target's binary and envelope URLs when both are
+    // attached.
+    // Should not: return another target's binary, or a binary without its
+    // envelope.
+    #[test]
+    fn static_asset_urls_pick_this_target_with_its_envelope() {
+        let release: ForgejoRelease = serde_json::from_str(
+            r#"{"tag_name": "v2026.12.1", "assets": [
+                {"name": "hopnet-v2026.12.1-x86_64-unknown-linux-musl", "browser_download_url": "https://x/b"},
+                {"name": "hopnet-v2026.12.1-x86_64-unknown-linux-musl.sig", "browser_download_url": "https://x/s"},
+                {"name": "hopnet-v2026.12.1-aarch64-unknown-linux-musl", "browser_download_url": "https://x/a"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            static_asset_urls(&release, "2026.12.1", "x86_64-unknown-linux-musl"),
+            Some(("https://x/b".into(), "https://x/s".into()))
+        );
+        assert_eq!(
+            static_asset_urls(&release, "2026.12.1", "aarch64-unknown-linux-musl"),
+            None
         );
     }
 }

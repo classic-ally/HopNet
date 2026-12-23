@@ -1558,7 +1558,7 @@ mod tests {
             .expect("the build fast-forwards through step 0007");
     }
 
-    // Impact: 2026.10.14 and 2026.10.15 sealed storage@7 with raw X25519
+    // Impact: 2026.10.14 to 2026.12.1 sealed storage@7 with raw X25519
     // wraps; every mesh crossing the RFC-028 boundary imports through this
     // path, and its wraps must arrive as grants its users can still find.
     // Should: resolve a storage@7 artifact to the frozen v7 spec at
@@ -1588,7 +1588,7 @@ mod tests {
         );
     }
 
-    // Impact: every release from 2026.8.6 to 2026.10.15 sealed identity@1,
+    // Impact: every release from 2026.8.6 to 2026.12.1 sealed identity@1,
     // without node keys; a node that joins through such an artifact must
     // still know every peer's endpoint, or it refuses the whole mesh.
     // Should: resolve an identity@1 artifact to the frozen v1 spec at
@@ -1608,7 +1608,7 @@ mod tests {
         assert_eq!(keys, 2 * nodes);
     }
 
-    // Impact: 2026.10.14 and 2026.10.15 sealed drive@1, whose pending
+    // Impact: 2026.10.14 to 2026.12.1 sealed drive@1, whose pending
     // shares hold raw X25519 wraps; a recipient who accepts after the
     // crossing must still find a grant addressed to them.
     // Should: resolve a drive@1 artifact to the frozen v1 spec at ordinal
@@ -1638,7 +1638,7 @@ mod tests {
         assert_eq!(grant, None);
     }
 
-    // Impact: 2026.10.14 and 2026.10.15 sealed photos@1 with raw X25519
+    // Impact: 2026.10.14 to 2026.12.1 sealed photos@1 with raw X25519
     // wraps; members must still open their photos and libraries after the
     // crossing.
     // Should: resolve a photos@1 artifact to the frozen v1 spec at ordinal

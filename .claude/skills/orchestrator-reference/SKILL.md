@@ -87,6 +87,10 @@ Pass means **test passed AND no divergence**. The mesh is only deleted when the 
 | `enforcement-crossing` | The same boundary as `release-crossing` (needs the `PREVIOUS_RELEASE` image too), with a LIVE straggler: it stays up on the previous release through the window, visible over the previous compat generation and refused on locked scopes, then activates and rejoins. Auto-managed only |
 | `mixed-version-mesh` | One of three seats restarts as another version: locked scopes refuse it, compat scopes still answer, it is voted out, then re-seated once restored |
 | `retired-dialer` | A raw endpoint offering a retired compat generation is accepted by TLS and closed with `COMPAT_RETIRED` naming the floor |
+| `launcher-crossing` | RFC-029 container class end to end: every node stages the next release (`nix/next-version.nix`, a real version-bumped static build) from the scenario's feed container through the `linux-artifact` provider, the mesh seals for it, each node flips its profile and exits 75, the restart policy restarts it, and `hopnet launch` runs the new bytes into epoch 2 with no version override. Build the feed first: `scripts/build-orch-feed.sh`. Auto-managed only |
+| `launcher-nas-join` | A fresh `releaseImage` container joins a 3-node mesh from an empty volume, as a NAS would, `hopnet health` answers inside it, then all four cross the `launcher-crossing` upgrade. Needs the feed and `hopnet:<this version>` loaded (see `launcher-seed-held`; `releaseImage-aarch64` loads under the same tag, so load the host architecture last). Auto-managed only |
+| `launcher-broken-release` | Same boundary with a release that dies at boot: three aborts, the launcher writes `activation-refused` and runs `profile.prev`, which parks naming the refusal; `POST /consensus/regenesis/rollback` brings the mesh back to epoch 1. Needs the feed. Auto-managed only |
+| `launcher-seed-held` | One node is recreated onto `releaseImage` (`hopnet:<this version>`), then onto the next release's (`hopnet:<next>`): seed-guard holds the newer seed and the node keeps deciding on the mesh's version. Load both first: `podman load -i $(nix build --print-out-paths .#releaseImage-x86_64)`, same for `.#releaseImage-x86_64-next` |
 | `iroh-ping` | Verify iroh transport connectivity between all nodes in the mesh |
 | `iroh-reject-unknown` | Verify unknown peers are rejected before path registration (no IP leak) |
 | `consensus-leader-down` | Idle mesh's pending proposer is stopped, work submitted elsewhere still decides (wake rules + round rotation); proposer rejoins and catches up. **Requires `HOPNET_QUORUM_PROFILE=majority`** |
@@ -300,6 +304,37 @@ entrypoint override, plain HTTP on `:3340`). Node containers receive
 switches their endpoints to that single relay with NO public discovery —
 mesh tests have zero dependency on n0's public relay/DNS infrastructure
 (which rate-limits under mesh churn and used to flake mesh creation).
+
+## Restart Policy and the Launcher (RFC-029)
+
+Node containers run like an operator's: the image's entrypoint is
+`hopnet launch`, which runs the node from the profile in the volume
+(`HOPNET_LAUNCH_ROOT=/root/.local/share/hopnet/.launch`), and every
+container is created with `--restart unless-stopped`. An exit 75 (seal,
+activation, rollback) or a crash restarts the container; a stop or kill
+through the API sticks, so `stop_node` still means "down until started".
+
+- Observe a restart with `tests::regenesis::event_mark()` taken BEFORE the
+  trigger, then `wait_for_exit_code(docker, mesh, node, &since, timeout)`:
+  it reads the runtime's `die` event, since a restarted container's
+  inspect shows the new run (exit 0), not the exit that restarted it.
+  Then `reauth_node` once it is back.
+- `HOPNET_ORCH_RESTART=no` (mesh-creation env) opts out, for scenarios
+  that replace each node with different env after its exit 75
+  (`regenesis-nix-activation`, `regenesis-rollback`): a policy restart
+  would boot the old env first.
+- `HOPNET_ORCH_LAUNCH_ROOT` moves the launch root for one create
+  (`launcher-seed-held` gives a node moved onto `releaseImage` a layout of
+  its own: a profile seeded from `dockerImage` is dynamically linked and
+  can't run there).
+- The launcher scenarios' feed: `scripts/build-orch-feed.sh` writes
+  `dist/orch-feed/{good,broken}` (Forgejo-shaped static files); the
+  scenario serves it as `http://feed:8080/` from a busybox httpd container
+  (`hopnet-{hash}-{mesh_id}-feed`, alias `feed` on the mesh network).
+  `HOPNET_ORCH_FEED_DIR` points elsewhere.
+- Podman needs its API socket for the orchestrator: `podman system service
+  --time=0 unix://$XDG_RUNTIME_DIR/podman/podman.sock &` where no systemd
+  user unit provides it.
 
 ## Mesh Environment Variables
 

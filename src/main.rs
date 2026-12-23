@@ -312,6 +312,10 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     // flags (consensus-bugs 22): the database is live and current, but
     // the engine must not start on partial flags. Retried next boot.
     let mut engine_held = false;
+    // Set when the launcher ran the seed because of a fault in the data
+    // directory (RFC-029): the engine stays down, and unlike a held
+    // engine no restart is scheduled — restarting can't fix a volume.
+    let mut launch_faulted = false;
     let pool = {
         // One code path for durable and disposable nodes alike — an ephemeral
         // node is a real SQLite file inside a throwaway directory, not a
@@ -352,13 +356,12 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 tracing::warn!(?reason, "epoch boundary parked — engine will not start");
                 rebuild_from_peers =
                     matches!(reason, regenesis::boot::ParkReason::GateFailed { .. });
-                if matches!(
-                    reason,
-                    regenesis::boot::ParkReason::FragmentReconcile { .. }
-                ) {
-                    engine_held = true;
-                } else {
-                    schema_parked = true;
+                match reason {
+                    regenesis::boot::ParkReason::FragmentReconcile { .. } => engine_held = true,
+                    // The database is untouched and current: validate it
+                    // as usual, only keep the engine down.
+                    regenesis::boot::ParkReason::LaunchFault { .. } => launch_faulted = true,
+                    _ => schema_parked = true,
                 }
             }
             regenesis::boot::BootOutcome::RestartIntoStaged { required } => {
@@ -888,6 +891,13 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                     tokio::time::sleep(ENGINE_HELD_RESTART_DELAY).await;
                     std::process::exit(EXIT_CODE_RESTART);
                 });
+            } else if launch_faulted {
+                // Parked on the seed's bytes until a human fixes the data
+                // directory; RPC stays up to report the reason.
+                tracing::error!(
+                    "consensus engine not started: the launcher reported a fault \
+                     (see regenesis-status boundary_error)"
+                );
             } else if app_state.node_id.get().is_some()
                 && let Err(e) = consensus::malachite::engine::spawn_engine(&app_state)
             {
@@ -1139,6 +1149,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                     )),
                 )
                 .merge(test_routes)
+                .route("/health", get(hopnet::launch::health::get_health))
                 .route("/setup", get(setup::get_setup))
                 .route("/setup", post(setup::post_setup))
                 .route("/setup/join-code", post(setup::post_setup_join_code))
@@ -1402,6 +1413,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         std::process::exit(hopnet::seed_guard::run(&candidate));
+    }
+
+    // `hopnet launch` (RFC-029): the seed's parent mode for container and
+    // bare-binary nodes. Before the instance lock: the node it runs as a
+    // child takes that lock itself.
+    if std::env::args().nth(1).as_deref() == Some("launch") {
+        #[cfg(target_os = "linux")]
+        std::process::exit(hopnet::launch::process::main_launch().await);
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("hopnet launch: Linux only");
+            std::process::exit(2);
+        }
+    }
+
+    // `hopnet health`: is the node on this data directory answering?
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        std::process::exit(hopnet::launch::health::main_health().await);
     }
 
     // Single-instance guard: a second node on the same data dir shares the

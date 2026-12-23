@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "anyhow",
  "apalis",
@@ -3010,6 +3010,7 @@ dependencies = [
  "reqwest 0.12.23",
  "ring",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
@@ -3040,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-common"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "bincode",
  "blake3",
@@ -3049,13 +3050,14 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "typeshare",
  "uuid",
 ]
 
 [[package]]
 name = "hopnet-comms"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "hopnet-common",
  "iroh",
@@ -3068,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-consensus"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "arc-malachitebft-core-consensus",
  "arc-malachitebft-core-driver",
@@ -3090,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-crypto"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "aes-siv",
  "argon2",
@@ -3111,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-drive"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "async-stream",
  "axum",
@@ -3144,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-mount"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "async-stream",
  "bytes",
@@ -3166,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-photos"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "bincode",
  "chrono",
@@ -3184,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-photos-core"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "async-trait",
  "bincode",
@@ -3202,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-projection"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3228,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-storage"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "async-stream",
  "bincode",
@@ -3254,7 +3256,7 @@ dependencies = [
 
 [[package]]
 name = "hopnet-takeout"
-version = "2026.10.15"
+version = "2026.12.1"
 dependencies = [
  "axum",
  "bincode",
