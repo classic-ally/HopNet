@@ -247,14 +247,14 @@ pub async fn get_decided_functions(
     };
     let out: Vec<DecidedFunctions> = blocks
         .iter()
-        .filter_map(|(block, _)| {
-            let txs =
-                crate::consensus::malachite::app::to_old_transactions(&block.data.transactions)
-                    .ok()?;
-            Some(DecidedFunctions {
-                height: block.data.height,
-                functions: txs.iter().map(|tx| tx.rpc.function.clone()).collect(),
-            })
+        .map(|(block, _)| DecidedFunctions {
+            height: block.data.height,
+            functions: block
+                .data
+                .transactions
+                .iter()
+                .map(|tx| tx.rpc.function.clone())
+                .collect(),
         })
         .collect();
     (StatusCode::OK, Json(out)).into_response()

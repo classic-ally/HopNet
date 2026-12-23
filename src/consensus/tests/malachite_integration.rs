@@ -101,7 +101,7 @@ async fn start_engine_with_candidates(
     };
 
     let storage_conn = db_pool.get().unwrap();
-    let signer = hopnet_consensus::types::PrivKey(app_state.private_key.0.clone());
+    let signer = app_state.private_key.clone();
     let app_state_for_core = app_state.clone();
     let app_conn = app_state.db_pool.get().expect("app conn");
     let handle: ConsensusHandle = shell::spawn(
@@ -830,7 +830,7 @@ async fn start_engine_production_with_chain(
     };
 
     let storage_conn = db_pool.get().unwrap();
-    let signer = hopnet_consensus::types::PrivKey(app_state.private_key.0.clone());
+    let signer = app_state.private_key.clone();
     let app_state_for_core = app_state.clone();
     let app_conn = app_state.db_pool.get().expect("app conn");
     let handle: ConsensusHandle = shell::spawn(

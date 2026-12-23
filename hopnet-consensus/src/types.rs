@@ -1,18 +1,8 @@
-//! Consensus value types: blocks, transactions, hashes, keys.
+//! Consensus value types: blocks, transactions, hashes, keys. The host uses
+//! these directly for transactions and keys.
 //!
-//! These are the future-canonical versions of the main crate's types
-//! (src/types.rs, src/consensus/types.rs). Differences from the bespoke
-//! engine's shapes, on purpose:
-//! - `BlockData.height` is `u64` (was i32) and `round: u32` replaces
-//!   `view_number: i32` — Tendermint rounds reset per height.
-//! - `transactions` is non-optional (empty vec instead of None).
-//! - `Blake3Hash` gains `Ord` (Malachite's `Value::Id` requires it).
-//! - `PubKey`/`PrivKey` carry no iroh/axum impls (transport-agnostic crate);
-//!   the main crate adds those via extension traits at the Stage-5 swap.
-//!
-//! SQL/bincode/serde encodings are byte-identical with the main crate's
-//! (raw 32-byte blobs for hashes, bincode-serde blobs for keys/transactions)
-//! so persisted app data needs no migration.
+//! - `Blake3Hash` has `Ord` (Malachite's `Value::Id` requires it).
+//! - `PubKey`/`PrivKey` carry no iroh/axum impls (transport-agnostic crate).
 
 use std::ops::Deref;
 
@@ -339,6 +329,21 @@ impl RpcCall {
             .try_sign(data)
             .map_err(|_| TransactionError::SigningError)
     }
+
+    /// Sign as a user, through their custody: the same 64-byte Ed25519
+    /// signature the untagged transaction format carries.
+    pub fn sign_as_user(
+        &self,
+        custody: &dyn hopnet_crypto::Custody,
+    ) -> Result<Signature, TransactionError> {
+        let sig = custody
+            .sign(&self.encode()?)
+            .map_err(|_| TransactionError::SigningError)?;
+        let bytes = sig
+            .as_legacy_bytes()
+            .ok_or(TransactionError::SigningError)?;
+        Ok(Signature::from_bytes(&bytes))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -432,6 +437,44 @@ impl Transaction {
         let message = self.rpc.encode()?;
         submitter_pubkey
             .verify_strict(&message, &self.submitter.signature)
+            .map_err(|_| TransactionError::InvalidSignature)
+    }
+
+    /// Create a user-initiated transaction.
+    pub fn new_with_user(
+        function: String,
+        payload: Vec<u8>,
+        submitter_id: i32,
+        submitter_key: &PrivKey,
+        user_id: i32,
+        user_custody: &dyn hopnet_crypto::Custody,
+    ) -> Result<Self, TransactionError> {
+        let rpc = RpcCall { function, payload };
+        let submitter_signature = rpc.sign(submitter_key)?;
+        let user_signature = rpc.sign_as_user(user_custody)?;
+
+        Ok(Transaction {
+            rpc,
+            submitter: SignedIdentity {
+                id: submitter_id,
+                signature: submitter_signature,
+            },
+            user: Some(SignedIdentity {
+                id: user_id,
+                signature: user_signature,
+            }),
+            nonce: CustomUUID::new(None),
+        })
+    }
+
+    pub fn verify_user_signature(&self, user_pubkey: &PubKey) -> Result<(), TransactionError> {
+        let user = self
+            .user
+            .as_ref()
+            .ok_or(TransactionError::InvalidSignature)?;
+        let message = self.rpc.encode()?;
+        user_pubkey
+            .verify_strict(&message, &user.signature)
             .map_err(|_| TransactionError::InvalidSignature)
     }
 }

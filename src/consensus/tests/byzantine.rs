@@ -6,7 +6,7 @@
 //! signatures, non-validator votes, sub-quorum certificates) live in
 //! hopnet-consensus's `verify` tests — the engine crate owns that layer.
 
-use crate::consensus::malachite::app::{HopNetApplication, to_engine_transactions};
+use crate::consensus::malachite::app::HopNetApplication;
 use crate::consensus::tests::{MockNetwork, MockUser};
 use crate::consensus::types::Transactions;
 use hopnet_consensus::context::Height;
@@ -25,8 +25,6 @@ pub(super) fn validate_at_height_1(
     app_state: &crate::AppState,
     txs: Vec<crate::consensus::types::Transaction>,
 ) -> ValidationVerdict {
-    let engine_txs = to_engine_transactions(&Transactions(txs)).expect("transaction bridge");
-
     let mut conn = app_state.db_pool.get().expect("pool");
     let parent: Vec<u8> = conn
         .query_row(
@@ -42,7 +40,7 @@ pub(super) fn validate_at_height_1(
         height: 1,
         round: 0,
         parent_hash: Some(parent_hash),
-        transactions: engine_txs,
+        transactions: Transactions(txs),
     })
     .expect("block build");
 

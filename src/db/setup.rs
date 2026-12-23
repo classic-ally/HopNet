@@ -224,23 +224,12 @@ pub fn post_initial_setup(
             Err(_) => hopnet_consensus::config::QuorumProfile::Auto,
         };
 
-        let engine_txs =
-            crate::consensus::malachite::app::to_engine_transactions(&Transactions(vec![
-                genesis_tx.clone(),
-            ]))
-            .map_err(|e| {
-                tracing::error!(
-                    "post_initial_setup: Failed to bridge genesis transactions: {}",
-                    e
-                );
-                DatabaseError::ProcessingError
-            })?;
         let engine_block =
             hopnet_consensus::types::Block::new(hopnet_consensus::types::BlockData {
                 height: 0,
                 round: 0,
                 parent_hash: None,
-                transactions: engine_txs,
+                transactions: Transactions(vec![genesis_tx.clone()]),
             })
             .map_err(|e| {
                 tracing::error!(

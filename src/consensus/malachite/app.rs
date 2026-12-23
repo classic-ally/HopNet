@@ -1,11 +1,5 @@
 //! `HopNetApplication`: the application seam between the Malachite host and
 //! HopNet's transaction dispatch, plus the proposer's value builder.
-//!
-//! Type bridging: `hopnet_consensus::types::Transaction` is the future
-//! canonical of `crate::consensus::types::Transaction` — identical serde
-//! shape (rpc / submitter / user / nonce), so conversion is a bincode
-//! round-trip. The duplication dies at the Stage-5 swap when the main crate
-//! re-points at the crate's types.
 
 use std::collections::HashMap;
 use std::ops::DerefMut;
@@ -24,29 +18,8 @@ use crate::DISPATCH_TABLE;
 use crate::consensus::dispatch::{
     MAX_TRANSACTION_AGE, PROPOSAL_AGE_MARGIN, process_transaction, process_transactions,
 };
-use crate::consensus::types::Transactions as OldTransactions;
+use crate::consensus::types::{Transaction, Transactions};
 use crate::db::consensus as db;
-
-// ---------------------------------------------------------------------------
-// Type bridging
-
-/// Engine → main-crate transactions (identical serde shape, bincode bridge).
-pub fn to_old_transactions(txs: &engine::Transactions) -> Result<OldTransactions, String> {
-    let bytes = bincode::serde::encode_to_vec(txs, bincode::config::standard())
-        .map_err(|e| format!("encode: {e}"))?;
-    bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-        .map(|(v, _)| v)
-        .map_err(|e| format!("decode: {e}"))
-}
-
-/// Main-crate → engine transactions.
-pub fn to_engine_transactions(txs: &OldTransactions) -> Result<engine::Transactions, String> {
-    let bytes = bincode::serde::encode_to_vec(txs, bincode::config::standard())
-        .map_err(|e| format!("encode: {e}"))?;
-    bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-        .map(|(v, _)| v)
-        .map_err(|e| format!("decode: {e}"))
-}
 
 // ---------------------------------------------------------------------------
 // Application impl
@@ -224,12 +197,11 @@ impl HopNetApplication {
         }
 
         // Per-transaction signature verification against the registered keys.
-        let old_txs = to_old_transactions(&block.data.transactions)?;
         let node_keys = pubkeys(db_tx, "SELECT node_id, pubkey FROM nodes")
             .map_err(|e| db_failure("node keys", &e))?;
         let user_keys = pubkeys(db_tx, "SELECT user_id, pubkey FROM users")
             .map_err(|e| db_failure("user keys", &e))?;
-        for tx in old_txs.0.iter() {
+        for tx in block.data.transactions.iter() {
             let key = node_keys
                 .get(&tx.submitter.id)
                 .ok_or_else(|| format!("unknown submitter node {}", tx.submitter.id))?;
@@ -250,7 +222,7 @@ impl HopNetApplication {
             let mut dedup = db_tx
                 .prepare_cached("SELECT 1 FROM committed_tx_nonces WHERE nonce = ?")
                 .map_err(|e| db_failure("nonce dedup", &e))?;
-            for tx in old_txs.0.iter() {
+            for tx in block.data.transactions.iter() {
                 if let Some(created_at) = tx.nonce.extract_timestamp()
                     && now - created_at > MAX_TRANSACTION_AGE
                 {
@@ -268,7 +240,7 @@ impl HopNetApplication {
             // Live approver attests from its OWN evidence. Never at Sync —
             // a fresh node must not wedge on a vote-out it cannot
             // re-derive.
-            for tx in old_txs.0.iter() {
+            for tx in block.data.transactions.iter() {
                 if crate::consensus::handlers::is_membership_tx(&tx.rpc.function) {
                     crate::consensus::membership_guards::subjective_membership_check(
                         &self.app_state,
@@ -287,7 +259,7 @@ impl HopNetApplication {
         // non-deterministic: it must surface as Undetermined, never as a
         // verdict (the ":258 deterministic" assumption this used to violate).
         let candidate_height = height.0;
-        for tx in old_txs.0.iter() {
+        for tx in block.data.transactions.iter() {
             process_transaction(tx, &self.app_state, false, candidate_height, db_tx).map_err(
                 |e| match e {
                     crate::db::DatabaseError::Transient(code) => ValidateFailure::Transient(
@@ -386,24 +358,27 @@ impl<C: DerefMut<Target = Connection> + 'static> Application<SqliteStorage<C>>
         block: &engine::Block,
         tx: &mut rusqlite::Transaction<'_>,
     ) -> Result<(), ApplyError> {
-        let old_txs =
-            to_old_transactions(&block.data.transactions).map_err(ApplyError::permanent)?;
         // execute=true: dispatch-table application + nonce insertion, in the
         // host's decide transaction. Staleness/dedup checks are validation-
         // time only (execute skips them so sync can replay old blocks).
         // A handler's SQLITE_BUSY is contention, not a verdict on the block:
         // the host rolls the decide back and retries it.
         let decided_height = height.0;
-        process_transactions(&Some(old_txs), &self.app_state, true, decided_height, tx).map_err(
-            |e| {
-                let message = format!("apply at height {}: {e:?}", height.0);
-                if matches!(e, crate::db::DatabaseError::Transient(_)) {
-                    ApplyError::transient(message)
-                } else {
-                    ApplyError::permanent(message)
-                }
-            },
-        )?;
+        process_transactions(
+            &block.data.transactions,
+            &self.app_state,
+            true,
+            decided_height,
+            tx,
+        )
+        .map_err(|e| {
+            let message = format!("apply at height {}: {e:?}", height.0);
+            if matches!(e, crate::db::DatabaseError::Transient(_)) {
+                ApplyError::transient(message)
+            } else {
+                ApplyError::permanent(message)
+            }
+        })?;
         // RFC-STORAGE-003: memoize the storage view if this block moved it
         // (same derivation the dry-run performed, so the row matches).
         crate::storage_host::substrate_host::record_view_transition(tx, decided_height)
@@ -423,7 +398,7 @@ impl<C: DerefMut<Target = Connection> + 'static> Application<SqliteStorage<C>>
         HopNetValidatorSet::new(
             nodes
                 .into_iter()
-                .map(|n| Validator::new(n.node_id, engine::PubKey(n.pubkey.0)))
+                .map(|n| Validator::new(n.node_id, n.pubkey))
                 .collect(),
         )
     }
@@ -548,7 +523,7 @@ pub fn build_value(
     conn: &mut r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>,
     height: Height,
     round: Round,
-    candidates: Vec<crate::consensus::types::Transaction>,
+    candidates: Vec<Transaction>,
 ) -> Result<BuiltValue, String> {
     build_value_with_budget(
         app_state,
@@ -577,7 +552,7 @@ pub(crate) fn build_value_with_budget(
     conn: &mut r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>,
     height: Height,
     round: Round,
-    candidates: Vec<crate::consensus::types::Transaction>,
+    candidates: Vec<Transaction>,
     lock_budget: std::time::Duration,
 ) -> Result<BuiltValue, String> {
     let mut rejected = Vec::new();
@@ -596,7 +571,7 @@ pub(crate) fn build_value_with_budget(
     let now = chrono::Utc::now();
     let max_proposable_age = MAX_TRANSACTION_AGE - PROPOSAL_AGE_MARGIN;
 
-    let mut survivors: Vec<(usize, &crate::consensus::types::Transaction)> = Vec::new();
+    let mut survivors: Vec<(usize, &Transaction)> = Vec::new();
     for (i, tx) in candidates.iter().enumerate() {
         if committed.contains(&tx.nonce.to_string()) {
             rejected.push((i, crate::consensus::queue::RejectReason::AlreadyCommitted));
@@ -811,8 +786,7 @@ pub(crate) fn build_value_with_budget(
         None => None,
     };
 
-    let old = OldTransactions(survivors.into_iter().map(|(_, t)| t.clone()).collect());
-    let transactions = to_engine_transactions(&old)?;
+    let transactions = Transactions(survivors.into_iter().map(|(_, t)| t.clone()).collect());
     let block = engine::Block::new(engine::BlockData {
         height: height.0,
         round: round.as_u32().unwrap_or(0),

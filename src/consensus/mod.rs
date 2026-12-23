@@ -13,7 +13,12 @@ pub mod routes;
 pub mod rpc;
 pub mod status_compat_g1;
 pub mod status_compat_g2;
-pub mod types;
+/// The transaction envelope, owned by the consensus crate.
+pub mod types {
+    pub use hopnet_consensus::types::{
+        RpcCall, SignedIdentity, Transaction, TransactionError, Transactions,
+    };
+}
 
 #[cfg(test)]
 pub(crate) mod tests;

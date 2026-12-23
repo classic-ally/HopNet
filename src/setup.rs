@@ -40,8 +40,11 @@ pub enum SetupResponse {
 
 pub async fn get_setup(State(app_state): State<AppState>) -> impl IntoResponse {
     match setup::get_initial_setup(app_state.db_pool.get()) {
-        Ok(setupstatus) => (setupstatus, app_state.public_key),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, app_state.public_key),
+        Ok(setupstatus) => (setupstatus, Json(app_state.public_key)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(app_state.public_key),
+        ),
     }
 }
 

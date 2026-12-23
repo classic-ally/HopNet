@@ -234,7 +234,7 @@ pub fn spawn_engine(app_state: &AppState) -> Result<(), String> {
     } else {
         crate::db::shared::commit_timed
     };
-    let signer = hopnet_consensus::types::PrivKey(app_state.private_key.0.clone());
+    let signer = app_state.private_key.clone();
     let params = Params {
         address: Address(node_id),
         threshold_params: profile.thresholds_for(1), // placeholder — HostCore overwrites from the boot valset
@@ -611,15 +611,12 @@ pub async fn bootstrap_join(
             }
         }
 
-        let old_txs = super::app::to_old_transactions(&block.data.transactions)
-            .map_err(|e| format!("genesis bridge: {e}"))?;
-
         let mut conn = app_state.db_pool.get().map_err(|e| e.to_string())?;
         let tx_db = conn.transaction().map_err(|e| e.to_string())?;
         // Same shape as post_initial_setup: process_transaction directly (no
         // nonce insert — the genesis node has no nonce row either, keeping
         // committed_tx_nonces byte-identical across the mesh).
-        for t in old_txs.iter() {
+        for t in block.data.transactions.iter() {
             crate::consensus::dispatch::process_transaction(t, app_state, true, 1, &tx_db)
                 .map_err(|e| format!("genesis apply: {e:?}"))?;
         }
