@@ -115,13 +115,20 @@ Classes): `Lineage.records` blobs are on-disk `LineageRecord` bytes
 `EpochGenesisRecord`, `Block`, the transaction closure,
 `WireCommitCertificate`/`WireSig`, and the uuid/ed25519/bincode serde
 behavior underneath — all transitively pinned by the closure golden in
-`compat_g1.rs`. The snapshot artifact does NOT freeze (append + hash
-only; format is RFC-020's `ARTIFACT_VERSION`).
+`compat_g2.rs` (tagged) and `compat_g1.rs` (untagged). The snapshot
+artifact does NOT freeze (append + hash only; format is RFC-020's
+`ARTIFACT_VERSION`).
 
 ### Generation 1 (previous)
 
 Verbs byte-identical to generation 2 in both scopes, so the head handlers
-serve it (the equality tests in the generation-2 modules are the license).
+serve it (the equality tests in the generation-2 modules are the license),
+with one adapter on regenesis (`src/regenesis/rpc.rs`): what the verbs
+carry did change. A generation-1 release decodes format-1 lineage records
+only (untagged signatures, transactions that name no chain, bare seated
+keys). A `Lineage` answer in which every record is one passes unchanged,
+which is any node that missed a single boundary; otherwise the answer is
+`NotAvailable`, its reason naming the release to install.
 Frozen shapes: `src/consensus/status_compat_g1.rs`,
 `src/regenesis/compat_g1.rs`.
 

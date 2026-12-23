@@ -563,11 +563,12 @@ marked (the format boundary).
 
 Leans on I2, I7. Takes over RFC-027 Phase 0's signature item.
 
-- **Today** (`hopnet-consensus/src/types.rs:331-390`, duplicated in
-  `src/consensus/types.rs`)
-  - submitter and user both sign `bincode(RpcCall { function, payload })`
-  - the nonce, the chain, and the signer's identity are outside the
-    signed bytes: a transaction replays under a fresh nonce, in any
+Status: done [x] (`hopnet-consensus/src/transaction.rs`).
+
+- **Before**
+  - submitter and user both signed `bincode(RpcCall { function, payload })`
+  - the nonce, the chain, and the signer's identity were outside the
+    signed bytes: a transaction replayed under a fresh nonce, in any
     epoch, in any mesh
 - **Authority bytes**, signed by the authority (the user today)
   - `"hopnet/tx/authority/v2\0" | chain_id | nonce | authority | KeyId |
@@ -590,60 +591,86 @@ Leans on I2, I7. Takes over RFC-027 Phase 0's signature item.
 - **Epoch binding**
   - `chain_id` rebinds at every regenesis, so a transaction signed in
     epoch E is invalid in E+1
-  - in flight at the seal: rejected with a structured, retryable error
-    (RFC-025 style); the signer re-signs and resubmits
+  - nothing is in flight across the boundary: the pool is in memory, the
+    boundary restarts the process, and the moratorium and sealed phases
+    already answer with retryable errors
+  - a process reads its chain id once: an epoch lasts at least as long
+  - the epoch-1 genesis transaction signs with a zero chain id: its block
+    defines the real one
+- **Encoding**
+  - one type holds both formats and re-encodes each to its own bytes; v2
+    starts with `0x00` then a `u16` format, and v1 with the function
+    name's length, which is never zero
 - **Rollout**
-  - a block format change: lands at a regenesis boundary, with a frozen
-    v1 spec and golden tests
-  - v1 transactions are rejected from that boundary on
-  - the duplicate in `src/consensus/types.rs` is removed
-- **Legacy HTTP RPC signature retired**
-  - `X-Node-Signature` (`src/consensus/routes.rs:423-500`) has no sender
-    left in the tree, but still authenticates as an alternative to JWT
-    (`src/main.rs:1057`); the route keeps JWT only
+  - a block format change: lands at a regenesis boundary, with frozen v1
+    goldens
+  - v1 is refused in live blocks and in forwards; it is still read, and
+    verified when syncing or checking lineage
+  - an epoch genesis block's synthetic transaction stays the unsigned v1
+    shape, so every release derives the same chain id
+- **Legacy HTTP RPC signature retired** in Phase 0a
+  - `X-Node-Signature` had no sender left in the tree, but still
+    authenticated as an alternative to JWT; the route keeps JWT only
 - **Consensus sign bytes unchanged**
   - votes and proposals are already domain-tagged and chain-bound
     (`hopnet-consensus/src/signing.rs:23`)
 
 ## Node Identity
 
-Leans on I1, I2, I6. Designs the seam; activates nothing.
+Leans on I1, I2, I6. Builds the seam; activates nothing.
 
-- **Today**
+Status: done [x], but for commitments (Phase 4).
+
+- **Before**
   - one Ed25519 key: iroh endpoint, peer allow-list, transaction signer,
-    validator, version attestation (`src/main.rs:454-564`)
-  - `nodes.pubkey` holds it as a bincode `PubKey`; inbound peers are
+    validator, version attestation
+  - `nodes.pubkey` held it as a bincode `PubKey`; inbound peers were
     matched by re-encoding the iroh `EndpointId` as one
-    (`src/net/directory.rs:43-60`)
-  - about 15 sites build dial targets from `nodes.pubkey` directly
+  - about 15 sites built dial targets from `nodes.pubkey` directly
 - **Node key bundle**
-  - `node_keys(node_id, generation, purpose, suite, key_id, public_key)`;
+  - `node_keys(node_id, generation, purpose, key_id, public_key)`;
     `purpose` is `sig` or `transport`
-  - generation 0: the existing Ed25519 key, under both purposes
-  - `JoinInfo` and the regenesis `seated` list carry bundles, not
-    `[u8; 32]` (`src/regenesis/genesis.rs:79`); the epoch genesis record's
-    `format_version` bumps
+  - no `suite` column: `public_key` is the canonical bundle, which starts
+    with its suite (as `mesh_key.pubkey` does)
+  - generation 0: the existing Ed25519 key, under both purposes.
+    `nodes.pubkey` stays as the registration key, like `users.pubkey`
+  - a database sealed by an earlier release has no `node_keys` while its
+    boundary is crossed, or while a node is parked at it; lookups fall
+    back to `nodes.pubkey` there
+  - `Node`, `JoinInfo` and `POST /api/nodes` carry bundles; an operator
+    sees a node key as 68 hex digits (`0001`, then the Ed25519 key)
+- **The `seated` list of the epoch genesis record**
+  - format 1 holds bare Ed25519 keys, format 2 bundles; both are read
+  - format 1 is written while every seated key is Ed25519, format 2 as
+    soon as one is not. The release that crosses a boundary writes its
+    record, and a straggler of the release before reads it to learn what
+    to install; the chain id hashes the record, so it cannot be
+    re-encoded for that reader
 - **One accessor for the transport identity**
-  - `transport_endpoint_id(node)` resolves the iroh `EndpointId`; today it
-    is the `sig` key itself
-  - every dial site goes through it: `malachite/gossip.rs:80`,
-    `sync.rs:338`, `engine.rs:550`, `queue.rs:956`,
-    `storage_host/substrate_host.rs:101-185`, `net/routes.rs:106`,
-    `metrics/collector.rs:66`, `nodes/routes.rs:59,275`,
-    `regenesis/routes.rs:278`
-  - inbound attribution looks up the `transport` key, never re-encodes it
+  - `transport_endpoint_id(node)` (`src/db/nodes.rs`) resolves the iroh
+    `EndpointId`; today it is the `sig` key itself
+  - every dial target comes from it, or from `dial_targets` and
+    `other_nodes` built on it; a joiner, which has no tables yet, gets
+    transport keys in `JoinInfo`
+  - inbound attribution (`node_by_endpoint`) looks up the `transport`
+    key, never re-encodes it
   - if iroh ever accepts non-Ed25519 endpoints, or the two purposes
     split, only the accessor and `node_keys` change
 - **Consensus signatures: tagged now, activated later**
-  - `WireSig([u8; 64])` (`hopnet-consensus/src/codec.rs:67-111`) becomes
-    `WireSig { suite, bytes }` at the transaction v2 boundary; only
-    `Ed25519V1` is accepted
-  - the v1 decoder stays for verifying the previous epoch's lineage
-    (`src/regenesis/genesis.rs:276`) until compaction drops it
+  - `WireSig` (`hopnet-consensus/src/codec.rs`) is written as a canonical
+    `Sig`; only `Ed25519V1` is accepted
+  - untagged signatures are still read, for the previous epoch's lineage,
+    until compaction drops them
   - activating a second `SigSuite` later adds a variant, not a format
   - precondition for that activation: certificate checkpointing
     (§Follow-ups), or certificates grow 12-23% of block storage
-- **Commitments**: nodes commit at the format boundary (§Root Generations)
+- **Compat generation 2**
+  - lineage records embed blocks and certificates, so the new formats
+    mint generation 2 and retire generation 0 (RFC-025)
+  - over generation 1, a lineage chain with a record that release cannot
+    decode is refused with the version to install. A node away for one
+    crossing never meets this; one away for two does
+- **Commitments**: nodes commit in Phase 4 (§Root Generations)
 
 ## Re-Key
 
@@ -814,9 +841,9 @@ three consecutive releases.
     - each section bump with its frozen predecessor
   - the client floor for `/api/photos/client`, raised with the release's
     version bump [ ]
-  - transaction v2, tagged `WireSig` [ ]
+  - transaction v2, tagged `WireSig`, compat generation 2 [x]
   - `node_keys`, bundles in `seated` and `JoinInfo`,
-    `transport_endpoint_id` [ ]
+    `transport_endpoint_id` [x]
   - node commitments moved to Phase 4
 - **Phase 3: rotation, still classical**
   - root generations, the lanes (§Re-Key), the library group recipient

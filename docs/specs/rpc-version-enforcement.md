@@ -673,6 +673,10 @@ it as an ordinary upgrade regenesis. S-final trails independently
       entry (RFC-020 S7 ledger) still needs its two lines — the
       crossing rides compat generation 0, and Add Node requires
       the mesh code — they belong to that release, not this PR.
+      Since RFC-028 Phase 2 the window is [1, 2]: generation 0 is
+      retired and its modules deleted. `enforcement-crossing` is born
+      on `PREVIOUS_RELEASE` instead, with its live straggler on
+      generation 1, and `retired-dialer` needs no head override.
 - [x] S6b — the agreed-version clamp (in-PR addendum, closes #58):
       the system never LOADS a binary past the mesh agreement, where
       S1–S6 only contained one at the transport. A bare-CalVer

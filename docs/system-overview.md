@@ -231,7 +231,9 @@ an audit found a view-change safety hole. See RFC-013 for the full design
     over the same HTTP seam. S6 (orchestrator gates): the
     mixed-version-mesh, retired-dialer, and enforcement-crossing
     scenarios — the version/head override seams, a live straggler
-    riding generation 0 across the real severance boundary, and the
+    riding the previous compat generation across a real boundary (since
+    RFC-028 minted generation 2 and retired 0: generation 1, born on the
+    previous release), and the
     vote-out of a pong-visible skewed seat asserted as behaviour.
     S6b (agreed-version clamp, closes #58): a consensus-derived
     marker stamped at genesis/join and re-stamped only at completed
@@ -915,7 +917,9 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       `Arc<dyn Custody>`), old code deleted, tripwire on (cargo-deny
       `bans` + clippy `disallowed-methods`) [x]; Phase 2 format boundary
       [~]: grants in every wrap table, envelope and client DTO [x],
-      transaction v2 and node keys [ ]; Phase 3 classical rotation [ ];
+      transaction v2 (bound to chain, nonce and key), tagged signatures,
+      `node_keys` and compat generation 2 [x], the version bump and photos
+      client floor [ ]; Phase 3 classical rotation [ ];
       Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)
