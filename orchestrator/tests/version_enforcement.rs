@@ -436,11 +436,7 @@ impl TestScenario for RetiredDialer {
             .trim()
             .trim_matches('"')
             .to_string();
-        anyhow::ensure!(pubkey_hex.len() == 64, "bad pubkey {pubkey_hex:?}");
-        let pubkey_bytes: [u8; 32] = hex::decode(&pubkey_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("pubkey length"))?;
-        let target_key = iroh::PublicKey::from_bytes(&pubkey_bytes)?;
+        let target_key = iroh::PublicKey::from_bytes(&crate::node_key_bytes(&pubkey_hex)?)?;
 
         // 4. The raw dialer, relay-routed from the host.
         let relay_url: iroh::RelayUrl = crate::relay_host_url(&docker, mesh_id, runtime)

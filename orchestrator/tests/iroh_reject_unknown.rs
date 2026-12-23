@@ -15,7 +15,7 @@ struct Node {
     node_id: i32,
     name: String,
     owner: i32,
-    pubkey: String, // Hex-encoded Ed25519 public key
+    pubkey: String, // As `node_key_bytes` reads it
 }
 
 impl TestScenario for IrohRejectUnknown {
@@ -102,12 +102,8 @@ impl TestScenario for IrohRejectUnknown {
 
         for mesh_node in &mesh_nodes {
             // Convert hex pubkey to iroh PublicKey
-            let pubkey_bytes = hex::decode(&mesh_node.pubkey)?;
-            let target_node_id = iroh::PublicKey::from_bytes(
-                &pubkey_bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Invalid pubkey length"))?,
-            )?;
+            let target_node_id =
+                iroh::PublicKey::from_bytes(&crate::node_key_bytes(&mesh_node.pubkey)?)?;
 
             // Attempt connection with a timeout
             let connect_result = tokio::time::timeout(

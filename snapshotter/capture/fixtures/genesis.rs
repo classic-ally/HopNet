@@ -36,7 +36,7 @@ pub fn setup_genesis(pool: &Pool<SqliteConnectionManager>) {
             node_id: 0,
             name: "node-0".to_string(),
             owner: 0,
-            pubkey: node0_pub,
+            pubkey: node0_pub.bundle(),
         };
         db::nodes::insert_node_tx(&tx, node0).expect("Failed to insert node 0");
 

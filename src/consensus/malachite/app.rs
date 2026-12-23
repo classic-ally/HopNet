@@ -416,7 +416,8 @@ impl<C: DerefMut<Target = Connection> + 'static> Application<SqliteStorage<C>>
     }
 
     fn validator_set(&mut self, height: Height) -> HopNetValidatorSet {
-        let nodes = db::get_validators_with_conn(&self.conn, height.0).expect("validator query");
+        let nodes = hopnet_consensus::validators::get_validators(&self.conn, height.0)
+            .expect("validator query");
         HopNetValidatorSet::new(
             nodes
                 .into_iter()

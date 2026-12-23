@@ -22,7 +22,7 @@ pub fn get_nodes(
                     node_id: row.get(0)?,
                     name: row.get(1)?,
                     owner: row.get(2)?,
-                    pubkey: row.get(3)?,
+                    pubkey: row.get::<_, crate::types::PubKey>(3)?.bundle(),
                 })
             });
 
@@ -84,7 +84,10 @@ pub fn node_exists(
 
 /// True if any node row already holds this pubkey.
 /// Takes `&Connection` so both pooled connections and transactions pass through.
-pub fn pubkey_exists(conn: &rusqlite::Connection, pubkey: &crate::types::PubKey) -> bool {
+pub fn pubkey_exists(conn: &rusqlite::Connection, key: &hopnet_crypto::PublicKeyBundle) -> bool {
+    let Some(pubkey) = crate::types::PubKey::from_bundle(key) else {
+        return false;
+    };
     conn.query_row(
         "SELECT 1 FROM nodes WHERE pubkey = ?",
         params![pubkey],
@@ -139,18 +142,25 @@ pub fn transport_endpoint_id(
     .optional()
 }
 
-/// Read a transport key column as the endpoint id it names. iroh endpoints
-/// are Ed25519 keys and nothing else.
+/// The iroh endpoint a transport key names. Endpoints are Ed25519 keys and
+/// nothing else.
+pub fn endpoint_of(key: &hopnet_crypto::PublicKeyBundle) -> Option<[u8; 32]> {
+    match key.suite() {
+        hopnet_crypto::Suite::Ed25519V1 => key.as_legacy_bytes().copied(),
+        _ => None,
+    }
+}
+
+/// Read a transport key column as the endpoint id it names.
 fn endpoint_id(row: &rusqlite::Row<'_>, column: usize) -> Result<[u8; 32], rusqlite::Error> {
     let key: hopnet_crypto::PublicKeyBundle = row.get(column)?;
-    match key.as_legacy_bytes() {
-        Some(bytes) if key.suite() == hopnet_crypto::Suite::Ed25519V1 => Ok(*bytes),
-        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+    endpoint_of(&key).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
             column,
             rusqlite::types::Type::Blob,
             "transport key is not an iroh endpoint id".into(),
-        )),
-    }
+        )
+    })
 }
 
 /// Dial targets for `node_ids`, in their order. An unknown node is an error:
@@ -205,6 +215,17 @@ pub fn node_by_endpoint(
 /// Returns the assigned node_id
 /// Node is registered but not yet active (no validators table entry)
 pub fn insert_node_tx(tx: &rusqlite::Transaction, node: Node) -> Result<i32, DatabaseError> {
+    // Ed25519 is the only suite nodes sign and dial with (RFC-028 Phase 4
+    // adds the next one).
+    let pubkey = crate::types::PubKey::from_bundle(&node.pubkey).ok_or_else(|| {
+        tracing::warn!(
+            "Rejecting node {}: unusable key {:?}",
+            node.name,
+            node.pubkey
+        );
+        DatabaseError::InvalidPayload
+    })?;
+
     // Get next node ID from sequence
     let next_id = tx
         .query_row(
@@ -214,7 +235,7 @@ pub fn insert_node_tx(tx: &rusqlite::Transaction, node: Node) -> Result<i32, Dat
         )
         .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
 
-    insert_node_row(tx, next_id, &node.name, node.owner, &node.pubkey)
+    insert_node_row(tx, next_id, &node.name, node.owner, &pubkey)
         .map_err(|e| DatabaseError::classified(&e, DatabaseError::InsertError))?;
 
     // Update the sequence for the next node

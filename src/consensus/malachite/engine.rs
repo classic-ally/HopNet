@@ -538,14 +538,18 @@ pub async fn bootstrap_join(
     app_state: &AppState,
     join_info: &crate::types::JoinInfo,
 ) -> Result<u64, JoinError> {
-    let peers: Vec<hopnet_comms::PeerRef> = join_info
+    let peers = join_info
         .bootstrap_validators
         .iter()
-        .map(|n| hopnet_comms::PeerRef {
-            node_id: n.node_id,
-            pubkey: n.pubkey.0.to_bytes(),
+        .map(|n| {
+            crate::db::nodes::endpoint_of(&n.pubkey)
+                .map(|pubkey| hopnet_comms::PeerRef {
+                    node_id: n.node_id,
+                    pubkey,
+                })
+                .ok_or_else(|| format!("bootstrap validator {} has no endpoint key", n.node_id))
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
 
     let already_installed = {
         let conn = app_state.db_pool.get().map_err(|e| e.to_string())?;

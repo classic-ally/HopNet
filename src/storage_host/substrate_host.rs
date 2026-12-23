@@ -388,12 +388,19 @@ pub fn storage_view_at(
     // validates (RFC-STORAGE-001 three-timescale design).
     let nodes: Vec<membership::ViewNode> = node_metrics
         .into_iter()
-        .map(|m| membership::ViewNode {
-            node_id: m.node_id,
-            pubkey: m.pubkey.0.to_bytes(),
-            metrics: m.into(),
+        .map(|m| {
+            let pubkey = crate::db::nodes::transport_endpoint_id(conn, m.node_id)
+                .map_err(|e| StorageError::Host(format!("transport key: {e}")))?
+                .ok_or_else(|| {
+                    StorageError::Host(format!("node {} has no transport key", m.node_id))
+                })?;
+            Ok(membership::ViewNode {
+                node_id: m.node_id,
+                pubkey,
+                metrics: m.into(),
+            })
         })
-        .collect();
+        .collect::<Result<_, StorageError>>()?;
 
     Ok(membership::derive_view(
         height,

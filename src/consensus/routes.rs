@@ -61,7 +61,7 @@ fn node_row(app_state: &AppState, node_id: i32) -> Option<crate::types::Node> {
                 node_id: row.get(0)?,
                 name: row.get(1)?,
                 owner: row.get(2)?,
-                pubkey: row.get(3)?,
+                pubkey: row.get::<_, crate::types::PubKey>(3)?.bundle(),
             })
         },
     )

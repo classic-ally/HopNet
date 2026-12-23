@@ -16,6 +16,8 @@
 //! seated set (boot gate 2, and S7's joiner path) rather than compared
 //! byte-for-byte.
 
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::ser::{self, SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 use hopnet_common::CustomUUID;
@@ -24,8 +26,11 @@ use hopnet_consensus::config::QuorumProfile;
 use hopnet_consensus::context::{HopNetContext, HopNetValidatorSet, Validator};
 use hopnet_consensus::store;
 use hopnet_consensus::types::{
-    Blake3Hash, Block, BlockData, RpcCall, SignedIdentity, Transaction, Transactions, TxAuth,
+    Blake3Hash, Block, BlockData, PubKey, RpcCall, SignedIdentity, Transaction, Transactions,
+    TxAuth,
 };
+
+use hopnet_crypto::{PublicKeyBundle, Suite};
 
 use crate::db::regenesis::{RegenesisPhase, read_regenesis_state};
 
@@ -49,10 +54,14 @@ pub const META_EPOCH_GENESIS_HEIGHT: &str = "epoch_genesis_height";
 /// FOREVER (spec: Archival & Retention) — bytes per epoch, not blocks.
 pub const LINEAGE_DIR: &str = "lineage";
 
+/// A seated validator: its node id and signing key.
+pub type SeatedNode = (i32, PublicKeyBundle);
+
 /// The canonical epoch genesis content. Canonical bytes = bincode
 /// standard encoding (the payload precedent throughout the tree); the
 /// determinism golden test pins them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `format_version` picks how `seated` is encoded; see [`record_format`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochGenesisRecord {
     pub format_version: u16,
     /// N+1.
@@ -76,7 +85,122 @@ pub struct EpochGenesisRecord {
     /// The carried validator set — seated as of the seal, node_id
     /// ascending. The boundary never changes the seated set (the final
     /// block is a solo regenesis_commit).
-    pub seated: Vec<(i32, [u8; 32])>,
+    pub seated: Vec<SeatedNode>,
+}
+
+/// The record format this seated set needs. While every key is a plain
+/// Ed25519 key it stays 1, whose bytes the releases before compat
+/// generation 2 can read: a node that missed the boundary learns from this
+/// record which version to install, so it must not be newer than its reader
+/// without need. Anything else takes 2.
+fn record_format(seated: &[SeatedNode]) -> u16 {
+    if seated.iter().all(|(_, key)| ed25519_bytes(key).is_some()) {
+        1
+    } else {
+        2
+    }
+}
+
+fn ed25519_bytes(key: &PublicKeyBundle) -> Option<&[u8; 32]> {
+    match key.suite() {
+        Suite::Ed25519V1 => key.as_legacy_bytes(),
+        _ => None,
+    }
+}
+
+const RECORD_FIELDS: &[&str] = &[
+    "format_version",
+    "epoch",
+    "required_version_code",
+    "prev_chain_id",
+    "final_block_hash",
+    "seal_height",
+    "snapshot_hash",
+    "quorum_profile",
+    "seated",
+];
+
+/// Only `seated` differs between the formats: bare Ed25519 keys in 1,
+/// canonical bundles in 2.
+impl Serialize for EpochGenesisRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("EpochGenesisRecord", RECORD_FIELDS.len())?;
+        s.serialize_field("format_version", &self.format_version)?;
+        s.serialize_field("epoch", &self.epoch)?;
+        s.serialize_field("required_version_code", &self.required_version_code)?;
+        s.serialize_field("prev_chain_id", &self.prev_chain_id)?;
+        s.serialize_field("final_block_hash", &self.final_block_hash)?;
+        s.serialize_field("seal_height", &self.seal_height)?;
+        s.serialize_field("snapshot_hash", &self.snapshot_hash)?;
+        s.serialize_field("quorum_profile", &self.quorum_profile)?;
+        match self.format_version {
+            1 => {
+                let seated = self
+                    .seated
+                    .iter()
+                    .map(|(id, key)| ed25519_bytes(key).map(|bytes| (*id, bytes)))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        ser::Error::custom("a format-1 record seats Ed25519 keys only")
+                    })?;
+                s.serialize_field("seated", &seated)?;
+            }
+            2 => s.serialize_field("seated", &self.seated)?,
+            other => return Err(ser::Error::custom(unknown_format(other))),
+        }
+        s.end()
+    }
+}
+
+fn unknown_format(version: u16) -> String {
+    format!("genesis record format {version} is unknown to this release")
+}
+
+impl<'de> Deserialize<'de> for EpochGenesisRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_struct("EpochGenesisRecord", RECORD_FIELDS, RecordVisitor)
+    }
+}
+
+/// Reads the fields in order: the format comes first and decides how the
+/// seated keys at the end are spelled.
+struct RecordVisitor;
+
+impl<'de> Visitor<'de> for RecordVisitor {
+    type Value = EpochGenesisRecord;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an epoch genesis record")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn field<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+            seq: &mut A,
+            index: usize,
+        ) -> Result<T, A::Error> {
+            seq.next_element()?
+                .ok_or_else(|| de::Error::missing_field(RECORD_FIELDS[index]))
+        }
+        let format_version: u16 = field(&mut seq, 0)?;
+        Ok(EpochGenesisRecord {
+            format_version,
+            epoch: field(&mut seq, 1)?,
+            required_version_code: field(&mut seq, 2)?,
+            prev_chain_id: field(&mut seq, 3)?,
+            final_block_hash: field(&mut seq, 4)?,
+            seal_height: field(&mut seq, 5)?,
+            snapshot_hash: field(&mut seq, 6)?,
+            quorum_profile: field(&mut seq, 7)?,
+            seated: match format_version {
+                1 => field::<Vec<(i32, [u8; 32])>, _>(&mut seq, 8)?
+                    .into_iter()
+                    .map(|(id, key)| (id, PublicKeyBundle::ed25519_v1(key)))
+                    .collect(),
+                2 => field(&mut seq, 8)?,
+                other => return Err(de::Error::custom(unknown_format(other))),
+            },
+        })
+    }
 }
 
 impl EpochGenesisRecord {
@@ -159,11 +283,11 @@ pub fn build_epoch_genesis(conn: &rusqlite::Connection) -> Result<EpochGenesis, 
         None => return Err("no quorum profile in consensus_meta".into()),
     };
 
-    let mut seated: Vec<(i32, [u8; 32])> =
+    let mut seated: Vec<SeatedNode> =
         hopnet_consensus::validators::get_validators(conn, seal_height + 1)
             .map_err(|e| format!("seated set: {e}"))?
             .into_iter()
-            .map(|v| (v.node_id, v.pubkey.to_bytes()))
+            .map(|v| (v.node_id, v.pubkey.bundle()))
             .collect();
     seated.sort_by_key(|(id, _)| *id);
     if seated.is_empty() {
@@ -171,7 +295,7 @@ pub fn build_epoch_genesis(conn: &rusqlite::Connection) -> Result<EpochGenesis, 
     }
 
     let record = EpochGenesisRecord {
-        format_version: 1,
+        format_version: record_format(&seated),
         epoch: current_epoch(conn) + 1,
         required_version_code,
         prev_chain_id,
@@ -341,15 +465,18 @@ pub fn record_valset(record: &EpochGenesisRecord) -> Result<HopNetValidatorSet, 
     valset_of(&record.seated)
 }
 
-/// An engine validator set from raw (node_id, pubkey) pairs — records
-/// and chain anchors carry the same shape.
-pub fn valset_of(seated: &[(i32, [u8; 32])]) -> Result<HopNetValidatorSet, String> {
+/// An engine validator set from seated keys — records and chain anchors
+/// carry the same shape. The engine signs with Ed25519 only: a set seated
+/// under another suite takes a release that has it.
+pub fn valset_of(seated: &[SeatedNode]) -> Result<HopNetValidatorSet, String> {
     let validators = seated
         .iter()
-        .map(|(id, pk)| {
-            ed25519_dalek::VerifyingKey::from_bytes(pk)
-                .map(|key| Validator::new(*id, hopnet_consensus::types::PubKey(key)))
-                .map_err(|e| format!("seated pubkey for node {id}: {e}"))
+        .map(|(id, key)| {
+            PubKey::from_bundle(key)
+                .map(|key| Validator::new(*id, key))
+                .ok_or_else(|| {
+                    format!("node {id} is seated with a key this release cannot verify: {key:?}")
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(HopNetValidatorSet::new(validators))
@@ -521,7 +648,7 @@ pub fn mesh_magic(
 pub enum ChainTrust {
     /// The ordinary straggler: the seated set this node last saw, checked
     /// by the weak-subjectivity overlap rule.
-    Seated(Vec<(i32, [u8; 32])>),
+    Seated(Vec<SeatedNode>),
     /// Operator re-trust (RFC-019 S7). Validator churn moved past the
     /// overlap window, so the operator supplies the TARGET epoch's chain
     /// id out of band and the verified chain must terminate in exactly
@@ -567,11 +694,11 @@ impl ChainAnchor {
             Some(bytes) => String::from_utf8(bytes).map_err(|_| "malformed quorum profile")?,
             None => return Err("no quorum profile in consensus_meta".into()),
         };
-        let mut trusted: Vec<(i32, [u8; 32])> =
+        let mut trusted: Vec<SeatedNode> =
             hopnet_consensus::validators::get_validators(conn, tip.0 + 1)
                 .map_err(|e| format!("trusted seated set: {e}"))?
                 .into_iter()
-                .map(|v| (v.node_id, v.pubkey.to_bytes()))
+                .map(|v| (v.node_id, v.pubkey.bundle()))
                 .collect();
         trusted.sort_by_key(|(id, _)| *id);
         if trusted.is_empty() {
@@ -798,6 +925,30 @@ pub(crate) mod tests {
         }
     }
 
+    fn fixed_record() -> EpochGenesisRecord {
+        EpochGenesisRecord {
+            format_version: 1,
+            epoch: 5,
+            required_version_code: 20261015,
+            prev_chain_id: [0x11; 32],
+            final_block_hash: [0x22; 32],
+            seal_height: 4321,
+            snapshot_hash: [0x33; 32],
+            quorum_profile: "bft".into(),
+            seated: vec![
+                (1, PubKey(key(1).verifying_key()).bundle()),
+                (2, PubKey(key(2).verifying_key()).bundle()),
+            ],
+        }
+    }
+
+    /// A key of a suite this build has registered but cannot verify.
+    fn hybrid_key() -> PublicKeyBundle {
+        let mut bytes = Suite::Ed25519MlDsa65V1.code().to_be_bytes().to_vec();
+        bytes.resize(2 + 1984, 0x44);
+        PublicKeyBundle::from_bytes(&bytes).unwrap()
+    }
+
     fn pubkey_blob(k: &SigningKey) -> Vec<u8> {
         bincode::serde::encode_to_vec(k.verifying_key(), bincode::config::standard()).unwrap()
     }
@@ -948,6 +1099,65 @@ pub(crate) mod tests {
         );
     }
 
+    // Impact: this build writes the record of the very crossing a node on
+    // the previous release may have missed; that node reads it to learn
+    // which version to install, and can only read format 1.
+    // Should: write format 1 while every seated key is Ed25519, and format 2
+    // as soon as one is not.
+    #[test]
+    fn the_record_format_follows_the_seated_keys() {
+        let mut seated = seated_of(&[1, 2]);
+        assert_eq!(record_format(&seated), 1);
+        seated.push((3, hybrid_key()));
+        assert_eq!(record_format(&seated), 2);
+    }
+
+    // Should: read a format-2 record back to the same bytes, a key this
+    // build cannot use included.
+    // Should not: seat a validator whose suite the engine cannot verify.
+    #[test]
+    fn format_2_record_golden() {
+        let mut record = fixed_record();
+        record.format_version = 2;
+        let bytes = hex::encode(record.canonical_bytes().unwrap());
+        let [first, second] = [1, 2].map(|k| hex::encode(key(k).verifying_key().to_bytes()));
+        assert!(
+            bytes.ends_with(&format!("0202220001{first}04220001{second}")),
+            "{bytes}"
+        );
+
+        record.seated.push((3, hybrid_key()));
+        let bytes = record.canonical_bytes().unwrap();
+        assert_eq!(
+            blake3::hash(&bytes).to_hex().as_str(),
+            "b8239d1d1f889fda5fd8f006334f0c48b1ced869c5303ccb59538063def4db95"
+        );
+        let (back, read): (EpochGenesisRecord, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(read, bytes.len());
+        assert_eq!(back, record);
+        assert_eq!(back.canonical_bytes().unwrap(), bytes);
+        assert!(record_valset(&record).unwrap_err().contains("node 3"));
+    }
+
+    // Should not: write a key format 1 has no room for, or read a record
+    // from a format this release does not know.
+    #[test]
+    fn records_refuse_formats_that_do_not_fit() {
+        let mut record = fixed_record();
+        let mut unknown = record.canonical_bytes().unwrap();
+        unknown[0] = 3;
+        let err = bincode::serde::decode_from_slice::<EpochGenesisRecord, _>(
+            &unknown,
+            bincode::config::standard(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("format 3"), "{err}");
+
+        record.seated.push((3, hybrid_key()));
+        assert!(record.canonical_bytes().unwrap_err().contains("Ed25519"));
+    }
+
     // Impact: the chain id of every epoch is this hash. A straggler on the
     // previous release re-derives it with its own code, and every later
     // epoch's record points back at it, so one changed byte in how the
@@ -955,22 +1165,14 @@ pub(crate) mod tests {
     // Should: derive the pinned chain id for a fixed format-1 record.
     #[test]
     fn genesis_block_hash_golden() {
-        let record = EpochGenesisRecord {
-            format_version: 1,
-            epoch: 5,
-            required_version_code: 20261015,
-            prev_chain_id: [0x11; 32],
-            final_block_hash: [0x22; 32],
-            seal_height: 4321,
-            snapshot_hash: [0x33; 32],
-            quorum_profile: "bft".into(),
-            seated: vec![
-                (1, key(1).verifying_key().to_bytes()),
-                (2, key(2).verifying_key().to_bytes()),
-            ],
-        };
         assert_eq!(
-            hex::encode(genesis_block_for(&record).unwrap().block_hash.0.as_bytes()),
+            hex::encode(
+                genesis_block_for(&fixed_record())
+                    .unwrap()
+                    .block_hash
+                    .0
+                    .as_bytes()
+            ),
             "5b9629dc23421833e51afc33928309ff508ce539e7779789776c9cbf07ab85c5"
         );
     }
@@ -1223,10 +1425,10 @@ pub(crate) mod tests {
     // per-hop quorum, and the weak-subjectivity overlap rule.
     // ------------------------------------------------------------------
 
-    fn seated_of(ids: &[u8]) -> Vec<(i32, [u8; 32])> {
-        let mut s: Vec<(i32, [u8; 32])> = ids
+    fn seated_of(ids: &[u8]) -> Vec<SeatedNode> {
+        let mut s: Vec<SeatedNode> = ids
             .iter()
-            .map(|&id| (id as i32, key(id).verifying_key().to_bytes()))
+            .map(|&id| (id as i32, PubKey(key(id).verifying_key()).bundle()))
             .collect();
         s.sort_by_key(|(id, _)| *id);
         s

@@ -137,7 +137,6 @@ pub fn insert_metrics_batch(
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NodeMetrics {
     pub node_id: i32,
-    pub pubkey: crate::types::PubKey,
     pub sample_count_7d: u32,
     pub trust_factor: f64,
     pub availability_score: f64,  // Time-weighted: 24h * 0.7 + 7d * 0.3
@@ -239,7 +238,6 @@ pub fn get_all_node_metrics_with_conn(
                 )
                 SELECT
                     n.node_id,
-                    n.pubkey,
                     COALESCE(nm.sample_count_7d, 0) as sample_count_7d,
                     -- Trust factor: gradual confidence building for new nodes
                     MIN(CAST(COALESCE(nm.sample_count_7d, 0) AS REAL) / 100.0, 1.0) as trust_factor,
@@ -302,7 +300,6 @@ pub fn get_all_node_metrics_with_conn(
                 .query_map(params, |row| {
                     Ok(NodeMetrics {
                         node_id: row.get("node_id")?,
-                        pubkey: row.get("pubkey")?,
                         sample_count_7d: row.get::<_, i64>("sample_count_7d")? as u32,
                         trust_factor: row.get("trust_factor")?,
                         availability_score: row.get("availability_score")?,

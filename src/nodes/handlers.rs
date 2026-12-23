@@ -138,7 +138,7 @@ mod tests {
             node_id,
             name: name.to_string(),
             owner,
-            pubkey,
+            pubkey: pubkey.bundle(),
         }
     }
 
@@ -165,6 +165,20 @@ mod tests {
         let second = make_node(100, "second", 1, pk);
         let err = run_insert(&pool, &second, 1, false).unwrap_err();
         assert_eq!(err, DatabaseError::ProcessingError);
+    }
+
+    // Impact: every validator applies this, so a key the engine cannot use
+    // has to be one deterministic refusal rather than a seat that never votes.
+    // Should not: register a node under a suite nodes cannot sign with.
+    #[test]
+    fn insert_unsupported_key_suite_rejected() {
+        let pool = setup_pool();
+        let mut node = make_node(99, "hybrid", 1, new_pubkey());
+        node.pubkey = hopnet_crypto::PublicKeyBundle::x25519_v1([7; 32]);
+        for execute in [false, true] {
+            let err = run_insert(&pool, &node, 1, execute).unwrap_err();
+            assert_eq!(err, DatabaseError::InvalidPayload);
+        }
     }
 
     // Should: allow two nodes from the same user with different pubkeys.

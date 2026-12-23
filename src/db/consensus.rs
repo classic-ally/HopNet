@@ -21,7 +21,7 @@ pub fn get_validators_with_conn(
             node_id: v.node_id,
             name: v.name,
             owner: v.owner,
-            pubkey: v.pubkey,
+            pubkey: v.pubkey.bundle(),
         })
         .collect())
 }

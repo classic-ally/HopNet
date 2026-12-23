@@ -117,7 +117,7 @@ impl MockNetwork {
             node_id: 0,
             name: "node_0".to_string(),
             owner: 0,
-            pubkey: first_node.verifying_key,
+            pubkey: first_node.verifying_key.bundle(),
         };
 
         let (user_id, node_id) =
@@ -146,7 +146,7 @@ impl MockNetwork {
                 node_id: i as i32,
                 name: format!("node_{}", i),
                 owner: 0,
-                pubkey: joining_node.verifying_key,
+                pubkey: joining_node.verifying_key.bundle(),
             };
 
             // Insert new node info into all existing nodes' databases

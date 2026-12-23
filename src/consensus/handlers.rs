@@ -775,7 +775,7 @@ mod genesis_tests {
             node_id: 0,
             name: "node_0".to_string(),
             owner: 0,
-            pubkey: crate::types::PubKey(node_key.verifying_key()),
+            pubkey: crate::types::PubKey(node_key.verifying_key()).bundle(),
         };
 
         // Mesh keypair + user-0 grant, exactly as post_initial_setup.

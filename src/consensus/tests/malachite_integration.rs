@@ -1181,7 +1181,7 @@ fn regenesis_transition_restarts_into_epoch_2() {
         node_id: 0,
         name: "node_0".to_string(),
         owner: 0,
-        pubkey: node_keys.verifying_key,
+        pubkey: node_keys.verifying_key.bundle(),
     };
     let (user_id, node_id) =
         crate::db::setup::post_initial_setup(&app_state, user, db_node).unwrap();
@@ -1470,7 +1470,7 @@ fn straggler_rejoins_across_an_epoch_boundary() {
         node_id: 0,
         name: "node_0".to_string(),
         owner: 0,
-        pubkey: node_keys.verifying_key,
+        pubkey: node_keys.verifying_key.bundle(),
     };
     let (user_id, node_id) = crate::db::setup::post_initial_setup(&mesh, user, db_node).unwrap();
     mesh.node_id.set(node_id).unwrap();

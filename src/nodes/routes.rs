@@ -7,7 +7,6 @@ use serde::Deserialize;
 use hopnet_comms::Rpc;
 
 use crate::AppState;
-use crate::db::PubKey;
 use crate::setup::{JoinDeliverRequest, SetupRequest, SetupResponse};
 use crate::{consensus::types::Transaction, db::nodes, types::Node};
 
@@ -16,7 +15,8 @@ use crate::{consensus::types::Transaction, db::nodes, types::Node};
 pub struct NodeRegistration {
     pub name: String,
     pub owner: i32,
-    pub pubkey: PubKey,
+    /// As the joining node shows it: suite-tagged, hex.
+    pub pubkey: hopnet_crypto::PublicKeyBundle,
 }
 
 pub async fn get_nodes(State(app_state): State<AppState>) -> impl IntoResponse {
@@ -55,7 +55,15 @@ pub async fn post_nodes(
     //    behind still answers it, and would become a zombie
     //    registration).
     ///////////////
-    let peer_pubkey = payload.pubkey.0.to_bytes();
+    let Some(peer_pubkey) =
+        crate::types::PubKey::from_bundle(&payload.pubkey).map(|key| key.0.to_bytes())
+    else {
+        tracing::warn!(
+            "Rejecting node registration: unusable key {:?}",
+            payload.pubkey
+        );
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    };
     let ping_peer = hopnet_comms::PeerRef {
         node_id: -1,
         pubkey: peer_pubkey,
@@ -114,7 +122,7 @@ pub async fn post_nodes(
                 node_id: next_id,
                 name: payload.name.clone(),
                 owner: payload.owner,
-                pubkey: payload.pubkey,
+                pubkey: payload.pubkey.clone(),
             },
         )
     };
@@ -235,13 +243,24 @@ pub async fn post_nodes(
                 }
             }
         };
-        let validators = match crate::db::consensus::get_validators_with_conn(&conn, height) {
+        let mut validators = match crate::db::consensus::get_validators_with_conn(&conn, height) {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!("Failed to get validators for bootstrap: {:?}", e);
                 return StatusCode::INTERNAL_SERVER_ERROR;
             }
         };
+        // The joiner dials these before it holds any table to look a
+        // transport key up in, so each row carries that key.
+        for node in &mut validators {
+            match nodes::transport_endpoint_id(&conn, node.node_id) {
+                Ok(Some(key)) => node.pubkey = hopnet_crypto::PublicKeyBundle::ed25519_v1(key),
+                other => {
+                    tracing::error!("Transport key of node {}: {other:?}", node.node_id);
+                    return StatusCode::INTERNAL_SERVER_ERROR;
+                }
+            }
+        }
         let epoch = crate::regenesis::genesis::current_epoch(&conn);
         (height, profile, validators, epoch, anchor)
     };
@@ -331,21 +350,20 @@ mod golden {
     use super::*;
     use crate::types::SigningKey;
 
-    // Impact: node registration is an HTTP route clients call before they
-    // join; RFC-028 Phase 2 replaces the bare key with a bundle, and this is
-    // the shape it replaces.
-    // Should: accept the name, the owner and the Ed25519 key as hex.
+    // Impact: the key is copied by hand or QR code from `GET /api/setup` on
+    // the joining node, so both ends must agree on its spelling.
+    // Should: accept the name, the owner and the suite-tagged key as hex.
     #[test]
-    fn node_registration_v1_golden_json() {
+    fn node_registration_golden_json() {
         let reg: NodeRegistration = serde_json::from_str(
-            r#"{"name":"n2","owner":1,"pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"}"#,
+            r#"{"name":"n2","owner":1,"pubkey":"0001ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"}"#,
         )
         .unwrap();
         assert_eq!(reg.name, "n2");
         assert_eq!(reg.owner, 1);
         assert_eq!(
-            reg.pubkey.0,
-            SigningKey::from_bytes(&[7; 32]).verifying_key()
+            reg.pubkey,
+            crate::types::PubKey(SigningKey::from_bytes(&[7; 32]).verifying_key()).bundle()
         );
     }
 }

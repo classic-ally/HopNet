@@ -1622,8 +1622,7 @@ async fn register_node_with_node_0(
                         Ok(pubkey_raw) => {
                             // Remove quotes if present and trim whitespace
                             let pubkey = pubkey_raw.trim().trim_matches('"');
-                            if !pubkey.is_empty() && pubkey.len() == 64 {
-                                // ed25519 public keys are 64 hex chars
+                            if node_key_bytes(pubkey).is_ok() {
                                 println!("  Retrieved public key: {}", pubkey);
                                 break pubkey.to_string();
                             } else {
@@ -2597,6 +2596,20 @@ pub fn insecure_client() -> reqwest::Client {
     insecure_client_builder()
         .build()
         .expect("reqwest client build")
+}
+
+/// The Ed25519 key in a node key as the API spells it: 64 hex digits up to
+/// v2026.10.15, the same behind a suite tag (`0001`) from v2026.12.1.
+pub(crate) fn node_key_bytes(hex_key: &str) -> Result<[u8; 32]> {
+    let raw = match hex_key.len() {
+        68 => hex_key
+            .strip_prefix("0001")
+            .ok_or_else(|| anyhow::anyhow!("not an Ed25519 node key: {hex_key:?}"))?,
+        _ => hex_key,
+    };
+    hex::decode(raw)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad node key {hex_key:?}"))
 }
 
 /// Call a HopNet node API with authentication and optional retry

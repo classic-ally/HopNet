@@ -14,7 +14,8 @@ pub struct Node {
     pub node_id: i32,
     pub name: String,
     pub owner: i32, // userid corresponding to owner
-    pub pubkey: PubKey,
+    /// The key the node signs with.
+    pub pubkey: hopnet_crypto::PublicKeyBundle,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -73,7 +74,9 @@ pub struct Sequence {
 pub struct JoinInfo {
     pub node_id: i32,
     pub user_id: i32,
-    pub bootstrap_validators: Vec<Node>, // Full node info for catch-up
+    /// Whom to catch up from. `pubkey` is each one's transport key here: the
+    /// joiner has no `node_keys` to look it up in yet.
+    pub bootstrap_validators: Vec<Node>,
     /// The mesh's genesis-fixed quorum profile (`QuorumProfile::as_str`).
     pub quorum_profile: String,
     /// The epoch the joiner is entering (RFC-019 S7). Epoch 1 takes the
@@ -112,7 +115,7 @@ mod golden {
             node_id: 2,
             name: "n2".into(),
             owner: 1,
-            pubkey: pubkey(7),
+            pubkey: pubkey(7).bundle(),
         }
     }
 
@@ -134,23 +137,23 @@ mod golden {
         }
     }
 
-    // Impact: RFC-028 Phase 2 gives nodes a key bundle; these bytes are the
-    // frozen predecessor that pre-boundary records still carry.
-    // Should: encode the node id, name, owner and the bare Ed25519 key.
+    // Impact: insert_node transactions and the epoch-1 genesis carry this, and
+    // nodes replay it within the epoch.
+    // Should: encode the node id, name, owner and the suite-tagged key.
     #[test]
-    fn node_v1_golden_bytes() {
+    fn node_golden_bytes() {
         assert_eq!(
             encode(&node()),
-            "04026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+            "04026e3202220001ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
         );
     }
 
     // Impact: joiners decode this from a node of the same release; the
-    // golden pins the shape the boundary replaces.
+    // golden keeps the shape from moving unnoticed.
     // Should: encode the joiner's ids, its bootstrap validators, the quorum
     // profile, the epoch and the anchor in field order.
     #[test]
-    fn join_info_v1_golden_bytes() {
+    fn join_info_golden_bytes() {
         let info = JoinInfo {
             node_id: 3,
             user_id: 1,
@@ -161,7 +164,7 @@ mod golden {
         };
         assert_eq!(
             encode(&info),
-            "06020104026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c0362667404cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            "06020104026e3202220001ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c0362667404cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         );
     }
 
@@ -181,7 +184,7 @@ mod golden {
         };
         assert_eq!(
             encode(&payload),
-            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb0000000004026e320220ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c220000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac6555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb0000000004026e3202220001ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c220000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac6555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
         );
     }
 

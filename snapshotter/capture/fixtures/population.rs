@@ -77,7 +77,7 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
             node_id: 1,
             name: "node-1".to_string(),
             owner: 0,
-            pubkey: node1_pub,
+            pubkey: node1_pub.bundle(),
         };
         db::nodes::insert_node_tx(&tx, node1).expect("Failed to insert node 1");
 
@@ -85,7 +85,7 @@ pub fn populate(pool: &Pool<SqliteConnectionManager>, ctx: &mut FixtureContext) 
             node_id: 2,
             name: "node-2".to_string(),
             owner: 1,
-            pubkey: node2_pub,
+            pubkey: node2_pub.bundle(),
         };
         db::nodes::insert_node_tx(&tx, node2).expect("Failed to insert node 2");
 
