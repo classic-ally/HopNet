@@ -145,17 +145,11 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
             ),
         ];
     }
-    // RFC-025 S6: same shape as the cutover rehearsal, but born on the
-    // newest PRE-ENFORCEMENT release — the mesh crosses the actual
-    // enforcement severance (load the old image with
-    // `scripts/build-release-image.sh v<ENFORCEMENT_OLD_RELEASE>`).
-    // RFC-STORAGE-003 cutover rehearsal: the same crossing as above, on a
-    // POPULATED mesh, watched through the lifecycle drain (see
-    // lifecycle_cutover.rs). Same old image, same staged claim.
     // The release gate: born on the previous release (load it with
     // `scripts/build-release-image.sh v<PREVIOUS_RELEASE>`), staged claim
-    // = this build's crossing target.
-    if test_name == "release-crossing" {
+    // = this build's crossing target. `enforcement-crossing` crosses the same
+    // boundary with a live straggler.
+    if test_name == "release-crossing" || test_name == "enforcement-crossing" {
         return vec![
             (
                 "HOPNET_GENESIS_CONSENSUS_POLICY",
@@ -175,7 +169,11 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
             ),
         ];
     }
-    if test_name == "enforcement-crossing" || test_name == "lifecycle-cutover-drain" {
+    // RFC-STORAGE-003 cutover rehearsal: a populated mesh born on the newest
+    // pre-enforcement release (load it with
+    // `scripts/build-release-image.sh v<ENFORCEMENT_OLD_RELEASE>`), watched
+    // through the lifecycle drain (see lifecycle_cutover.rs).
+    if test_name == "lifecycle-cutover-drain" {
         return vec![
             (
                 "HOPNET_GENESIS_CONSENSUS_POLICY",
@@ -183,7 +181,7 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
             ),
             (
                 "HOPNET_UPGRADE_STAGED_OVERRIDE",
-                regenesis::enforcement_crossing_target().to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
             ),
             (
                 "HOPNET_ORCH_IMAGE",

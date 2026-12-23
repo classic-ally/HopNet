@@ -1091,44 +1091,28 @@ impl TestScenario for RegenesisCutover {
     }
 }
 
-/// RFC-025 S6: the enforcement crossing with a LIVE straggler. The mesh
-/// is born on the PRE-ENFORCEMENT release (2026.8.6 — the newest tag
-/// speaking only `hopnet/1.0`), stages this build, and crosses the
-/// upgrade boundary — but one node stays on the old binary through the
+/// RFC-025: an upgrade crossing with a LIVE straggler on the previous
+/// release. The mesh is born on `PREVIOUS_RELEASE`, stages this build and
+/// crosses the boundary, but one node stays on the old binary through the
 /// crossing: parked alive, visible to the crossed pair ONLY over the
-/// compat generation-0 tier (its legacy dials, their compat fallthrough),
-/// dark on the locked class. The gate proves the cutover caveat end to
-/// end: the straggler stages and parks over what the enforcement build
-/// serves as generation 0, the crossed side's evidence names it
-/// visible-not-live with the G0 pong (version named, no window), and
-/// recreating it onto this build activates and rejoins it — RFC-019/020
-/// S7 machinery working over enforced ALPNs.
+/// previous compat generation, dark on the locked class. The gate proves
+/// the mint's promise end to end: the straggler stages and parks over what
+/// this build serves as the previous generation, the crossed side's
+/// evidence names it visible-not-live (version and window named), and
+/// recreating it onto this build activates and rejoins it.
 ///
 /// Before running, load the old image:
-/// `scripts/build-release-image.sh v<ENFORCEMENT_OLD_RELEASE>`, plus the
-/// usual `orchestrator load-image` for the current one.
+/// `scripts/build-release-image.sh v<PREVIOUS_RELEASE>`, plus the usual
+/// `orchestrator load-image` for the current one.
 pub struct EnforcementCrossing;
 
-/// The release the enforcement crossing starts FROM — the newest
+/// The release the lifecycle drain rehearsal starts FROM — the newest
 /// pre-enforcement tag (RFC-020-complete, speaks only the legacy ALPN).
 pub(crate) const ENFORCEMENT_OLD_RELEASE: &str = "2026.8.6";
 
-/// The version the crossing targets. The real enforcement release will
-/// carry a version ABOVE the pre-enforcement tag, but this branch still
-/// compiles as the released number — a same-version "upgrade" is not a
-/// boundary at all. Until the release bump lands, the crossed nodes
-/// claim a synthetic next version over the standard override seam; the
-/// ALPN severance being tested is real either way (the old binary
-/// serves no enforced family regardless of code strings). Once the
-/// workspace version moves past the tag this collapses to the binary's
-/// real identity.
-pub(crate) fn enforcement_crossing_target() -> &'static str {
-    if env!("CARGO_PKG_VERSION") == ENFORCEMENT_OLD_RELEASE {
-        "2026.8.99"
-    } else {
-        env!("CARGO_PKG_VERSION")
-    }
-}
+/// The compat window a node on `PREVIOUS_RELEASE` serves, (floor, head).
+/// Moves with `PREVIOUS_RELEASE` when a mint ships.
+const STRAGGLER_WINDOW: (u32, u32) = (0, 1);
 
 impl TestScenario for EnforcementCrossing {
     fn name(&self) -> &'static str {
@@ -1136,7 +1120,7 @@ impl TestScenario for EnforcementCrossing {
     }
 
     fn description(&self) -> &'static str {
-        "Pre-enforcement mesh crosses into enforcement with a live straggler riding generation 0"
+        "A mesh on the previous release crosses into this build with a live straggler riding the previous compat generation"
     }
 
     async fn run(&self, mesh_id: u32, nodes: &[NodeInfo], _flags: &[String]) -> Result<TestResult> {
@@ -1146,13 +1130,13 @@ impl TestScenario for EnforcementCrossing {
             "enforcement-crossing expects a 3-node mesh"
         );
         let docker = crate::sys::connect()?;
-        let target: &str = enforcement_crossing_target();
+        let target: &str = release_crossing_target();
         let crossed_env: &[(&str, &str)] = &[("HOPNET_UPGRADE_VERSION_OVERRIDE", target)];
         let new_image = format!("hopnet:{}", crate::naming::checkout_hash());
 
         println!("\nRunning enforcement-crossing checks:");
 
-        // 0. Born pre-enforcement — a misloaded image would self-cross.
+        // 0. Born on the previous release — a misloaded image would self-cross.
         let born_on = regenesis_status(&nodes[0]).await?["running_version"]
             .as_str()
             .unwrap_or("?")
@@ -1160,14 +1144,12 @@ impl TestScenario for EnforcementCrossing {
         print_and_add_check(
             &mut result,
             Check {
-                name: format!(
-                    "Mesh born on the pre-enforcement release ({ENFORCEMENT_OLD_RELEASE})"
-                ),
-                passed: born_on == ENFORCEMENT_OLD_RELEASE,
+                name: format!("Mesh born on the previous release ({PREVIOUS_RELEASE})"),
+                passed: born_on == PREVIOUS_RELEASE,
                 detail: Some(born_on.clone()),
             },
         );
-        if born_on != ENFORCEMENT_OLD_RELEASE {
+        if born_on != PREVIOUS_RELEASE {
             return Ok(result);
         }
 
@@ -1177,8 +1159,8 @@ impl TestScenario for EnforcementCrossing {
         upload_file(
             &nodes[0],
             "/",
-            "pre-enforcement.txt",
-            b"written by the legacy-only release".to_vec(),
+            "previous-release.txt",
+            b"written by the previous release".to_vec(),
         )
         .await?;
         if attest_and_freeze(&mut result, nodes, Some(target))
@@ -1200,7 +1182,7 @@ impl TestScenario for EnforcementCrossing {
             return Ok(result);
         }
 
-        // 2. Nodes 0 and 1 cross onto the enforcement build; node 2 stays
+        // 2. Nodes 0 and 1 cross onto this build; node 2 stays
         // the old binary — the live straggler.
         let expected: std::collections::BTreeMap<String, u64> = hopnet::db::chains::chains()
             .iter()
@@ -1232,7 +1214,7 @@ impl TestScenario for EnforcementCrossing {
         print_and_add_check(
             &mut result,
             Check {
-                name: "The crossed pair: epoch 2, enforcement build, chains at head".to_string(),
+                name: "The crossed pair: epoch 2, this build, chains at head".to_string(),
                 passed: pair_crossed,
                 detail: Some(format!("{crossings:?}")),
             },
@@ -1244,12 +1226,12 @@ impl TestScenario for EnforcementCrossing {
         // 3. The straggler window (kept tight — the fast probe policy
         // arms vote-out against a contact-dark seat). The straggler is
         // parked ALIVE on the old binary; the crossed side sees it over
-        // the compat generation-0 tier only: a fresh G0 pong naming its
-        // version with NO window fields, sightings fresh while contact
-        // starves — visible-not-live over enforced ALPNs, the cutover
-        // caveat working as designed.
+        // the previous compat generation only: a fresh pong naming its
+        // version and window, sightings fresh while contact
+        // starves — visible-not-live over enforced ALPNs, the mint
+        // contract working as designed.
         let mut parked = false;
-        let mut g0_named = false;
+        let mut window_named = false;
         let mut clocks_split = false;
         let mut banner_named = false;
         let mut window_detail = String::new();
@@ -1257,7 +1239,7 @@ impl TestScenario for EnforcementCrossing {
         while Instant::now() < deadline {
             let straggler_view = regenesis_status(&nodes[2]).await?;
             parked = straggler_view["awaiting_upgrade"].as_bool() == Some(true)
-                && straggler_view["running_version"].as_str() == Some(ENFORCEMENT_OLD_RELEASE);
+                && straggler_view["running_version"].as_str() == Some(PREVIOUS_RELEASE);
             let ev = get_json(&crossed[0], "/api/consensus/evidence").await?;
             let row = ev["nodes"]
                 .as_array()
@@ -1265,9 +1247,9 @@ impl TestScenario for EnforcementCrossing {
                 .unwrap_or(serde_json::Value::Null);
             let pong = &row["pong"];
             if pong["skew"] == true {
-                g0_named = pong["version"] == ENFORCEMENT_OLD_RELEASE
-                    && pong["floor"].is_null()
-                    && pong["head"].is_null()
+                window_named = pong["version"] == PREVIOUS_RELEASE
+                    && pong["floor"] == STRAGGLER_WINDOW.0
+                    && pong["head"] == STRAGGLER_WINDOW.1
                     && pong["stranded"] == false;
                 let seen = row["seen_age_ms"].as_u64().unwrap_or(u64::MAX);
                 let contact = row["age_ms"].as_u64().unwrap_or(0);
@@ -1279,9 +1261,9 @@ impl TestScenario for EnforcementCrossing {
                     .unwrap_or(false)
                     && view["consensus"]["stranded_peers"] == serde_json::json!([]);
                 window_detail = format!(
-                    "parked={parked} g0_named={g0_named} clocks_split={clocks_split} banner={banner_named}"
+                    "parked={parked} window_named={window_named} clocks_split={clocks_split} banner={banner_named}"
                 );
-                if parked && g0_named && clocks_split && banner_named {
+                if parked && window_named && clocks_split && banner_named {
                     break;
                 }
             }
@@ -1290,9 +1272,9 @@ impl TestScenario for EnforcementCrossing {
         print_and_add_check(
             &mut result,
             Check {
-                name: "Straggler window: parked alive, G0-visible, locked-dark, banner named"
+                name: "Straggler window: parked alive, compat-visible, locked-dark, banner named"
                     .to_string(),
-                passed: parked && g0_named && clocks_split && banner_named,
+                passed: parked && window_named && clocks_split && banner_named,
                 detail: Some(window_detail),
             },
         );
@@ -1327,12 +1309,12 @@ impl TestScenario for EnforcementCrossing {
         );
 
         // 4. The crossed pair decides past the boundary while the
-        // straggler rides generation 0.
+        // straggler rides the previous generation.
         upload_file(
             &crossed[1],
             "/",
-            "post-enforcement.txt",
-            b"decided by the enforcement release".to_vec(),
+            "post-crossing.txt",
+            b"decided by this build".to_vec(),
         )
         .await?;
         let mut progressed = false;
@@ -1354,7 +1336,7 @@ impl TestScenario for EnforcementCrossing {
             },
         );
 
-        // 5. ACTIVATE: the straggler recreated onto the enforcement build
+        // 5. ACTIVATE: the straggler recreated onto this build
         // crosses from its own local seal and rejoins.
         recreate_node_with_env(&docker, mesh_id, 2, Some(&new_image), crossed_env).await?;
         let rejoined = reauth_node(&docker, mesh_id, &nodes[2]).await?;
@@ -1368,7 +1350,7 @@ impl TestScenario for EnforcementCrossing {
         print_and_add_check(
             &mut result,
             Check {
-                name: "Straggler activates: epoch 2, enforcement build, chains at head".to_string(),
+                name: "Straggler activates: epoch 2, this build, chains at head".to_string(),
                 passed: activated,
                 detail: Some(format!("epoch2={on_epoch2}")),
             },

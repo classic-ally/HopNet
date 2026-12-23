@@ -825,9 +825,9 @@ impl IrohComms {
     /// The ping over the LOCKED family (RFC-025 S5): completing TLS on
     /// the locked ALPN proves the peer speaks OUR mesh's magic at OUR
     /// exact release — the same-mesh reachability check the Add Node
-    /// probe needs. The compat ping cannot prove this while generation 0
-    /// is in-window: its offer falls through to the magic-less legacy
-    /// string, so a wrong-code (or foreign) node still answers it.
+    /// probe needs. The compat ping proves less: a node one release behind
+    /// (or, at head 1, a foreign one over the magic-less legacy string)
+    /// still answers it.
     pub async fn ping_locked(&self, peer: &PeerRef) -> Result<u64, CommsError> {
         self.ping_on(peer, ScopeClass::Locked).await
     }
@@ -2616,19 +2616,17 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
-    // Impact: pins the deliberate cutover caveat — the locked family is
-    // magic-gated, but generation 0 is the magic-less legacy string, so
-    // cross-mesh protection cannot cover legacy-compatible compat dials
-    // until the first real mint retires it (wire.md).
-    // Should: refuse a mismatched-magic dialer on the locked family with
-    // AlpnRejected.
-    // Should not: refuse its compat dial while generation 0 is in-window —
-    // it negotiates the legacy string by design.
+    // Impact: with generation 0 retired, every served family carries the
+    // mesh magic, so cross-mesh protection covers the compat class too
+    // (wire.md).
+    // Should: refuse a mismatched-magic dialer on the locked and the
+    // compat family alike, with AlpnRejected.
     #[tokio::test(flavor = "multi_thread")]
-    async fn magic_mismatch_locked_rejected_compat_falls_to_legacy() {
+    async fn magic_mismatch_is_refused_on_both_families() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let a = bind_for_test(Some([0x01, 0x02, 0x03, 0x04]), CODE, 1).await;
-        let b = bind_for_test(Some(MAGIC), CODE, 1).await;
+        let head = alpn::COMPAT_HEAD;
+        let a = bind_for_test(Some([0x01, 0x02, 0x03, 0x04]), CODE, head).await;
+        let b = bind_for_test(Some(MAGIC), CODE, head).await;
         b.start(compat_echo(&calls));
         a.start(compat_echo(&Arc::new(AtomicUsize::new(0))));
         let peer_b = PeerRef {
@@ -2636,36 +2634,30 @@ mod tests {
             pubkey: b.local_pubkey(),
         };
 
-        // Locked dial: no mutual ALPN (different magic) — typed refusal.
         // The addr hint is recorded before the dial, so the compat dial
         // below still knows where B lives.
-        let result = a.connect_to_addr(2, loopback_addr(&b)).await;
-        match result {
+        match a.connect_to_addr(2, loopback_addr(&b)).await {
             Err(CommsError::Refused(crate::RefusalError::AlpnRejected)) => {}
             other => panic!("expected Refused(AlpnRejected), got {other:?}"),
         }
-
-        let reply = a
-            .rpc(&peer_b, "st", b"legacy".to_vec(), Duration::from_secs(5))
+        match a
+            .rpc(&peer_b, "st", b"x".to_vec(), Duration::from_secs(5))
             .await
-            .unwrap();
-        assert_eq!(reply, b"legacy");
-        assert_eq!(
-            negotiated_compat_alpn(&a, 2).await,
-            alpn::LEGACY_ALPN.to_vec()
-        );
+        {
+            Err(CommsError::Refused(crate::RefusalError::AlpnRejected)) => {}
+            other => panic!("expected Refused(AlpnRejected), got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
-    // Impact: cutover service for real pre-enforcement stragglers — an
-    // enforcement node must still answer a RAW legacy dialer (the old
-    // binary's exact ALPN) on the compat class while generation 0 is
-    // in-window.
-    // Should: complete TLS on the bare legacy string against a
-    // magic-Some server.
+    // Impact: a pre-enforcement binary dialing this build must learn why
+    // it is refused, not see a bare TLS failure.
+    // Should: complete TLS on the bare legacy string and close with
+    // COMPAT_RETIRED naming the served floor and version.
     #[tokio::test(flavor = "multi_thread")]
-    async fn raw_legacy_dialer_negotiates_generation_zero() {
+    async fn raw_legacy_dialer_is_retired_with_the_floor() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let b = bind_for_test(Some(MAGIC), CODE, 1).await;
+        let b = bind_for_test(Some(MAGIC), CODE, alpn::COMPAT_HEAD).await;
         b.start(compat_echo(&calls));
 
         // A legacy binary impersonated at the transport level: raw iroh
@@ -2674,13 +2666,26 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        let conn = tokio::time::timeout(
-            Duration::from_secs(5),
-            legacy.connect(loopback_addr(&b), alpn::LEGACY_ALPN),
-        )
+        // The close races the handshake's completion on the dial side.
+        let close = tokio::time::timeout(Duration::from_secs(5), async {
+            let conn = legacy
+                .connect(loopback_addr(&b), alpn::LEGACY_ALPN)
+                .await
+                .expect("legacy dial refused before the structured close");
+            conn.closed().await
+        })
         .await
-        .expect("legacy dial timed out")
-        .expect("legacy dial refused");
-        assert_eq!(conn.alpn(), alpn::LEGACY_ALPN);
+        .expect("legacy dial never closed");
+        let iroh::endpoint::ConnectionError::ApplicationClosed(close) = close else {
+            panic!("expected an application close, got {close:?}");
+        };
+        assert_eq!(
+            close.error_code,
+            iroh::endpoint::VarInt::from(alpn::REJECT_COMPAT_RETIRED)
+        );
+        assert_eq!(
+            alpn::parse_retired_reason(&close.reason),
+            Some((alpn::compat_floor(alpn::COMPAT_HEAD), CODE))
+        );
     }
 }

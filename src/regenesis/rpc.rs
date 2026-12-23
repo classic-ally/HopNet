@@ -13,9 +13,9 @@ use crate::AppState;
 use crate::net::{decode_payload, encode_payload};
 use crate::regenesis::{boot, genesis, seal};
 
-// The wire vocabulary is generation-1 frozen inventory (RFC-025); the
+// The wire vocabulary is generation-2 frozen inventory (RFC-025); the
 // handler below speaks the head types via these re-exports.
-pub use super::compat_g1::{
+pub use super::compat_g2::{
     LINEAGE_FETCH_MAX, RegenesisNetRequest, RegenesisNetResponse, SNAPSHOT_CHUNK_MAX,
 };
 
@@ -311,22 +311,22 @@ mod tests {
     }
 
     // Impact: the cross-generation parity gate for the rejoin path — a
-    // reshape that breaks generation-0 dialers fails here at mint time.
-    // Should: serve generation-0-encoded requests through the head
+    // reshape that breaks generation-1 dialers fails here at mint time.
+    // Should: serve generation-1-encoded requests through the head
     // handler (the identity registration) and produce responses the
-    // frozen generation-0 decoder reads back exactly.
+    // frozen generation-1 decoder reads back exactly.
     #[test]
-    fn regenesis_g0_roundtrip() {
-        use crate::regenesis::compat_g0 as g0;
+    fn regenesis_g1_roundtrip() {
+        use crate::regenesis::compat_g1 as g1;
         let dir = tempfile::tempdir().unwrap();
         let db_path = transitioned_db(dir.path());
 
-        let raw = crate::net::encode_payload(&g0::RegenesisNetRequest::EpochInfo);
+        let raw = crate::net::encode_payload(&g1::RegenesisNetRequest::EpochInfo);
         let request: RegenesisNetRequest = crate::net::decode_payload(&raw).unwrap();
         let response = serve_request(&db_path, request);
         let bytes = crate::net::encode_payload(&response);
-        match crate::net::decode_payload::<g0::RegenesisNetResponse>(&bytes).unwrap() {
-            g0::RegenesisNetResponse::EpochInfo {
+        match crate::net::decode_payload::<g1::RegenesisNetResponse>(&bytes).unwrap() {
+            g1::RegenesisNetResponse::EpochInfo {
                 epoch,
                 lineage_from,
                 ..
@@ -338,12 +338,12 @@ mod tests {
         }
 
         let raw =
-            crate::net::encode_payload(&g0::RegenesisNetRequest::LineageFetch { from_epoch: 2 });
+            crate::net::encode_payload(&g1::RegenesisNetRequest::LineageFetch { from_epoch: 2 });
         let request: RegenesisNetRequest = crate::net::decode_payload(&raw).unwrap();
         let response = serve_request(&db_path, request);
         let bytes = crate::net::encode_payload(&response);
-        match crate::net::decode_payload::<g0::RegenesisNetResponse>(&bytes).unwrap() {
-            g0::RegenesisNetResponse::Lineage { records } => {
+        match crate::net::decode_payload::<g1::RegenesisNetResponse>(&bytes).unwrap() {
+            g1::RegenesisNetResponse::Lineage { records } => {
                 assert_eq!(records.len(), 1);
                 // The blob is the straggler-parsed encoding — it must
                 // decode under the same codec the old binary uses.

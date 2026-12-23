@@ -17,10 +17,10 @@
 /// Current compat generation (RFC-025 §Evolution). The window, the offer
 /// list, and the retired set all derive from this constant; a mint bumps
 /// it and ships the previous generation's adapter (contract rule 3).
-pub const COMPAT_HEAD: u32 = 1;
+pub const COMPAT_HEAD: u32 = 2;
 
-/// Generation 0: the pre-enforcement ALPN, served as the initial
-/// previous generation so stragglers cross the enforcement boundary.
+/// Generation 0: the pre-enforcement ALPN. Below the window since head 2:
+/// TLS-accepted only to deliver the structured retired reject.
 pub const LEGACY_ALPN: &[u8] = b"hopnet/1.0";
 
 /// Hook-reject application error codes (QUIC CONNECTION_CLOSE). The
@@ -60,14 +60,13 @@ pub fn head_with_override(value: Option<&str>) -> u32 {
     }
 }
 
-/// Test-mode head seam (RFC-025 S6). The retired tier is unreachable at
-/// head=1 (`compat_floor(1) == 0`, empty retired set), so the
-/// orchestrator's retired-dialer gate raises the head via
-/// `HOPNET_UPGRADE_COMPAT_HEAD_OVERRIDE` (the prefix rides the
-/// orchestrator's existing container-env forwarding). ACCEPT/ADVERTISE
-/// ONLY: compat DISPATCH above the compiled head is undefined —
-/// generation modules exist for `[0, COMPAT_HEAD]` — so this must never
-/// be set on a node expected to complete compat RPCs.
+/// Test-mode head seam (RFC-025 S6): `HOPNET_UPGRADE_COMPAT_HEAD_OVERRIDE`
+/// raises the head of a test node, to rehearse a mint before its modules
+/// exist (the prefix rides the orchestrator's existing container-env
+/// forwarding). ACCEPT/ADVERTISE ONLY: compat DISPATCH above the compiled
+/// head is undefined — generation modules exist for the compiled window
+/// only — so this must never be set on a node expected to complete compat
+/// RPCs.
 #[cfg(feature = "iroh")]
 pub fn effective_compat_head() -> u32 {
     if hopnet_common::version::test_mode() {

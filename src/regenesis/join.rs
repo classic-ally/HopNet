@@ -95,11 +95,10 @@ impl JoinTransport for CommsTransport {
         timeout: Duration,
     ) -> BoxFuture<'_, Result<RegenesisNetResponse, String>> {
         Box::pin(async move {
-            // Plain rpc is enough while generations 0 and 1 are
-            // byte-identical for this scope (the compat_g0 equality
+            // Plain rpc is enough while generations 1 and 2 are
+            // byte-identical for this scope (the compat_g2 equality
             // goldens); the first divergent mint moves this to
-            // rpc_negotiated and decodes per generation, like
-            // status_probe.
+            // rpc_negotiated and decodes per generation.
             let reply = self
                 .comms
                 .rpc(&peer, "regenesis", encode_payload(&req), timeout)

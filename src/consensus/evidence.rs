@@ -69,9 +69,8 @@ pub struct PongStamp {
     pub at: Instant,
     pub epoch: u64,
     pub version_code: u32,
-    /// The served compat window (floor, head); None ⇔ a generation-0
-    /// peer answered (pre-enforcement binaries have no window fields).
-    pub window: Option<(u32, u32)>,
+    /// The served compat window (floor, head).
+    pub window: (u32, u32),
 }
 
 /// Copy-out view — snapshots never alias the live map.
@@ -388,7 +387,6 @@ pub fn repair_grace_peers(
 pub fn version_banner_rows(
     snap: &[(i32, PeerEvidenceView)],
     local_version: u32,
-    compat_floor: u32,
     compat_head: u32,
     now: Instant,
 ) -> (
@@ -404,30 +402,19 @@ pub fn version_banner_rows(
         if view.last_contact > stamp.at {
             continue;
         }
-        match stamp.window {
-            Some((peer_floor, peer_head)) if compat_head < peer_floor => {
-                stranded.push(hopnet_common::views::StrandedPeer {
-                    node_id: *node_id,
-                    floor: peer_floor,
-                    head: peer_head,
-                });
-            }
-            None if compat_floor > 0 => {
-                stranded.push(hopnet_common::views::StrandedPeer {
-                    node_id: *node_id,
-                    floor: 0,
-                    head: 0,
-                });
-            }
-            _ => {
-                if stamp.version_code != local_version {
-                    skew.push(hopnet_common::views::VersionSkewPeer {
-                        node_id: *node_id,
-                        version: crate::version::format_code(stamp.version_code),
-                        pong_age_ms: now.saturating_duration_since(stamp.at).as_millis() as u64,
-                    });
-                }
-            }
+        let (peer_floor, peer_head) = stamp.window;
+        if compat_head < peer_floor {
+            stranded.push(hopnet_common::views::StrandedPeer {
+                node_id: *node_id,
+                floor: peer_floor,
+                head: peer_head,
+            });
+        } else if stamp.version_code != local_version {
+            skew.push(hopnet_common::views::VersionSkewPeer {
+                node_id: *node_id,
+                version: crate::version::format_code(stamp.version_code),
+                pong_age_ms: now.saturating_duration_since(stamp.at).as_millis() as u64,
+            });
         }
     }
     (skew, stranded)
@@ -518,9 +505,9 @@ pub fn live_estimate(
 // catch-up gate (last_known_height).
 // ============================================================================
 
-// The wire vocabulary is generation-1 frozen inventory (RFC-025); the
+// The wire vocabulary is generation-2 frozen inventory (RFC-025); the
 // scope below speaks the head types via these re-exports.
-pub use super::status_compat_g1::{StatusRequest, StatusResponse};
+pub use super::status_compat_g2::{StatusRequest, StatusResponse};
 
 /// Inbound status scope: mesh plane, inline on the net runtime — one
 /// watch borrow + one mutex write, no DB, no spawn.
@@ -609,54 +596,6 @@ impl hopnet_comms::RpcHandler for StatusScope {
     }
 }
 
-/// The generation-0 status adapter (RFC-025 §Evolution): a pure codec
-/// shim serving pre-enforcement dialers through the head handler.
-/// Request bytes pass through untouched — the G0 and G1 Pings are
-/// byte-identical (the equality golden in `status_compat_g0` is the
-/// license), which also preserves the undecodable-request semantics
-/// exactly. The head Pong is then narrowed to the G0 shape by dropping
-/// the window fields.
-pub struct StatusCompatG0 {
-    pub inner: std::sync::Arc<dyn hopnet_comms::RpcHandler>,
-}
-
-impl hopnet_comms::RpcHandler for StatusCompatG0 {
-    fn handle(
-        &self,
-        peer: hopnet_comms::PeerRef,
-        payload: Vec<u8>,
-    ) -> hopnet_comms::BoxFuture<'_, Vec<u8>> {
-        Box::pin(async move {
-            let head_response = self.inner.handle(peer, payload).await;
-            match bincode::serde::decode_from_slice::<StatusResponse, _>(
-                &head_response,
-                bincode::config::standard(),
-            ) {
-                Ok((
-                    StatusResponse::Pong {
-                        decided_height,
-                        epoch,
-                        version_code,
-                        ..
-                    },
-                    _,
-                )) => bincode::serde::encode_to_vec(
-                    &super::status_compat_g0::StatusResponse::Pong {
-                        decided_height,
-                        epoch,
-                        version_code,
-                    },
-                    bincode::config::standard(),
-                )
-                .unwrap_or_default(),
-                // The head handler always encodes a well-formed Pong;
-                // refuse to relay anything else to an old decoder.
-                Err(_) => Vec::new(),
-            }
-        })
-    }
-}
-
 /// Everything a Pong teaches the prober; classify_pong consumes every
 /// field.
 #[derive(Debug, PartialEq, Eq)]
@@ -664,18 +603,13 @@ pub struct PongInfo {
     pub decided_height: u64,
     pub epoch: u64,
     pub version_code: u32,
-    /// The peer's served compat window (floor, head); None when a
-    /// generation-0 peer answered (pre-enforcement binaries have none).
-    pub window: Option<(u32, u32)>,
+    /// The peer's served compat window (floor, head).
+    pub window: (u32, u32),
 }
 
 /// Fire one status probe; `timeout` = the policy grace g (one source of
 /// truth — the comms transport default is only the floor).
 ///
-/// The Pong is decoded under the generation the connection's negotiated
-/// ALPN commits both sides to (RFC-025: no dialer ever guesses what a
-/// peer speaks) — the G1/G0 Pings are byte-identical, so only the
-/// response side is generation-dependent.
 pub async fn status_probe(
     comms: &hopnet_comms::IrohComms,
     peer: &hopnet_comms::PeerRef,
@@ -692,46 +626,28 @@ pub async fn status_probe(
         bincode::config::standard(),
     )
     .map_err(|e| format!("encode: {e}"))?;
-    let (raw, generation) = comms
-        .rpc_negotiated(peer, "status", payload, timeout)
+    // Plain rpc is enough while generations 1 and 2 are byte-identical for
+    // this scope (the equality goldens in `status_compat_g2`); a divergent
+    // mint moves this to rpc_negotiated and decodes per generation.
+    let raw = comms
+        .rpc(peer, "status", payload, timeout)
         .await
         .map_err(|e| format!("rpc: {e:?}"))?;
-    let info = if generation == 0 {
-        let (resp, _) = bincode::serde::decode_from_slice::<
-            super::status_compat_g0::StatusResponse,
-            _,
-        >(&raw, bincode::config::standard())
-        .map_err(|e| format!("decode (g0): {e}"))?;
-        let super::status_compat_g0::StatusResponse::Pong {
-            decided_height,
-            epoch,
-            version_code,
-        } = resp;
-        PongInfo {
-            decided_height,
-            epoch,
-            version_code,
-            window: None,
-        }
-    } else {
-        let (resp, _) = bincode::serde::decode_from_slice::<StatusResponse, _>(
-            &raw,
-            bincode::config::standard(),
-        )
-        .map_err(|e| format!("decode: {e}"))?;
-        let StatusResponse::Pong {
-            decided_height,
-            epoch,
-            version_code,
-            floor,
-            head,
-        } = resp;
-        PongInfo {
-            decided_height,
-            epoch,
-            version_code,
-            window: Some((floor, head)),
-        }
+    let (resp, _) =
+        bincode::serde::decode_from_slice::<StatusResponse, _>(&raw, bincode::config::standard())
+            .map_err(|e| format!("decode: {e}"))?;
+    let StatusResponse::Pong {
+        decided_height,
+        epoch,
+        version_code,
+        floor,
+        head,
+    } = resp;
+    let info = PongInfo {
+        decided_height,
+        epoch,
+        version_code,
+        window: (floor, head),
     };
     if info.epoch != my_epoch {
         tracing::warn!(
@@ -771,13 +687,12 @@ pub(crate) enum PongAction {
 }
 
 /// The prober's own identity, passed in so classification stays pure.
-/// `compat_floor`/`compat_head` come from `hopnet_comms::alpn` at the
+/// `compat_head` comes from `hopnet_comms::alpn` at the
 /// call site.
 pub(crate) struct SelfView {
     pub epoch: u64,
     pub decided: u64,
     pub version_code: u32,
-    pub compat_floor: u32,
     pub compat_head: u32,
 }
 
@@ -798,17 +713,10 @@ pub(crate) fn classify_pong(me: &SelfView, pong: &PongInfo) -> PongAction {
     if pong.epoch > me.epoch {
         return PongAction::EpochJoin;
     }
-    // Stranded: the peer's window excludes every generation we speak. A
-    // gen-0 peer (no window on the wire) speaks exactly {0}, which
-    // strands us only once our own floor has moved past 0.
-    match pong.window {
-        Some((peer_floor, _)) if me.compat_head < peer_floor => {
-            return PongAction::Stranded { peer_floor };
-        }
-        None if me.compat_floor > 0 => {
-            return PongAction::Stranded { peer_floor: 0 };
-        }
-        _ => {}
+    // Stranded: the peer's window excludes every generation we speak.
+    let (peer_floor, _) = pong.window;
+    if me.compat_head < peer_floor {
+        return PongAction::Stranded { peer_floor };
     }
     if pong.epoch == me.epoch && pong.version_code != me.version_code {
         return PongAction::VersionSkew {
@@ -1037,12 +945,11 @@ pub fn spawn_probe_scheduler(app_state: crate::AppState) {
                 let probe_state = app_state.clone();
                 tokio::spawn(async move {
                     if let Ok(pong) = status_probe(&comms, &peer, decided, my_epoch, g).await {
-                        let (compat_floor, compat_head) = local_window();
+                        let (_, compat_head) = local_window();
                         let me = SelfView {
                             epoch: my_epoch,
                             decided,
                             version_code: crate::version::effective_running_code(),
-                            compat_floor,
                             compat_head,
                         };
                         let h = pong.decided_height;
@@ -1332,7 +1239,7 @@ pub async fn get_evidence(State(app_state): State<crate::AppState>) -> impl Into
                 "bright_span_ms": span.as_millis() as u64,
                 "last_known_height": view.and_then(|v| v.last_known_height),
                 "pong": view.and_then(|v| v.last_pong).map(|stamp| {
-                    let (floor, head) = stamp.window.unzip();
+                    let (floor, head) = stamp.window;
                     // Locked contact newer than the stamp proves the
                     // peer's version by ALPN construction — the stale
                     // claim is superseded (version_banner_rows' rule).
@@ -1345,10 +1252,7 @@ pub async fn get_evidence(State(app_state): State<crate::AppState>) -> impl Into
                         "head": head,
                         "skew": stamp.version_code != local_version && !superseded,
                         "stranded": !superseded
-                            && match stamp.window {
-                                Some((peer_floor, _)) => local_window().1 < peer_floor,
-                                None => local_window().0 > 0,
-                            },
+                            && local_window().1 < floor,
                     })
                 }),
             })
@@ -1573,7 +1477,6 @@ mod tests {
             epoch,
             decided,
             version_code: 20260806,
-            compat_floor: 0,
             compat_head: 1,
         }
     }
@@ -1583,7 +1486,7 @@ mod tests {
             decided_height,
             epoch,
             version_code: 20260806,
-            window: Some((0, 1)),
+            window: (0, 1),
         }
     }
 
@@ -1604,26 +1507,26 @@ mod tests {
             at: fresh,
             epoch: 1,
             version_code: 20260806,
-            window: Some((0, 1)),
+            window: (0, 1),
         });
         let mut skewed = view(fresh);
         skewed.last_pong = Some(PongStamp {
             at: fresh,
             epoch: 1,
             version_code: 20270101,
-            window: Some((0, 1)),
+            window: (0, 1),
         });
         let mut stranded = view(fresh);
         stranded.last_pong = Some(PongStamp {
             at: fresh,
             epoch: 1,
             version_code: 20270101,
-            window: Some((2, 3)),
+            window: (2, 3),
         });
         let silent = view(fresh);
         let snap = vec![(1, matched), (2, skewed), (3, stranded), (4, silent)];
 
-        let (skew, stranded_rows) = version_banner_rows(&snap, 20260806, 0, 1, now);
+        let (skew, stranded_rows) = version_banner_rows(&snap, 20260806, 1, now);
         assert_eq!(skew.len(), 1);
         assert_eq!(skew[0].node_id, 2);
         assert_eq!(skew[0].version, "2027.1.1");
@@ -1648,13 +1551,13 @@ mod tests {
             at: stamp_at,
             epoch: 1,
             version_code: 20270101,
-            window: Some((0, 1)),
+            window: (0, 1),
         };
         let disjoint = PongStamp {
             at: stamp_at,
             epoch: 1,
             version_code: 20270101,
-            window: Some((2, 3)),
+            window: (2, 3),
         };
 
         // Contact AFTER the stamp: both rows vanish.
@@ -1663,7 +1566,7 @@ mod tests {
         let mut recovered_stranded = view(now - Duration::from_secs(2));
         recovered_stranded.last_pong = Some(disjoint);
         let snap = vec![(1, recovered_skew), (2, recovered_stranded)];
-        let (skew, stranded_rows) = version_banner_rows(&snap, 20260806, 0, 1, now);
+        let (skew, stranded_rows) = version_banner_rows(&snap, 20260806, 1, now);
         assert!(skew.is_empty());
         assert!(stranded_rows.is_empty());
 
@@ -1671,7 +1574,7 @@ mod tests {
         let mut still_skewed = view(now - Duration::from_secs(120));
         still_skewed.last_pong = Some(mismatched);
         let snap = vec![(1, still_skewed)];
-        let (skew, _) = version_banner_rows(&snap, 20260806, 0, 1, now);
+        let (skew, _) = version_banner_rows(&snap, 20260806, 1, now);
         assert_eq!(skew.len(), 1);
     }
 
@@ -1760,37 +1663,24 @@ mod tests {
     // Impact: the fresh-join remedy state (RFC-025) — a peer serving no
     // generation we speak means self-staging is structurally over.
     // Should: classify a disjoint window as Stranded naming the peer's
-    // floor; treat a gen-0 peer (no window) as stranded only once our
-    // own floor has moved past 0.
+    // floor.
     // Should not: strand on overlapping windows, and EpochJoin outranks.
     #[test]
     fn classify_pong_names_stranded_when_windows_disjoint() {
         // Peer window [2,3], our head 1: disjoint.
         let mut ahead = pong(1, 10);
-        ahead.window = Some((2, 3));
+        ahead.window = (2, 3);
         assert_eq!(
             classify_pong(&me(1, 10), &ahead),
             PongAction::Stranded { peer_floor: 2 }
         );
         // Overlap ([1,2] vs our [0,1]) is fine.
         let mut overlap = pong(1, 10);
-        overlap.window = Some((1, 2));
+        overlap.window = (1, 2);
         assert_eq!(classify_pong(&me(1, 10), &overlap), PongAction::Nothing);
-        // Gen-0 peer vs our floor 0: intersects at {0}.
-        let mut legacy = pong(1, 10);
-        legacy.window = None;
-        assert_eq!(classify_pong(&me(1, 10), &legacy), PongAction::Nothing);
-        // Gen-0 peer once our floor moved past 0: stranded.
-        let mut me_advanced = me(1, 10);
-        me_advanced.compat_floor = 1;
-        me_advanced.compat_head = 2;
-        assert_eq!(
-            classify_pong(&me_advanced, &legacy),
-            PongAction::Stranded { peer_floor: 0 }
-        );
         // EpochJoin outranks Stranded.
         let mut boundary = pong(2, 10);
-        boundary.window = Some((5, 6));
+        boundary.window = (5, 6);
         assert_eq!(classify_pong(&me(1, 10), &boundary), PongAction::EpochJoin);
     }
 
@@ -1822,7 +1712,7 @@ mod tests {
         assert_eq!(v.last_known_height, Some(42));
         let stamp = v.last_pong.unwrap();
         assert_eq!(stamp.version_code, 20270101);
-        assert_eq!(stamp.window, Some((0, 1)));
+        assert_eq!(stamp.window, (0, 1));
 
         // Matched: full liveness.
         let later = now + Duration::from_secs(1);

@@ -30,17 +30,16 @@ generation = canonical-decimal-u32, >= 1  ; generation 0 has no string
   strict — uppercase hex, non-canonical decimals, or trailing bytes make
   the string foreign.
 - **Generation 0 IS the legacy literal** `hopnet/1.0`, carrying no
-  magic: pre-enforcement dialers know none. Consequence (deliberate,
-  cutover-scoped): cross-mesh accident protection does not cover
-  legacy-compatible compat dials until the first real mint retires
-  generation 0.
+  magic: pre-enforcement dialers know none. It is retired since head 2, so
+  every served family carries the magic and cross-mesh accident protection
+  covers both.
 
 Worked examples for magic `9f 3a 01 cc`, code 20260806:
 
 ```
 hopnet/9f3a01cc/v/20260806    locked
-hopnet/9f3a01cc/compat/1      compat generation 1
-hopnet/1.0                    compat generation 0 (legacy)
+hopnet/9f3a01cc/compat/2      compat generation 2
+hopnet/1.0                    compat generation 0 (legacy, retired)
 ```
 
 ## Accept tiers and offer rules
@@ -103,12 +102,12 @@ against the latest release tag; retirement deletes a module whole under
 a `RETIRES: compat_g<N>` commit trailer. Adapters live beside handlers
 in unfrozen files.
 
-### Generation 1 (head)
+### Generation 2 (head)
 
 | scope | types | module | goldens |
 |-------|-------|--------|---------|
-| status | `StatusRequest::Ping{decided_height, epoch, version_code}`, `StatusResponse::Pong{decided_height, epoch, version_code, floor, head}` | `src/consensus/status_compat_g1.rs` | in-module byte arrays |
-| regenesis | `RegenesisNetRequest` (EpochInfo, LineageFetch, SnapshotInfo, SnapshotChunk), `RegenesisNetResponse` (EpochInfo, Lineage, SnapshotInfo, SnapshotChunk, NotAvailable, Error) + `LINEAGE_FETCH_MAX`, `SNAPSHOT_CHUNK_MAX` | `src/regenesis/compat_g1.rs` | in-module byte arrays + the LineageRecord closure hex |
+| status | `StatusRequest::Ping{decided_height, epoch, version_code}`, `StatusResponse::Pong{decided_height, epoch, version_code, floor, head}` | `src/consensus/status_compat_g2.rs` | in-module byte arrays |
+| regenesis | `RegenesisNetRequest` (EpochInfo, LineageFetch, SnapshotInfo, SnapshotChunk), `RegenesisNetResponse` (EpochInfo, Lineage, SnapshotInfo, SnapshotChunk, NotAvailable, Error) + `LINEAGE_FETCH_MAX`, `SNAPSHOT_CHUNK_MAX` | `src/regenesis/compat_g2.rs` | in-module byte arrays + the LineageRecord closure hex |
 
 Reached-into encodings (what the OLD binary parses — RFC-025 §Scope
 Classes): `Lineage.records` blobs are on-disk `LineageRecord` bytes
@@ -119,18 +118,12 @@ behavior underneath — all transitively pinned by the closure golden in
 `compat_g1.rs`. The snapshot artifact does NOT freeze (append + hash
 only; format is RFC-020's `ARTIFACT_VERSION`).
 
-### Generation 0 (pre-enforcement, in-window until the first mint)
+### Generation 1 (previous)
 
-Identical to generation 1 minus the Pong's `(floor, head)` window
-fields. Status is served by the `StatusCompatG0` adapter (request bytes
-pass through — the G0/G1 Pings are byte-identical — and the Pong drops
-the window fields); regenesis is served by the head handler directly
-(generations byte-identical; the equality goldens in
-`src/regenesis/compat_g0.rs` are the license). Frozen shapes:
-`src/consensus/status_compat_g0.rs`, `src/regenesis/compat_g0.rs`.
-Pre-enforcement (magic-None) nodes serve generation-0 vocabulary on
-compat scopes — the negotiated ALPN is the codec authority on every
-pairing.
+Verbs byte-identical to generation 2 in both scopes, so the head handlers
+serve it (the equality tests in the generation-2 modules are the license).
+Frozen shapes: `src/consensus/status_compat_g1.rs`,
+`src/regenesis/compat_g1.rs`.
 
 ## Reject error-code registry
 
@@ -167,11 +160,3 @@ at the consensus sync driver and the transaction-forward path;
 floor) and is logged at error level directly. Gossip broadcast has no
 per-peer error channel by design; the ~1s status prober is the idle
 backstop that names any mismatched peer within one probe cadence.
-
-## Generation 0 service (cutover)
-
-While `COMPAT_HEAD == 1`, generation 0 is in-window: the legacy ALPN is
-served for compat-class scopes with legacy envelope semantics unchanged,
-so pre-enforcement stragglers stage across the enforcement boundary.
-The first mint (head 2) retires it through the ordinary window slide;
-legacy dialers then receive COMPAT_RETIRED.

@@ -75,17 +75,14 @@ pub fn build_registry(app_state: &AppState) -> ScopeRegistry {
     // default: each admission has a named cross-version consumer. status:
     // diagnosing any mismatched peer (the Pong is the policy readout);
     // regenesis: RFC-019 S7 stragglers staging on the old binary. The
-    // class-pin test below is the table's enforcement. Generation 0 is
+    // class-pin test below is the table's enforcement. Generation 1 is
     // served by the same handler as the head while the vocabularies are
-    // byte-identical (the compat_g0 equality goldens are the license).
+    // byte-identical (the generation-2 equality tests are the license).
     let status: Arc<dyn hopnet_comms::RpcHandler> =
         Arc::new(crate::consensus::evidence::StatusScope {
             app_state: app_state.clone(),
         });
-    let status_g0 = Arc::new(crate::consensus::evidence::StatusCompatG0 {
-        inner: status.clone(),
-    });
-    scopes.rpc_compat("status", status, status_g0);
+    scopes.rpc_compat("status", status.clone(), status);
     let regenesis: Arc<dyn hopnet_comms::RpcHandler> =
         Arc::new(crate::regenesis::rpc::RegenesisScope {
             app_state: app_state.clone(),
@@ -566,14 +563,18 @@ mod tests {
     // a COMPAT_HEAD bump without new head modules ships a mislabeled
     // vocabulary.
     // Should: pin every frozen module's GENERATION const to the served
-    // window's head.
+    // window: the head modules to its head, the previous ones to its floor.
     #[test]
     fn frozen_module_labels_match_the_served_window() {
         use hopnet_comms::alpn::{COMPAT_HEAD, compat_floor};
-        assert_eq!(crate::consensus::status_compat_g1::GENERATION, COMPAT_HEAD);
-        assert_eq!(crate::regenesis::compat_g1::GENERATION, COMPAT_HEAD);
+        assert_eq!(crate::consensus::status_compat_g2::GENERATION, COMPAT_HEAD);
+        assert_eq!(crate::regenesis::compat_g2::GENERATION, COMPAT_HEAD);
         assert_eq!(
-            crate::consensus::status_compat_g0::GENERATION,
+            crate::consensus::status_compat_g1::GENERATION,
+            compat_floor(COMPAT_HEAD)
+        );
+        assert_eq!(
+            crate::regenesis::compat_g1::GENERATION,
             compat_floor(COMPAT_HEAD)
         );
     }
@@ -622,7 +623,6 @@ mod tests {
             app_state: app_state(),
         });
         assert!(status.dedup());
-        assert!(crate::consensus::evidence::StatusCompatG0 { inner: status }.dedup());
     }
 
     #[test]

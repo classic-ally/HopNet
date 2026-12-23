@@ -112,12 +112,11 @@ pub(crate) fn defuse_alpn_rejection(app_state: &crate::AppState, peer: hopnet_co
                     .get()
                     .map(|e| *e.decided.borrow())
                     .unwrap_or(0);
-                let (compat_floor, compat_head) = crate::consensus::evidence::local_window();
+                let (_, compat_head) = crate::consensus::evidence::local_window();
                 let me = SelfView {
                     epoch: my_epoch,
                     decided,
                     version_code: my_version,
-                    compat_floor,
                     compat_head,
                 };
                 match status_probe(&app_state.comms, &peer, decided, my_epoch, policy.grace).await {
@@ -180,7 +179,7 @@ mod tests {
             at,
             epoch: 1,
             version_code,
-            window: Some((0, 1)),
+            window: (0, 1),
         }
     }
 

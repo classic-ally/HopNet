@@ -360,16 +360,13 @@ impl TestScenario for MixedVersionMesh {
 /// gates): a generation below the served window is TLS-accepted solely to
 /// receive the structured `COMPAT_RETIRED` close naming the floor.
 ///
-/// Two constructions make the tier reachable at all:
-/// - the compiled head is 1 (floor 0, empty retired set), so the TARGET
-///   runs with `HOPNET_UPGRADE_COMPAT_HEAD_OVERRIDE=2` — window [1,2],
-///   generation 0 (the legacy literal) retired;
-/// - the accept hook names unknown dialers `REJECT_UNKNOWN_NODE` BEFORE
-///   the tier check, so the target is a FRESH, code-adopted,
-///   never-registered container: pre-`setup_complete` the directory
-///   answers is_known unconditionally, exposing the tier to a raw
-///   dialer. (Against a registered mesh, a stranger still gets code 1 —
-///   `iroh-reject-unknown` pins that.)
+/// The tier needs one construction to be reachable: the accept hook names
+/// unknown dialers `REJECT_UNKNOWN_NODE` BEFORE the tier check, so the
+/// target is a FRESH, code-adopted, never-registered container:
+/// pre-`setup_complete` the directory answers is_known unconditionally,
+/// exposing the tier to a raw dialer. (Against a registered mesh, a
+/// stranger still gets code 1 — `iroh-reject-unknown` pins that.) The
+/// dialer offers generation 0 (the legacy literal), retired since head 2.
 ///
 /// The raw dialer runs on the HOST and reaches the target through the
 /// mesh relay's host-mapped port (rootless podman has no host->container
@@ -396,14 +393,11 @@ impl TestScenario for RetiredDialer {
 
         println!("\nRunning retired-dialer checks:");
 
-        // 1. The target: a fresh container whose head is raised to 2.
-        // Set-around-create only — a leaked override would poison every
-        // later mesh in this process.
+        // 1. The target: a fresh container.
         let target_id: u32 = nodes.len() as u32;
         let container_name = crate::naming::container_name(mesh_id, target_id);
         let network_name = crate::naming::network_name(mesh_id);
-        unsafe { std::env::set_var("HOPNET_UPGRADE_COMPAT_HEAD_OVERRIDE", "2") };
-        let created = crate::create_hopnet_container(
+        crate::create_hopnet_container(
             &docker,
             mesh_id,
             target_id,
@@ -411,13 +405,11 @@ impl TestScenario for RetiredDialer {
             &network_name,
             runtime,
         )
-        .await;
-        unsafe { std::env::remove_var("HOPNET_UPGRADE_COMPAT_HEAD_OVERRIDE") };
-        created?;
+        .await?;
         tokio::time::sleep(Duration::from_secs(3)).await;
 
         // 2. The real mesh code: the target adopts OUR magic and starts
-        // serving its (raised) families; setup_complete stays false — the
+        // serving its families; setup_complete stays false — the
         // code flips nothing, only JoinInfo install does.
         let mesh_code = crate::get_mesh_code(&docker, mesh_id, runtime)
             .await?

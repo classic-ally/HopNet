@@ -31,9 +31,9 @@ use crate::tests::files::{
 };
 use crate::tests::multi_user::fetch_state_snapshots;
 use crate::tests::regenesis::{
-    ENFORCEMENT_OLD_RELEASE, attest_and_freeze, coherence, decided_height,
-    enforcement_crossing_target, get_json, ordinal_map, post_json, reauth_node,
-    recreate_node_with_env, regenesis_status, wait_for_convergence, wait_sealed_everywhere,
+    ENFORCEMENT_OLD_RELEASE, attest_and_freeze, coherence, decided_height, get_json, ordinal_map,
+    post_json, reauth_node, recreate_node_with_env, regenesis_status, wait_for_convergence,
+    wait_sealed_everywhere,
 };
 use crate::tests::{Check, NodeInfo, TestResult, TestScenario, print_and_add_check};
 
@@ -86,7 +86,7 @@ impl TestScenario for LifecycleCutoverDrain {
         let docker = crate::sys::connect()?;
         let blobs = flag(flags, "blobs", 60);
         let deletes = flag(flags, "delete", 5).min(blobs);
-        let target = enforcement_crossing_target();
+        let target = env!("CARGO_PKG_VERSION");
         let crossed_env: &[(&str, &str)] = &[("HOPNET_UPGRADE_VERSION_OVERRIDE", target)];
         let new_image = format!("hopnet:{}", crate::naming::checkout_hash());
 

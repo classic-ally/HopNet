@@ -51,9 +51,9 @@ pub async fn post_nodes(
     //    the joiner adopted OUR mesh code at OUR exact release. A
     //    wrong-code or code-less node fails HERE with 504 — the RFC's
     //    visible timeout — before any node row is committed (a compat
-    //    ping would fall through to the magic-less legacy string while
-    //    generation 0 is in-window and let a zombie registration
-    //    through).
+    //    ping proves the mesh but not the release: a node one release
+    //    behind still answers it, and would become a zombie
+    //    registration).
     ///////////////
     let peer_pubkey = payload.pubkey.0.to_bytes();
     let ping_peer = hopnet_comms::PeerRef {
