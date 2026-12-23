@@ -138,95 +138,64 @@ pub(crate) async fn find_container_id(
     Err(last.unwrap_or_else(|| anyhow::anyhow!("container lookup kept failing")))
 }
 
-/// Wait until the node's container has EXITED and return its code — the
-/// restart request's observable half (RFC-019 S6: exit 75 asks the
-/// service manager for a fresh boot; the orchestrator IS the service
-/// manager here). None = still running at the deadline.
+/// A mark to pass to [`wait_for_exit_code`]: take it BEFORE the action
+/// that makes a node exit, so an exit landing before the wait begins is
+/// still seen. A second early, since the runtime's `since` is in whole
+/// seconds; each wait filters by its own container, so an earlier exit of
+/// another node can't be mistaken for this one.
+pub fn event_mark() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(1).to_string()
+}
+
+/// The exit code of the node's next exit since `since` — the restart
+/// request's observable half (RFC-019 S6: exit 75 asks the service manager
+/// for a fresh boot). Since RFC-029 S7 the runtime IS that service manager:
+/// containers run under an `unless-stopped` restart policy, so the
+/// container is already starting again when this returns; callers only
+/// wait for it to be ready. Read from the runtime's `die` event, because
+/// inspect reports the NEW run's state (exit 0, running) by the time a poll
+/// looks. None = no exit within `timeout`.
 pub async fn wait_for_exit_code(
     docker: &Docker,
     mesh_id: u32,
     node_id: u32,
+    since: &str,
     timeout: Duration,
 ) -> Result<Option<i64>> {
+    use tokio_stream::StreamExt;
     let id = find_container_id(docker, mesh_id, node_id).await?;
-    let start = Instant::now();
-    let mut last_err: Option<String> = None;
-    loop {
-        // Typed inspect first. Its errors are tolerated INSIDE the deadline
-        // because podman reports a transient "stopping" state bollard's
-        // enums do not know — exactly while the process is exiting, i.e.
-        // exactly when this waits.
-        match docker
-            .inspect_container(
-                &id,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
-            .await
-        {
-            Ok(info) => {
-                if let Some(state) = info.state
-                    && state.status == Some(bollard::models::ContainerStateStatusEnum::EXITED)
-                {
-                    return Ok(Some(state.exit_code.unwrap_or(-1)));
-                }
+    let filters = std::collections::HashMap::from([
+        ("container".to_string(), vec![id.clone()]),
+        ("type".to_string(), vec!["container".to_string()]),
+    ]);
+    let mut events = docker.events(Some(bollard::query_parameters::EventsOptions {
+        since: Some(since.to_string()),
+        until: None,
+        filters: Some(filters),
+    }));
+    let died = tokio::time::timeout(timeout, async {
+        while let Some(event) = events.next().await {
+            let event = event?;
+            if event.action.as_deref() != Some("die") {
+                continue;
             }
-            Err(e) => last_err = Some(e.to_string()),
+            let code = event
+                .actor
+                .and_then(|a| a.attributes)
+                .and_then(|a| a.get("exitCode").and_then(|c| c.parse::<i64>().ok()));
+            return Ok::<_, anyhow::Error>(Some(code.unwrap_or(-1)));
         }
-
-        // Fallback that does not go through bollard's typed models at all.
-        // A whole `inspect_container` response fails to deserialize if ANY
-        // field carries a value the stubs reject, so a container can sit in
-        // `exited` for the entire window while the typed path keeps
-        // erroring — which is how a node that restarted correctly within
-        // seconds was reported as "did not restart" after 180s of silence.
-        if let Some(code) = raw_exit_code(&id).await {
-            return Ok(Some(code));
-        }
-
-        if start.elapsed() > timeout {
-            // Never return a bare None again: if the typed path was
-            // erroring, say so, or the next reader re-debugs this from
-            // scratch.
-            if let Some(e) = last_err {
-                anyhow::bail!(
-                    "mesh {mesh_id} node {node_id} never observed as exited within {timeout:?}; \
-                     the last container inspect FAILED: {e}"
-                );
-            }
-            return Ok(None); // genuinely still running
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        anyhow::bail!("the runtime's event stream for mesh {mesh_id} node {node_id} ended")
+    })
+    .await;
+    match died {
+        Ok(result) => result,
+        Err(_) => Ok(None),
     }
-}
-
-/// Exit code straight from the container runtime's own formatter, bypassing
-/// bollard's models. None when the container has not exited (or the runtime
-/// CLI is unavailable, in which case the typed path above is authoritative).
-async fn raw_exit_code(id: &str) -> Option<i64> {
-    for runtime in ["podman", "docker"] {
-        let out = tokio::process::Command::new(runtime)
-            .args([
-                "inspect",
-                "--format",
-                "{{.State.Status}} {{.State.ExitCode}}",
-                id,
-            ])
-            .output()
-            .await;
-        let Ok(out) = out else { continue };
-        if !out.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_whitespace();
-        if parts.next() == Some("exited")
-            && let Some(code) = parts.next().and_then(|c| c.parse::<i64>().ok())
-        {
-            return Some(code);
-        }
-        return None; // reachable runtime, container simply not exited yet
-    }
-    None
 }
 
 fn is_running(state: &Option<bollard::models::ContainerState>) -> bool {
@@ -535,6 +504,7 @@ impl TestScenario for RegenesisRestart {
         //    window — the derivation only runs at the tail of the seal
         //    work, so 75 implies sealed).
         let tip_at_freeze = decided_height(&nodes[0]).await.unwrap_or(0);
+        let since = event_mark();
         let (status, body) = post_json(
             &nodes[0],
             "/api/consensus/regenesis/start",
@@ -545,8 +515,14 @@ impl TestScenario for RegenesisRestart {
         let mut exit_codes = Vec::new();
         for node in nodes {
             exit_codes.push(
-                wait_for_exit_code(&docker, mesh_id, node.node_id, Duration::from_secs(300))
-                    .await?,
+                wait_for_exit_code(
+                    &docker,
+                    mesh_id,
+                    node.node_id,
+                    &since,
+                    Duration::from_secs(300),
+                )
+                .await?,
             );
         }
         let all_exited_75 = exit_codes.iter().all(|c| *c == Some(75));
@@ -563,13 +539,13 @@ impl TestScenario for RegenesisRestart {
             return Ok(result);
         }
 
-        // 7. The service manager's half: start the containers against
-        //    their surviving volumes; the boot transition crosses the
-        //    boundary on the way up. The terminal height H is what every
-        //    node resumes at (nothing new decides until we write).
+        // 7. The service manager's half, done by the runtime's restart
+        //    policy: each container starts again against its surviving
+        //    volume, and the boot transition crosses the boundary on the
+        //    way up. The terminal height H is what every node resumes at
+        //    (nothing new decides until we write).
         let mut fresh_nodes = Vec::new();
         for node in nodes {
-            start_node(&docker, mesh_id, node.node_id).await?;
             fresh_nodes.push(reauth_node(&docker, mesh_id, node).await?);
         }
         let mut resumed_heights = Vec::new();
@@ -1512,6 +1488,7 @@ impl TestScenario for RegenesisNixActivation {
         //    comes from the test-gated override, same as the awaiting
         //    scenario — attestation-from-report has its own unit tests).
         let tip_at_freeze = decided_height(&nodes[0]).await.unwrap_or(0);
+        let since = event_mark();
         if attest_and_freeze(&mut result, nodes, Some(TARGET))
             .await?
             .is_none()
@@ -1526,8 +1503,14 @@ impl TestScenario for RegenesisNixActivation {
         let mut exit_codes = Vec::new();
         for node in nodes {
             exit_codes.push(
-                wait_for_exit_code(&docker, mesh_id, node.node_id, Duration::from_secs(300))
-                    .await?,
+                wait_for_exit_code(
+                    &docker,
+                    mesh_id,
+                    node.node_id,
+                    &since,
+                    Duration::from_secs(300),
+                )
+                .await?,
             );
         }
         let all_exited_75 = exit_codes.iter().all(|c| *c == Some(75));
@@ -1707,13 +1690,21 @@ async fn cross_boundary(
     participants: &[NodeInfo],
     expect_epoch: &str,
 ) -> Result<Option<(u64, Vec<NodeInfo>)>> {
+    let since = event_mark();
     let Some(_running) = attest_and_freeze(result, participants, None).await? else {
         return Ok(None);
     };
     let mut exit_codes = Vec::new();
     for node in participants {
         exit_codes.push(
-            wait_for_exit_code(docker, mesh_id, node.node_id, Duration::from_secs(300)).await?,
+            wait_for_exit_code(
+                docker,
+                mesh_id,
+                node.node_id,
+                &since,
+                Duration::from_secs(300),
+            )
+            .await?,
         );
     }
     let all_exited = exit_codes.iter().all(|c| *c == Some(75));
@@ -1729,9 +1720,9 @@ async fn cross_boundary(
         return Ok(None);
     }
 
+    // The restart policy brings each container back; wait for it.
     let mut fresh = Vec::new();
     for node in participants {
-        start_node(docker, mesh_id, node.node_id).await?;
         fresh.push(reauth_node(docker, mesh_id, node).await?);
     }
     let h = decided_height(&fresh[0]).await.unwrap_or(0);
@@ -1829,11 +1820,13 @@ impl TestScenario for StragglerRejoin {
         // epoch to it: it must notice, fetch, verify, stage, and ask for
         // its own restart. The exit code is that request's observable
         // half — no HTTP poking required.
+        let since = event_mark();
         start_node(&docker, mesh_id, straggler.node_id).await?;
         let code = wait_for_exit_code(
             &docker,
             mesh_id,
             straggler.node_id,
+            &since,
             Duration::from_secs(300),
         )
         .await?;
@@ -1849,8 +1842,8 @@ impl TestScenario for StragglerRejoin {
             return Ok(result);
         }
 
-        // Its boot path rebuilds it from the staged, verified inputs.
-        start_node(&docker, mesh_id, straggler.node_id).await?;
+        // Its boot path (the restart policy's restart) rebuilds it from
+        // the staged, verified inputs.
         let rejoined = reauth_node(&docker, mesh_id, &straggler).await?;
         let crossed = wait_for_epoch(&rejoined, "2", Duration::from_secs(120)).await?;
         let status = regenesis_status(&rejoined).await?;
@@ -2058,6 +2051,7 @@ impl TestScenario for ReleaseCrossing {
         //    previous release's unsealed epoch-1 database. It must notice
         //    the boundary, fetch the artifact the previous release sealed,
         //    stage it and ask for its restart...
+        let since = event_mark();
         recreate_node_with_env(
             &docker,
             mesh_id,
@@ -2070,6 +2064,7 @@ impl TestScenario for ReleaseCrossing {
             &docker,
             mesh_id,
             straggler.node_id,
+            &since,
             Duration::from_secs(300),
         )
         .await?;
@@ -2086,8 +2081,8 @@ impl TestScenario for ReleaseCrossing {
             return Ok(result);
         }
 
-        // ...then its boot builds epoch 2 from that artifact.
-        start_node(&docker, mesh_id, straggler.node_id).await?;
+        // ...then its boot (the restart policy's) builds epoch 2 from
+        // that artifact.
         let rejoined = reauth_node(&docker, mesh_id, &straggler).await?;
         let on_epoch2 = wait_for_epoch(&rejoined, "2", Duration::from_secs(180)).await?;
         let v = regenesis_status(&rejoined).await?;
@@ -2200,9 +2195,16 @@ impl TestScenario for DivergedNodeRebuild {
         );
 
         // The absent node returns, two epochs behind.
+        let since = event_mark();
         start_node(&docker, mesh_id, diverged.node_id).await?;
-        let code = wait_for_exit_code(&docker, mesh_id, diverged.node_id, Duration::from_secs(300))
-            .await?;
+        let code = wait_for_exit_code(
+            &docker,
+            mesh_id,
+            diverged.node_id,
+            &since,
+            Duration::from_secs(300),
+        )
+        .await?;
         print_and_add_check(
             &mut result,
             Check {
@@ -2215,7 +2217,7 @@ impl TestScenario for DivergedNodeRebuild {
             return Ok(result);
         }
 
-        start_node(&docker, mesh_id, diverged.node_id).await?;
+        // The restart policy's restart lands it on the rebuild.
         let rebuilt = reauth_node(&docker, mesh_id, &diverged).await?;
         let crossed = wait_for_epoch(&rebuilt, "3", Duration::from_secs(120)).await?;
         print_and_add_check(
@@ -2348,10 +2350,17 @@ impl TestScenario for RegenesisRollback {
         // Abandon it. The node writes its own marker and restarts; the
         // boot path discards the epoch-2 database and restores the
         // retained one.
+        let since = event_mark();
         let (status, body) = rollback(&node0).await?;
         anyhow::ensure!(status == 202, "rollback refused: {status} {body}");
-        let code =
-            wait_for_exit_code(&docker, mesh_id, node0.node_id, Duration::from_secs(180)).await?;
+        let code = wait_for_exit_code(
+            &docker,
+            mesh_id,
+            node0.node_id,
+            &since,
+            Duration::from_secs(180),
+        )
+        .await?;
         print_and_add_check(
             &mut result,
             Check {
@@ -2394,10 +2403,17 @@ impl TestScenario for RegenesisRollback {
         // mesh is going back to the version it was running.
         let mut fresh = vec![node0];
         for node in &nodes[1..] {
+            let since = event_mark();
             let (status, body) = rollback(node).await?;
             anyhow::ensure!(status == 202, "parked rollback refused: {status} {body}");
-            let code = wait_for_exit_code(&docker, mesh_id, node.node_id, Duration::from_secs(180))
-                .await?;
+            let code = wait_for_exit_code(
+                &docker,
+                mesh_id,
+                node.node_id,
+                &since,
+                Duration::from_secs(180),
+            )
+            .await?;
             anyhow::ensure!(code == Some(75), "parked node did not restart: {code:?}");
             recreate_node_with_env(&docker, mesh_id, node.node_id, None, &[]).await?;
             fresh.push(reauth_node(&docker, mesh_id, node).await?);
@@ -2474,6 +2490,7 @@ impl TestScenario for RegenesisRollback {
         // Negative half: recovery from a rollback is another regenesis,
         // FORWARD. Take the mesh across a same-version boundary, let it
         // decide past H, and the window is gone for good.
+        let since = event_mark();
         if attest_and_freeze(&mut result, &fresh, None)
             .await?
             .is_none()
@@ -2483,8 +2500,14 @@ impl TestScenario for RegenesisRollback {
         let mut exits = Vec::new();
         for node in &fresh {
             exits.push(
-                wait_for_exit_code(&docker, mesh_id, node.node_id, Duration::from_secs(300))
-                    .await?,
+                wait_for_exit_code(
+                    &docker,
+                    mesh_id,
+                    node.node_id,
+                    &since,
+                    Duration::from_secs(300),
+                )
+                .await?,
             );
         }
         anyhow::ensure!(

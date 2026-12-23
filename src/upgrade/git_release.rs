@@ -11,6 +11,11 @@ use hopnet_common::release_feed::{self, ForgejoRelease};
 
 use super::{AvailableVersion, ProviderError, ProviderReport, UpgradeProvider};
 
+/// Upper bound on a manifest or envelope download: both are a few hundred
+/// bytes, and signatures (hybrid post-quantum ones included) keep them
+/// far below this.
+const SMALL_ASSET_MAX: usize = 64 * 1024;
+
 pub struct GitReleaseProvider {
     releases_url: String,
     client: reqwest::Client,
@@ -167,6 +172,130 @@ impl GitReleaseProvider {
         let bytes = self.fetch_bytes(url).await?;
         String::from_utf8(bytes.to_vec())
             .map_err(|e| ProviderError::Permanent(format!("non-utf8 asset from {url}: {e}")))
+    }
+
+    /// A release's verified core manifest (RFC-029): `None` while the
+    /// release, the manifest, or its envelope isn't attached (nothing to
+    /// stage yet); a manifest that fails verification is `Permanent`.
+    pub async fn fetch_core(
+        &self,
+        version: &str,
+    ) -> Result<Option<release_feed::manifest::VerifiedCore>, ProviderError> {
+        let Some(release) = self.fetch_release_by_tag(&format!("v{version}")).await? else {
+            return Ok(None);
+        };
+        self.core_of(&release, version).await
+    }
+
+    /// [`Self::fetch_core`] for a release already in hand.
+    pub async fn core_of(
+        &self,
+        release: &ForgejoRelease,
+        version: &str,
+    ) -> Result<Option<release_feed::manifest::VerifiedCore>, ProviderError> {
+        let Some((manifest_url, envelope_url)) = release_feed::core_asset_urls(release, version)
+        else {
+            return Ok(None);
+        };
+        let manifest = self.fetch_small(&manifest_url).await?;
+        let envelope = self.fetch_small(&envelope_url).await?;
+        release_feed::manifest::verify_core(&manifest, &envelope, version, super::RELEASE_POLICY)
+            .map(Some)
+            .map_err(|e| ProviderError::Permanent(format!("core manifest of v{version}: {e}")))
+    }
+
+    /// An asset's envelope, verified against its core manifest under
+    /// this release's policy; a failure is `Permanent`.
+    pub async fn fetch_asset_envelope(
+        &self,
+        core: &release_feed::manifest::VerifiedCore,
+        url: &str,
+    ) -> Result<release_feed::manifest::VerifiedAsset, ProviderError> {
+        let envelope = self.fetch_small(url).await?;
+        release_feed::manifest::verify_asset_envelope(core, &envelope, super::RELEASE_POLICY)
+            .map_err(|e| ProviderError::Permanent(format!("{url}: {e}")))
+    }
+
+    /// Stream an asset into `dest`, checked as it arrives: the first byte
+    /// past the envelope's size stops the download (a hostile server can't
+    /// fill the disk), and the exact size and digest must match before
+    /// this returns. A mismatch is `Permanent`; the caller removes `dest`.
+    pub async fn download_checked(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        expected: &release_feed::manifest::VerifiedAsset,
+    ) -> Result<(), ProviderError> {
+        use tokio::io::AsyncWriteExt;
+        let mut response = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(30 * 60))
+            .send()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("request: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError::Transient(format!("{status} from {url}")));
+        }
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| ProviderError::Permanent(format!("create {}: {e}", dest.display())))?;
+        let mut check = release_feed::manifest::AssetCheck::new(expected);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("body: {e}")))?
+        {
+            check
+                .update(&chunk)
+                .map_err(|e| ProviderError::Permanent(format!("{url}: {e}")))?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ProviderError::Permanent(format!("write {}: {e}", dest.display())))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| ProviderError::Permanent(format!("write {}: {e}", dest.display())))?;
+        check.finish().map_err(|e| match e {
+            // A body that ends early is a dropped connection as often as a
+            // lie; the next tick downloads it again.
+            release_feed::manifest::ManifestError::AssetSizeMismatch { size, got }
+                if got < size =>
+            {
+                ProviderError::Transient(format!("{url}: {e}"))
+            }
+            e => ProviderError::Permanent(format!("{url}: {e}")),
+        })
+    }
+
+    /// A small asset (manifest, envelope), refused past [`SMALL_ASSET_MAX`]
+    /// so a hostile server can't stream an unbounded body into memory.
+    async fn fetch_small(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("request: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError::Transient(format!("{status} from {url}")));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ProviderError::Transient(format!("body: {e}")))?
+        {
+            if body.len() + chunk.len() > SMALL_ASSET_MAX {
+                return Err(ProviderError::Permanent(format!(
+                    "{url} exceeds {SMALL_ASSET_MAX} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     async fn fetch_bytes(&self, url: &str) -> Result<bytes::Bytes, ProviderError> {

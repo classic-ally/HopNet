@@ -832,7 +832,36 @@ Cross-platform desktop application providing file management and network adminis
       no OpenSSL in the workspace (`reqwest` on rustls only, webpki plus
       host roots; `scripts/check-no-openssl.sh` tripwire in CI); a static
       x86_64 musl build with no OpenSSL fetches the live release feed.
-      S2–S9 not started.
+      S2 shipped 2026-12-20: static musl `hopnet` for x86_64 and aarch64
+      as flake outputs, cross built from either Linux host, each checked
+      to answer the workspace version; `scripts/build-static.sh` builds
+      them locally (no CI job yet). S3 shipped 2026-12-20: the core
+      release manifest and per-asset envelopes (`release_feed::manifest`,
+      unsigned slot) with a shared producer/verifier (`hopnet-release`);
+      `scripts/publish-release-linux.sh` attaches them and the static
+      binaries to a release from a laptop. S4 shipped 2026-12-20: the
+      node's nix provider stages the release's core-manifest rev
+      (`?ref=refs/tags/vX&rev=…`), checks its narHash before building,
+      and waits while a release has no manifest; hopnet-mount stays on
+      tags. S5 shipped 2026-12-22: the `linux-artifact` provider stages
+      the static binary under its envelope into `HOPNET_LAUNCH_ROOT`,
+      flips relative `profile` links at the boundary, and honours
+      `activation-refused`; inert until the launcher (S6) and image (S7)
+      set its env. S6 shipped 2026-12-22: `hopnet launch` seeds the
+      profile, runs the node as its child, accounts every exit (three
+      boot deaths refuse a release and run `profile.prev`, which parks),
+      and runs the seed with `HOPNET_LAUNCH_FAULT` when the volume is
+      unusable; `hopnet health` asks the new `GET /api/health` over
+      pinned TLS. S7 shipped 2026-12-22: `releaseImage` (static binary
+      only, `hopnet launch` entrypoint, `/data` volume, `hopnet health`
+      healthcheck) per architecture, built and, with `--upload`, pushed as
+      a multi-arch `git.bentley.sh/hopnet/hopnet` by the publish script;
+      `dockerImage` runs the launcher too, and orchestrator containers run
+      under `unless-stopped`, scenarios reading exits from runtime events.
+      S8 shipped 2026-12-22: `launcher-crossing`, `launcher-nas-join`,
+      `launcher-broken-release` and `launcher-seed-held` drive a real
+      version-bumped static build through a local feed. S9 (a Synology)
+      not started.
 - [ ] Hotfix lane — same-code releases
       ([RFC-021 addendum](specs/nix-upgrade-provider.md#addendum-the-hotfix-lane-same-code-releases),
       Draft 2026-10-01): a `v2026.10.2a` tag carries new bytes under an

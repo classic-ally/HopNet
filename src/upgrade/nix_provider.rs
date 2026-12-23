@@ -24,9 +24,9 @@ pub const ENV_NIX_BIN: &str = "HOPNET_UPGRADE_NIX_BIN";
 pub const ENV_PROFILE: &str = "HOPNET_UPGRADE_PROFILE";
 /// Directory holding staged out-links and their provenance records.
 pub const ENV_STAGE_DIR: &str = "HOPNET_UPGRADE_STAGE_DIR";
-/// Base flake ref to stage from; `?ref=refs/tags/v<version>` is appended
-/// (see `tag_ref`). Defaults
-/// to the crate's repository field.
+/// Base flake ref to stage from; the release's tag ref and its core
+/// manifest's `rev` are appended (see `pinned_ref`). Defaults to the
+/// crate's repository field.
 pub const ENV_FLAKE_REF: &str = "HOPNET_UPGRADE_FLAKE_REF";
 /// `0` disables proactive staging on the tick (default on).
 pub const ENV_AUTO_STAGE: &str = "HOPNET_UPGRADE_AUTO_STAGE";
@@ -91,16 +91,28 @@ pub fn default_flake_ref() -> String {
 }
 
 // The refs/tags/ namespace lesson travels with the helper (RFC-024 hoist).
-pub use hopnet_common::release_feed::tag_ref;
+use hopnet_common::release_feed::manifest::VerifiedCore;
+pub use hopnet_common::release_feed::{pinned_ref, tag_ref};
 
 /// What `stage` records beside the out-link: enough to re-verify at
 /// activation time that the bytes being activated are the ones THIS node
-/// staged, from where (contract rule 2).
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+/// staged, from where (contract rule 2). The core manifest fields
+/// (RFC-029 S4) are optional so records staged by earlier releases still
+/// verify.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Provenance {
     pub version: String,
     pub flake_ref: String,
     pub out_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nar_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// The signature policy the manifest passed (`unsigned` for now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
 }
 
 pub struct NixUpgradeProvider {
@@ -137,12 +149,11 @@ impl UpgradeProvider for NixUpgradeProvider {
         })
     }
 
-    /// Realize the release's flake ref into the store with the out-link as
-    /// the gcroot, verify the produced binary answers `--version` with
-    /// exactly the requested version, then write the provenance record.
-    /// One attempt per call; the tick retries transient failures next
-    /// cycle. Builds can take tens of minutes on modest hosts — that is
-    /// the accepted cost of staging without build infrastructure.
+    /// Stage the release its core manifest describes (RFC-029 S4): fetch
+    /// and verify the manifest, then [`stage_pinned`]. A release with no
+    /// manifest attached yet has nothing to stage: a transient wait, never
+    /// a fallback to the tag. One attempt per call; the tick retries
+    /// transient failures next cycle.
     fn stage<'a>(
         &'a self,
         version: &'a str,
@@ -153,57 +164,128 @@ impl UpgradeProvider for NixUpgradeProvider {
                     "refusing to stage non-CalVer version {version:?}"
                 )));
             }
-            std::fs::create_dir_all(&self.env.stage_dir)
-                .map_err(|e| ProviderError::Permanent(format!("stage dir: {e}")))?;
-
-            let full_ref = tag_ref(&self.env.flake_ref, version);
-            let link = self.env.out_link(version);
-            tracing::info!(%full_ref, "staging release via nix build (may take a while)");
-            let out = tokio::process::Command::new(&self.env.nix_bin)
-                .arg("build")
-                .arg(&full_ref)
-                .arg("--out-link")
-                .arg(&link)
-                .arg("--print-out-paths")
-                .output()
-                .await
-                .map_err(|e| ProviderError::Transient(format!("spawn nix: {e}")))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+            let Some(core) = self.releases.fetch_core(version).await? else {
                 return Err(ProviderError::Transient(format!(
-                    "nix build failed: {tail}"
+                    "v{version} has no core manifest attached yet"
                 )));
-            }
-            let out_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if out_path.is_empty() {
-                return Err(ProviderError::Transient(
-                    "nix build printed no out path".into(),
-                ));
-            }
-
-            let built = staged_binary_version(&link).await?;
-            if built != version {
-                // The tag's bytes disagree with the tag's name — retrying
-                // the same ref rebuilds the same wrong bytes.
-                return Err(ProviderError::Permanent(format!(
-                    "staged binary reports {built:?}, expected {version:?}"
-                )));
-            }
-
-            let prov = Provenance {
-                version: version.to_string(),
-                flake_ref: full_ref,
-                out_path,
             };
-            let json = serde_json::to_vec_pretty(&prov)
-                .map_err(|e| ProviderError::Permanent(format!("provenance encode: {e}")))?;
-            std::fs::write(self.env.provenance_path(version), json)
-                .map_err(|e| ProviderError::Permanent(format!("provenance write: {e}")))?;
-            tracing::info!(version, "staged and verified");
-            Ok(())
+            stage_pinned(&self.env, version, &core).await
         })
     }
+}
+
+/// Run `nix` and return its stdout; a failure is transient (network,
+/// builders) and reports the tail of stderr.
+async fn run_nix(
+    env: &NixEnv,
+    args: &[&std::ffi::OsStr],
+    what: &str,
+) -> Result<String, ProviderError> {
+    let out = tokio::process::Command::new(&env.nix_bin)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| ProviderError::Transient(format!("spawn nix: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+        return Err(ProviderError::Transient(format!("{what} failed: {tail}")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The nix half of staging, given a verified core manifest: check the
+/// pinned source's `narHash` against the manifest's, realize it into the
+/// store with the out-link as the gcroot, verify the produced binary
+/// answers `--version` with exactly the requested version, then write the
+/// provenance record. Builds can take tens of minutes on modest hosts —
+/// the accepted cost of staging without build infrastructure.
+pub(crate) async fn stage_pinned(
+    env: &NixEnv,
+    version: &str,
+    core: &VerifiedCore,
+) -> Result<(), ProviderError> {
+    std::fs::create_dir_all(&env.stage_dir)
+        .map_err(|e| ProviderError::Permanent(format!("stage dir: {e}")))?;
+    let full_ref = pinned_ref(&env.flake_ref, version, &core.manifest.rev);
+
+    // nix's git URLs take no narHash attribute, so the tree is checked
+    // here, before anything is built from it.
+    let metadata = run_nix(
+        env,
+        &[
+            "flake".as_ref(),
+            "metadata".as_ref(),
+            "--json".as_ref(),
+            full_ref.as_ref(),
+        ],
+        "nix flake metadata",
+    )
+    .await?;
+    #[derive(Deserialize)]
+    struct Locked {
+        #[serde(rename = "narHash")]
+        nar_hash: String,
+    }
+    #[derive(Deserialize)]
+    struct Metadata {
+        locked: Locked,
+    }
+    let fetched: Metadata = serde_json::from_str(&metadata)
+        .map_err(|e| ProviderError::Transient(format!("nix flake metadata output: {e}")))?;
+    if fetched.locked.nar_hash != core.manifest.nar_hash {
+        // The forge serves a tree other than the one the manifest names;
+        // fetching again fetches the same tree.
+        return Err(ProviderError::Permanent(format!(
+            "{full_ref} has narHash {}, the manifest says {}",
+            fetched.locked.nar_hash, core.manifest.nar_hash
+        )));
+    }
+
+    let link = env.out_link(version);
+    tracing::info!(%full_ref, "staging release via nix build (may take a while)");
+    let out_path = run_nix(
+        env,
+        &[
+            "build".as_ref(),
+            full_ref.as_ref(),
+            "--out-link".as_ref(),
+            link.as_os_str(),
+            "--print-out-paths".as_ref(),
+        ],
+        "nix build",
+    )
+    .await?;
+    if out_path.is_empty() {
+        return Err(ProviderError::Transient(
+            "nix build printed no out path".into(),
+        ));
+    }
+
+    let built = staged_binary_version(&link).await?;
+    if built != version {
+        // The release's bytes disagree with its name — retrying the same
+        // ref rebuilds the same wrong bytes.
+        return Err(ProviderError::Permanent(format!(
+            "staged binary reports {built:?}, expected {version:?}"
+        )));
+    }
+
+    let prov = Provenance {
+        version: version.to_string(),
+        flake_ref: full_ref,
+        out_path,
+        rev: Some(core.manifest.rev.clone()),
+        nar_hash: Some(core.manifest.nar_hash.clone()),
+        manifest_sha256: Some(hex::encode(core.manifest_sha256)),
+        policy: Some(core.provenance.to_string()),
+    };
+    let json = serde_json::to_vec_pretty(&prov)
+        .map_err(|e| ProviderError::Permanent(format!("provenance encode: {e}")))?;
+    std::fs::write(env.provenance_path(version), json)
+        .map_err(|e| ProviderError::Permanent(format!("provenance write: {e}")))?;
+    tracing::info!(version, rev = %core.manifest.rev, policy = %core.provenance, "staged and verified");
+    Ok(())
 }
 
 /// `--version` of the staged binary behind an out-link (async flavor for
@@ -348,6 +430,8 @@ pub(crate) mod tests {
                 version: version.into(),
                 flake_ref: tag_ref(&env.flake_ref, version),
                 out_path: store.to_string_lossy().into_owned(),
+                // A record as releases before RFC-029 S4 wrote it.
+                ..Default::default()
             };
             std::fs::write(
                 env.provenance_path(version),
@@ -376,10 +460,29 @@ pub(crate) mod tests {
         dir
     }
 
-    /// Write a fake `nix` that "builds" by symlinking a pre-made store dir
-    /// (embedded in the script — no env needed) and printing its path,
-    /// mimicking `nix build --out-link L --print-out-paths`.
-    fn plant_fake_nix(dir: &Path, env: &NixEnv, version: &str) -> PathBuf {
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+    const NAR: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    /// A core manifest for `version` as `fetch_core` would hand it over.
+    fn core(version: &str) -> VerifiedCore {
+        use hopnet_common::release_feed::manifest::{CoreEnvelope, CoreManifest, verify_core};
+        let manifest = CoreManifest::new(version, REV, NAR).unwrap().to_bytes();
+        let envelope = CoreEnvelope::unsigned(&manifest).to_bytes();
+        verify_core(
+            &manifest,
+            &envelope,
+            version,
+            crate::upgrade::RELEASE_POLICY,
+        )
+        .unwrap()
+    }
+
+    /// Write a fake `nix` (everything embedded in the script — no env
+    /// needed) that logs each invocation's arguments to `<dir>/nix-calls`,
+    /// answers `flake metadata --json` with `nar_hash`, and "builds" by
+    /// symlinking a pre-made store dir whose binary prints `version`,
+    /// mimicking `nix build <ref> --out-link L --print-out-paths`.
+    fn plant_fake_nix(dir: &Path, env: &NixEnv, version: &str, nar_hash: &str) -> PathBuf {
         let store = dir.join(format!("store-{version}"));
         std::fs::create_dir_all(store.join("bin")).unwrap();
         let bin = store.join("bin/hopnet");
@@ -392,8 +495,12 @@ pub(crate) mod tests {
         std::fs::write(
             &env.nix_bin,
             format!(
-                "#!/bin/sh\n# fake nix: args are 'build <ref> --out-link <L> --print-out-paths'\n\
-                 ln -sfn {store} \"$4\"\necho {store}\n",
+                "#!/bin/sh\necho \"$*\" >> {log}\n\
+                 case \"$1\" in\n\
+                 flake) echo '{{\"locked\":{{\"narHash\":\"{nar_hash}\"}}}}' ;;\n\
+                 build) ln -sfn {store} \"$4\"; echo {store} ;;\n\
+                 esac\n",
+                log = dir.join("nix-calls").display(),
                 store = store.display()
             ),
         )
@@ -406,6 +513,14 @@ pub(crate) mod tests {
         store
     }
 
+    fn nix_calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("nix-calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
     fn block_on<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -414,38 +529,77 @@ pub(crate) mod tests {
             .block_on(f)
     }
 
-    // Should: stage a release through the nix seam, verify the produced
-    // binary's own version answer, and record provenance beside the link.
-    // Impact: the staged claim that feeds the mesh's upgrade precondition
-    // is backed by verified bytes on disk, not by a tag name.
+    // Impact: the manifest's rev is what closes the tag-move gap
+    // (RFC-029 S4); the tag's current commit must never reach nix.
+    // Should: check the pinned source's narHash, then build that same
+    // pinned ref, and verify the binary's own version answer.
+    // Should: record the manifest's rev, narHash, digest and the policy
+    // it passed beside the out-link.
     #[test]
-    fn stage_builds_verifies_and_records_provenance() {
+    fn stage_pinned_builds_the_manifest_rev_and_records_it() {
         let dir = tmpdir("stage-ok");
         let env = test_env(&dir);
-        let store = plant_fake_nix(&dir, &env, "2026.9.0");
-        let provider = NixUpgradeProvider::new(env.clone(), "http://unused.invalid".into());
+        let store = plant_fake_nix(&dir, &env, "2026.9.0", NAR);
+        let core = core("2026.9.0");
 
-        block_on(provider.stage("2026.9.0")).unwrap();
+        block_on(stage_pinned(&env, "2026.9.0", &core)).unwrap();
 
-        assert_eq!(std::fs::read_link(env.out_link("2026.9.0")).unwrap(), store);
+        let pinned = pinned_ref(&env.flake_ref, "2026.9.0", REV);
+        let link = env.out_link("2026.9.0");
+        assert_eq!(
+            nix_calls(&dir),
+            [
+                format!("flake metadata --json {pinned}"),
+                format!(
+                    "build {pinned} --out-link {} --print-out-paths",
+                    link.display()
+                ),
+            ]
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), store);
         let prov: Provenance =
             serde_json::from_slice(&std::fs::read(env.provenance_path("2026.9.0")).unwrap())
                 .unwrap();
-        assert_eq!(prov.version, "2026.9.0");
-        assert_eq!(prov.out_path, store.to_string_lossy());
+        assert_eq!(
+            prov,
+            Provenance {
+                version: "2026.9.0".into(),
+                flake_ref: pinned,
+                out_path: store.to_string_lossy().into_owned(),
+                rev: Some(REV.into()),
+                nar_hash: Some(NAR.into()),
+                manifest_sha256: Some(hex::encode(core.manifest_sha256)),
+                policy: Some("unsigned".into()),
+            }
+        );
+    }
+
+    // Should: refuse (permanently) a pinned source whose narHash differs
+    // from the manifest's.
+    // Should not: build it, or leave an out-link or provenance behind.
+    #[test]
+    fn stage_pinned_refuses_a_tree_the_manifest_does_not_name() {
+        let dir = tmpdir("stage-narhash");
+        let env = test_env(&dir);
+        plant_fake_nix(&dir, &env, "2026.9.0", "sha256-somethingElse=");
+
+        let err = block_on(stage_pinned(&env, "2026.9.0", &core("2026.9.0"))).unwrap_err();
+        assert!(matches!(err, ProviderError::Permanent(_)), "{err}");
+        assert_eq!(nix_calls(&dir).len(), 1, "metadata only, no build");
+        assert!(std::fs::symlink_metadata(env.out_link("2026.9.0")).is_err());
+        assert!(!env.provenance_path("2026.9.0").exists());
     }
 
     // Should: refuse (permanently) a staged build whose binary reports a
-    // different version than the requested tag.
+    // different version than the requested release.
     // Should not: write a provenance record for unverified bytes.
     #[test]
-    fn stage_refuses_bytes_that_disagree_with_the_tag() {
+    fn stage_pinned_refuses_bytes_that_disagree_with_the_release() {
         let dir = tmpdir("stage-mismatch");
         let env = test_env(&dir);
-        plant_fake_nix(&dir, &env, "2026.8.1"); // fake builds the WRONG version
-        let provider = NixUpgradeProvider::new(env.clone(), "http://unused.invalid".into());
+        plant_fake_nix(&dir, &env, "2026.8.1", NAR); // fake builds the WRONG version
 
-        let err = block_on(provider.stage("2026.9.0")).unwrap_err();
+        let err = block_on(stage_pinned(&env, "2026.9.0", &core("2026.9.0"))).unwrap_err();
         assert!(matches!(err, ProviderError::Permanent(_)), "{err}");
         assert!(!env.provenance_path("2026.9.0").exists());
     }
@@ -453,6 +607,8 @@ pub(crate) mod tests {
     // Should: mark a version staged only when out-link, provenance and the
     // binary's version answer all agree — a missing provenance or a lying
     // binary keeps the honest default (unstaged).
+    // Should: accept a record staged before RFC-029 S4, with no manifest
+    // fields (the fixture writes that shape).
     #[test]
     fn report_marking_requires_link_provenance_and_binary_agreement() {
         let dir = tmpdir("mark");
@@ -525,6 +681,7 @@ pub(crate) mod tests {
             version: "2026.9.0".into(),
             flake_ref: tag_ref("git+https://example.invalid/HopNet.git", "2026.9.0"),
             out_path: "/nix/store/somewhere-else".into(),
+            ..Default::default()
         };
         std::fs::write(
             env.provenance_path("2026.9.0"),

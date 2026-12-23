@@ -1089,6 +1089,39 @@ async fn create_relay_container(
     Ok(response.id)
 }
 
+/// Where `hopnet launch` keeps its layout inside a node container: in the
+/// node's volume, so a recreate keeps the profile (RFC-029 S7).
+const LAUNCH_ROOT: &str = "/root/.local/share/hopnet/.launch";
+
+/// `HOPNET_ORCH_LAUNCH_ROOT` moves it for one create: a node recreated
+/// onto `releaseImage` needs a layout of its own, since the profile
+/// `dockerImage` seeded is a dynamically linked binary that image can't
+/// run.
+fn launch_root() -> String {
+    std::env::var("HOPNET_ORCH_LAUNCH_ROOT").unwrap_or_else(|_| LAUNCH_ROOT.to_string())
+}
+
+/// RFC-029 S7: the runtime is the service manager, as on an operator's
+/// machine — exit 75 (and any crash) restarts the container, while a
+/// deliberate stop or kill sticks. Scenarios observe restarts through the
+/// runtime's events (`tests::regenesis::wait_for_exit_code`) instead of
+/// restarting nodes themselves.
+///
+/// `HOPNET_ORCH_RESTART=no` opts a scenario out: the ones that stand in for
+/// a binary change with an env override (nix-activation, rollback) restart
+/// each node themselves, with different env, which a policy restart would
+/// pre-empt with a boot on the old env.
+fn restart_policy() -> bollard::models::RestartPolicy {
+    let name = match std::env::var("HOPNET_ORCH_RESTART").as_deref() {
+        Ok("no") => bollard::models::RestartPolicyNameEnum::NO,
+        _ => bollard::models::RestartPolicyNameEnum::UNLESS_STOPPED,
+    };
+    bollard::models::RestartPolicy {
+        name: Some(name),
+        maximum_retry_count: None,
+    }
+}
+
 pub(crate) async fn create_hopnet_container(
     docker: &Docker,
     mesh_id: u32,
@@ -1190,6 +1223,12 @@ pub(crate) async fn create_hopnet_container(
                 // deterministic in-container port. The network surface stays
                 // pinned-HTTPS on 34632.
                 "HOPNET_HTTP_PORT=34630".to_string(),
+                // RFC-029 S7: the image boots through `hopnet launch`, whose
+                // layout lives in the volume so a recreate keeps the
+                // profile. XDG_DATA_HOME explicitly, so an image that sets
+                // its own (releaseImage: /data) resolves the same volume.
+                format!("HOPNET_LAUNCH_ROOT={}", launch_root()),
+                "XDG_DATA_HOME=/root/.local/share".to_string(),
             ];
             // Forward HOPNET_DB_* (pragma tuning), HOPNET_CONSENSUS_*/
             // HOPNET_QUORUM_* (timeouts, quorum profile),
@@ -1252,6 +1291,7 @@ pub(crate) async fn create_hopnet_container(
                 cgroup_permissions: Some("rwm".to_string()),
             }]),
             cap_add: Some(vec!["SYS_ADMIN".to_string()]),
+            restart_policy: Some(restart_policy()),
             ..Default::default()
         }),
         ..Default::default()
