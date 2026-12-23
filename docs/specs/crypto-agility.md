@@ -840,7 +840,7 @@ three consecutive releases.
     - display names sealed under a granted key
     - each section bump with its frozen predecessor
   - the client floor for `/api/photos/client`, raised with the release's
-    version bump [ ]
+    version bump: 20261202 [x]
   - transaction v2, tagged `WireSig`, compat generation 2 [x]
   - `node_keys`, bundles in `seated` and `JoinInfo`,
     `transport_endpoint_id` [x]

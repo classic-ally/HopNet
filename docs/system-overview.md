@@ -947,8 +947,8 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       `bans` + clippy `disallowed-methods`) [x]; Phase 2 format boundary
       [~]: grants in every wrap table, envelope and client DTO [x],
       transaction v2 (bound to chain, nonce and key), tagged signatures,
-      `node_keys` and compat generation 2 [x], the version bump and photos
-      client floor [ ]; Phase 3 classical rotation [ ];
+      `node_keys` and compat generation 2 [x], in 2026.12.2 with the photos
+      client floor raised to it [x]; Phase 3 classical rotation [ ];
       Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)

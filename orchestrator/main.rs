@@ -2639,7 +2639,7 @@ pub fn insecure_client() -> reqwest::Client {
 }
 
 /// The Ed25519 key in a node key as the API spells it: 64 hex digits up to
-/// v2026.10.15, the same behind a suite tag (`0001`) from v2026.12.1.
+/// v2026.12.1, the same behind a suite tag (`0001`) from v2026.12.2.
 pub(crate) fn node_key_bytes(hex_key: &str) -> Result<[u8; 32]> {
     let raw = match hex_key.len() {
         68 => hex_key
