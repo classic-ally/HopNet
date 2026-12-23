@@ -10,6 +10,9 @@
 
 use hopnet_common::{Chain, Step};
 
+#[path = "../../migrations/identity/0002_node_keys.rs"]
+mod step_0002_node_keys;
+
 /// The identity module's chain — see `snapshot::IDENTITY_SECTION`.
 pub static IDENTITY_CHAIN: Chain = Chain {
     module: "identity",
@@ -24,6 +27,7 @@ pub static IDENTITY_CHAIN: Chain = Chain {
             "schema_ordinals",
             include_str!("../../migrations/identity/0001_schema_ordinals.sql"),
         ),
+        Step::rust(2, "node_keys", step_0002_node_keys::node_keys),
     ],
 };
 
@@ -995,6 +999,87 @@ mod tests {
     const STEP_FIXTURE_IDENTITY_0001_HASH: &str =
         "bf26241642c4ec3c060d50fd8552d3cf53fedd2d48a7db1dd01610b121cf693a";
 
+    // Impact: every node of a crossing mesh derives its own node_keys; they
+    // must land byte-identical or the mesh diverges at its first
+    // post-boundary height.
+    // Should: produce the pinned dump hash for identity/0002 over two
+    // registered nodes.
+    #[test]
+    fn step_fixture_identity_0002_node_keys() {
+        let hash = run_step_fixture(
+            "identity",
+            2,
+            &format!(
+                "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
+                 VALUES (1, 'a', X'01', X'02', X'03', X'04');
+                 INSERT INTO nodes (node_id, name, owner, pubkey)
+                 VALUES (0, 'n0', 1, X'20{}'), (1, 'n1', 1, X'20{}');",
+                "aa".repeat(32),
+                "bb".repeat(32)
+            ),
+        );
+        assert_eq!(
+            hash, STEP_FIXTURE_IDENTITY_0002_HASH,
+            "identity/0002 output moved — a released step may never change \
+             (contract rules 1-2); if this is an intentional pre-release \
+             redefinition, re-pin in the same commit"
+        );
+    }
+
+    const STEP_FIXTURE_IDENTITY_0002_HASH: &str =
+        "e842a8780cc19a6a98804639cec0b03bbe09ffb18980aea15638990670231b6c";
+
+    // Impact: a node's keys must be the same rows whether it registered
+    // before the crossing or after it, or replicas that differ only in when
+    // they joined would diverge.
+    // Should: derive from a registered node exactly the rows registering it
+    // now writes.
+    // Should not: cross a node whose key is not a 32-byte Ed25519 key.
+    #[test]
+    fn identity_0002_matches_a_fresh_registration() {
+        let key =
+            crate::types::PubKey(ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key());
+        type KeyRow = (i32, i32, String, Vec<u8>, Vec<u8>);
+        let rows = |conn: &rusqlite::Connection| -> Vec<KeyRow> {
+            conn.prepare("SELECT * FROM node_keys ORDER BY purpose")
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let at = |ordinal: u32| {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            hopnet_common::chain::replay(&conn, &IDENTITY_CHAIN, ordinal).unwrap();
+            crate::consensus::tests::insert_test_user(&conn, 1);
+            conn
+        };
+
+        let fresh = at(2);
+        crate::db::nodes::insert_node_row(&fresh, 4, "n", 1, &key).unwrap();
+        assert_eq!(rows(&fresh).len(), 2);
+
+        let crossed = at(1);
+        crossed
+            .execute(
+                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (4, 'n', 1, ?)",
+                [key],
+            )
+            .unwrap();
+        hopnet_common::chain::advance(&crossed, &IDENTITY_CHAIN, 1, 2).unwrap();
+        assert_eq!(rows(&crossed), rows(&fresh));
+
+        let corrupt = at(1);
+        corrupt
+            .execute_batch(
+                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (4, 'n', 1, X'0A');",
+            )
+            .unwrap();
+        assert!(hopnet_common::chain::advance(&corrupt, &IDENTITY_CHAIN, 1, 2).is_err());
+    }
+
     // Impact: the RFC-STORAGE-003 cutover rides this step — its backfill
     // enrolls every existing blob into the lifecycle, so the output over
     // the two blob shapes (placed, never placed) is pinned.
@@ -1501,6 +1586,26 @@ mod tests {
             crate::db::mesh::get_mesh_pubkey(&built).unwrap(),
             Some(hopnet_crypto::PublicKeyBundle::x25519_v1([0xAB; 32]))
         );
+    }
+
+    // Impact: every release from 2026.8.6 to 2026.10.15 sealed identity@1,
+    // without node keys; a node that joins through such an artifact must
+    // still know every peer's endpoint, or it refuses the whole mesh.
+    // Should: resolve an identity@1 artifact to the frozen v1 spec at
+    // ordinal 1, build and verify it against its own hash, and give every
+    // node its keys after step 0002.
+    #[test]
+    fn identity_v1_artifact_builds_against_its_own_hash() {
+        let built = build_module_artifact(&crate::db::snapshot::PRE_NODE_KEYS_IDENTITY_SECTION);
+        let (nodes, keys): (i64, i64) = built
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM node_keys)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(nodes > 0);
+        assert_eq!(keys, 2 * nodes);
     }
 
     // Impact: 2026.10.14 and 2026.10.15 sealed drive@1, whose pending

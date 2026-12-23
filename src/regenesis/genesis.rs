@@ -822,9 +822,12 @@ pub(crate) mod tests {
             ids.reverse();
         }
         for id in ids {
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                params![id, format!("node{id}"), pubkey_blob(&key(id as u8))],
+            crate::db::nodes::insert_node_row(
+                &conn,
+                id,
+                &format!("node{id}"),
+                1,
+                &crate::db::PubKey(key(id as u8).verifying_key()),
             )
             .unwrap();
             conn.execute(

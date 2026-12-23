@@ -1,6 +1,6 @@
 use crate::AppState;
+use crate::db::DatabaseError;
 use crate::db::consensus::get_current_consensus_height;
-use crate::db::{DatabaseError, metrics::get_nodes_to_measure};
 use crate::metrics::rpc;
 use crate::metrics::types::Metric;
 use chrono::Utc;
@@ -43,8 +43,15 @@ pub async fn collect_all_node_metrics(
         get_current_consensus_height(&conn)?
     };
 
-    // Get nodes to measure using database function
-    let target_nodes = get_nodes_to_measure(app_state.db_pool.get(), source_node_id)?;
+    // Every other registered node
+    let target_nodes = {
+        let conn = app_state
+            .db_pool
+            .get()
+            .map_err(|_| CollectionError::ConfigurationError)?;
+        crate::db::nodes::other_nodes(&conn, source_node_id)
+            .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?
+    };
 
     if target_nodes.is_empty() {
         tracing::warn!(
@@ -62,31 +69,27 @@ pub async fn collect_all_node_metrics(
     let mut metrics = Vec::new();
 
     // Measure each node using iroh RPC
-    for node in &target_nodes {
-        let peer = hopnet_comms::PeerRef {
-            node_id: node.node_id,
-            pubkey: node.pubkey.0.to_bytes(),
-        };
-        tracing::debug!("Measuring node {} via iroh", node.node_id);
+    for peer in &target_nodes {
+        tracing::debug!("Measuring node {} via iroh", peer.node_id);
 
         // Measure latency using iroh RPC
         let latency_result = timeout(
             measurement_timeout_per_node,
-            rpc::measure_latency(comms, &peer),
+            rpc::measure_latency(comms, peer),
         )
         .await;
 
         // Measure throughput using iroh RPC
         let throughput_result = timeout(
             measurement_timeout_per_node,
-            rpc::measure_throughput(comms, &peer),
+            rpc::measure_throughput(comms, peer),
         )
         .await;
 
         // Measure storage using iroh RPC
         let storage_result = timeout(
             measurement_timeout_per_node,
-            rpc::query_storage(comms, &peer),
+            rpc::query_storage(comms, peer),
         )
         .await;
 
@@ -95,7 +98,7 @@ pub async fn collect_all_node_metrics(
             Ok(Ok(throughput)) => {
                 tracing::debug!(
                     "Successful throughput measurement for node {}: {} bytes/sec",
-                    node.node_id,
+                    peer.node_id,
                     throughput
                 );
                 Some(throughput)
@@ -103,13 +106,13 @@ pub async fn collect_all_node_metrics(
             Ok(Err(e)) => {
                 tracing::debug!(
                     "Throughput measurement failed for node {}: {}",
-                    node.node_id,
+                    peer.node_id,
                     e
                 );
                 None
             }
             Err(_) => {
-                tracing::debug!("Throughput measurement timeout for node {}", node.node_id);
+                tracing::debug!("Throughput measurement timeout for node {}", peer.node_id);
                 None
             }
         };
@@ -119,7 +122,7 @@ pub async fn collect_all_node_metrics(
             Ok(Ok((total, used))) => {
                 tracing::debug!(
                     "Successful storage measurement for node {}: {}/{} GB",
-                    node.node_id,
+                    peer.node_id,
                     used,
                     total
                 );
@@ -128,13 +131,13 @@ pub async fn collect_all_node_metrics(
             Ok(Err(e)) => {
                 tracing::debug!(
                     "Storage measurement failed for node {}: {}",
-                    node.node_id,
+                    peer.node_id,
                     e
                 );
                 (None, None)
             }
             Err(_) => {
-                tracing::debug!("Storage measurement timeout for node {}", node.node_id);
+                tracing::debug!("Storage measurement timeout for node {}", peer.node_id);
                 (None, None)
             }
         };
@@ -144,7 +147,7 @@ pub async fn collect_all_node_metrics(
             Ok(Ok((avg_rtt, variance, jitter))) => {
                 tracing::debug!(
                     "Successful latency measurement for node {}: avg={:.2}ms, var={:.2}ms, jitter={:.2}ms",
-                    node.node_id,
+                    peer.node_id,
                     avg_rtt,
                     variance,
                     jitter
@@ -158,13 +161,13 @@ pub async fn collect_all_node_metrics(
             Ok(Err(e)) => {
                 tracing::debug!(
                     "Latency measurement failed for node {}: {}",
-                    node.node_id,
+                    peer.node_id,
                     e
                 );
                 (None, None, None, false)
             }
             Err(_) => {
-                tracing::warn!("Timeout measuring latency for node {}", node.node_id);
+                tracing::warn!("Timeout measuring latency for node {}", peer.node_id);
                 (None, None, None, false)
             }
         };
@@ -172,13 +175,13 @@ pub async fn collect_all_node_metrics(
         // Reachability evidence (RFC-CONSENSUS-002): any successful
         // measurement RPC proved an authenticated exchange with the node.
         if available || throughput_value.is_some() || storage_total_gb.is_some() {
-            app_state.evidence.record_contact(node.node_id);
+            app_state.evidence.record_contact(peer.node_id);
         }
 
         // Create single Metric struct with extracted data
         let metric = Metric {
             from_node: source_node_id,
-            to_node: node.node_id,
+            to_node: peer.node_id,
             start_time: measurement_time,
             rtt_latency,
             rtt_variance,

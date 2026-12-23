@@ -328,21 +328,13 @@ pub(crate) fn peer_list(
     let Ok(conn) = db_pool.get() else {
         return Vec::new();
     };
-    let Ok(mut stmt) = conn.prepare_cached("SELECT node_id, pubkey FROM nodes WHERE node_id != ?")
-    else {
-        return Vec::new();
+    let mut peers = match crate::db::nodes::other_nodes(&conn, my_node_id) {
+        Ok(peers) => peers,
+        Err(e) => {
+            tracing::warn!("listing peers to sync from: {e}");
+            return Vec::new();
+        }
     };
-    let Ok(rows) = stmt.query_map([my_node_id], |row| {
-        let node_id: i32 = row.get(0)?;
-        let pubkey: crate::db::PubKey = row.get(1)?;
-        Ok(PeerRef {
-            node_id,
-            pubkey: pubkey.0.to_bytes(),
-        })
-    }) else {
-        return Vec::new();
-    };
-    let mut peers: Vec<PeerRef> = rows.flatten().collect();
     // Hint peer first (it demonstrably has the target height).
     if let Some(h) = hint {
         peers.sort_by_key(|p| (p.node_id != h) as u8);

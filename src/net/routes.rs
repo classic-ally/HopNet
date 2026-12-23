@@ -26,7 +26,7 @@ pub async fn debug_iroh_ping(State(app_state): State<AppState>) -> impl IntoResp
     let my_node_id = app_state.get_node_id().unwrap_or(-1);
 
     // Get all nodes from database
-    let nodes: Vec<Node> = {
+    let other_nodes: Vec<hopnet_comms::PeerRef> = {
         let conn = match app_state.db_pool.get() {
             Ok(c) => c,
             Err(e) => {
@@ -47,35 +47,8 @@ pub async fn debug_iroh_ping(State(app_state): State<AppState>) -> impl IntoResp
             }
         };
 
-        let mut stmt = match conn.prepare("SELECT node_id, name, owner, pubkey FROM nodes") {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(IrohPingAllResponse {
-                        total_nodes: 0,
-                        successful: 0,
-                        failed: 0,
-                        results: vec![NodePingResult {
-                            node_id: -1,
-                            success: false,
-                            latency_ms: None,
-                            error: Some(format!("query error: {}", e)),
-                        }],
-                    }),
-                );
-            }
-        };
-
-        match stmt.query_map([], |row| {
-            Ok(Node {
-                node_id: row.get(0)?,
-                name: row.get(1)?,
-                owner: row.get(2)?,
-                pubkey: row.get(3)?,
-            })
-        }) {
-            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+        match crate::db::nodes::other_nodes(&conn, my_node_id) {
+            Ok(peers) => peers,
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -95,18 +68,13 @@ pub async fn debug_iroh_ping(State(app_state): State<AppState>) -> impl IntoResp
         }
     };
 
-    // Filter out self and ping all others in parallel
-    let other_nodes: Vec<&Node> = nodes.iter().filter(|n| n.node_id != my_node_id).collect();
+    // Ping all others in parallel
     let total_nodes = other_nodes.len();
 
     let mut tasks = Vec::new();
-    for node in other_nodes {
+    for peer in other_nodes {
         let comms = app_state.comms.clone();
-        let node_id = node.node_id;
-        let peer = hopnet_comms::PeerRef {
-            node_id,
-            pubkey: node.pubkey.0.to_bytes(),
-        };
+        let node_id = peer.node_id;
 
         tasks.push(tokio::spawn(async move {
             match comms.ping(&peer).await {

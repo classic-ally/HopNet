@@ -209,24 +209,21 @@ pub async fn post_regenesis_retrust(
         let Ok(conn) = app_state.db_pool.get() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "db unavailable").into_response();
         };
-        let found: Option<crate::db::PubKey> = conn
-            .query_row(
-                "SELECT pubkey FROM nodes WHERE node_id = ?",
-                [body.node_id],
-                |row| row.get(0),
-            )
-            .ok();
-        match found {
-            Some(pk) => hopnet_comms::PeerRef {
+        match crate::db::nodes::transport_endpoint_id(&conn, body.node_id) {
+            Ok(Some(pubkey)) => hopnet_comms::PeerRef {
                 node_id: body.node_id,
-                pubkey: pk.0.to_bytes(),
+                pubkey,
             },
-            None => {
+            Ok(None) => {
                 return (
                     StatusCode::NOT_FOUND,
                     format!("node {} is not known to this node", body.node_id),
                 )
                     .into_response();
+            }
+            Err(e) => {
+                tracing::warn!("dial target for node {}: {e}", body.node_id);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "db unavailable").into_response();
             }
         }
     };

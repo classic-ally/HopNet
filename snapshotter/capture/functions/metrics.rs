@@ -16,11 +16,6 @@ pub fn capture(
         "db::metrics::get_metric".into(),
         wrap(|| metrics::get_metric(pool.get())),
     );
-
-    results.insert(
-        "db::metrics::get_nodes_to_measure(exclude=0)".into(),
-        wrap(|| metrics::get_nodes_to_measure(pool.get(), 0)),
-    );
 }
 
 /// Capture time-windowed metric functions. Called AFTER metrics have been time-shifted.

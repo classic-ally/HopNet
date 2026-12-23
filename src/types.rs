@@ -61,14 +61,6 @@ pub struct Sequence {
     pub next_id: i32,
 }
 
-/// Lightweight node connection information
-/// Used for fragment discovery and network operations
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeConnectionInfo {
-    pub node_id: i32,
-    pub pubkey: PubKey,
-}
-
 /// Bootstrap information sent from coordinator to joining node via iroh.
 ///
 /// After receiving this, the joining node:

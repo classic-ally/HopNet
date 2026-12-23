@@ -157,6 +157,16 @@ impl ToSql for Blake3Hash {
 pub struct PubKey(pub VerifyingKey);
 
 impl PubKey {
+    /// The Ed25519 key in a bundle; `None` for any other suite.
+    pub fn from_bundle(bundle: &hopnet_crypto::PublicKeyBundle) -> Option<Self> {
+        if bundle.suite() != hopnet_crypto::Suite::Ed25519V1 {
+            return None;
+        }
+        VerifyingKey::from_bytes(bundle.as_legacy_bytes()?)
+            .ok()
+            .map(PubKey)
+    }
+
     /// The key with its suite, as signature checks take it.
     pub fn bundle(&self) -> hopnet_crypto::PublicKeyBundle {
         hopnet_crypto::PublicKeyBundle::ed25519_v1(self.0.to_bytes())

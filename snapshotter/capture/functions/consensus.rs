@@ -38,11 +38,6 @@ pub fn capture(
     {
         let conn = pool.get().unwrap();
         results.insert(
-            "db::consensus::get_all_node_pubkeys".into(),
-            wrap(|| consensus::get_all_node_pubkeys(&conn)),
-        );
-
-        results.insert(
             "db::consensus::get_all_user_pubkeys".into(),
             wrap(|| consensus::get_all_user_pubkeys(&conn)),
         );

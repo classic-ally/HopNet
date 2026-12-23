@@ -1,6 +1,7 @@
 //! Validator membership rows (RFC-CONSENSUS-002). Crate-owned table;
-//! `get_validators` JOINs the HOST's `nodes` table (node_id, name, owner,
-//! pubkey) — a documented interface contract, not a foreign key (the crate
+//! `get_validators` JOINs the HOST's `nodes` table (node_id, name, owner) and
+//! its `node_keys` (node_id, generation, purpose, public_key)
+//! — a documented interface contract, not a foreign key (the crate
 //! installs standalone; see the schema comment in `store.rs`).
 //!
 //! All functions take `&rusqlite::Connection`; both `r2d2::PooledConnection`
@@ -41,8 +42,8 @@ impl DepartureKind {
 }
 
 /// A seated validator joined to its registration row in the host's `nodes`
-/// table. `pubkey` uses the crate's `PubKey`, which reads the same
-/// bincode-encoded blobs the host writes.
+/// table. `pubkey` is its current signing key, the highest `sig` generation
+/// in `node_keys`.
 #[derive(Debug, Clone)]
 pub struct ValidatorEntry {
     pub node_id: i32,
@@ -71,12 +72,32 @@ const LATEST_ACTIVE_CTE: &str = "
         WHERE v.is_active = true
     )";
 
+/// Whether this database has the `node_keys` table. One sealed by a release
+/// before it does not: the boundary is crossed, and a node parked at it
+/// serves and dials, on that release's schema. There `nodes.pubkey` is the
+/// only key a node has.
+pub fn has_node_keys(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keys')",
+    )?
+    .query_row([], |row| row.get(0))
+}
+
 /// The active validator set at `height` (latest effective row per node
-/// wins), joined to the host's `nodes` table for keys and identity.
+/// wins), joined to the host's `nodes` and `node_keys` tables for identity
+/// and signing keys.
 pub fn get_validators(conn: &Connection, height: u64) -> Result<Vec<ValidatorEntry>, StoreError> {
+    let has_node_keys = has_node_keys(conn)?;
+    let key = if has_node_keys {
+        "(SELECT k.public_key FROM node_keys k
+          WHERE k.node_id = n.node_id AND k.purpose = 'sig'
+          ORDER BY k.generation DESC LIMIT 1)"
+    } else {
+        "n.pubkey"
+    };
     let sql = format!(
         "{LATEST_ACTIVE_CTE}
-        SELECT n.node_id, n.name, n.owner, n.pubkey
+        SELECT n.node_id, n.name, n.owner, {key}
         FROM active_validators av
         JOIN nodes n ON av.node_id = n.node_id"
     );
@@ -86,7 +107,11 @@ pub fn get_validators(conn: &Connection, height: u64) -> Result<Vec<ValidatorEnt
             node_id: row.get(0)?,
             name: row.get(1)?,
             owner: row.get(2)?,
-            pubkey: row.get(3)?,
+            pubkey: if has_node_keys {
+                signing_key(row, 3)?
+            } else {
+                row.get(3)?
+            },
         })
     })?;
     let mut out = Vec::new();
@@ -94,6 +119,19 @@ pub fn get_validators(conn: &Connection, height: u64) -> Result<Vec<ValidatorEnt
         out.push(row?);
     }
     Ok(out)
+}
+
+/// A validator's signing key, for the engine: Ed25519 only, and an error
+/// rather than a smaller set when it is missing or of another suite.
+fn signing_key(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<PubKey> {
+    let key: hopnet_crypto::PublicKeyBundle = row.get(column)?;
+    PubKey::from_bundle(&key).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Blob,
+            "validator key is not Ed25519".into(),
+        )
+    })
 }
 
 /// |active validator set| at `height`. Deliberately no `nodes` JOIN —
@@ -249,7 +287,9 @@ mod tests {
         // Interface shim: minimal host nodes table for the JOIN.
         conn.execute_batch(
             "CREATE TABLE nodes (node_id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-                                 owner INTEGER NOT NULL, pubkey BLOB NOT NULL);",
+                                 owner INTEGER NOT NULL);
+             CREATE TABLE node_keys (node_id INTEGER NOT NULL, generation INTEGER NOT NULL,
+                                     purpose TEXT NOT NULL, public_key BLOB NOT NULL);",
         )
         .unwrap();
         conn
@@ -259,8 +299,13 @@ mod tests {
         let key = SigningKey::from_bytes(&[node_id as u8; 32]);
         let pubkey = PubKey(key.verifying_key());
         conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-            params![node_id, format!("node-{node_id}"), &pubkey],
+            "INSERT INTO nodes (node_id, name, owner) VALUES (?, ?, 1)",
+            params![node_id, format!("node-{node_id}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO node_keys (node_id, generation, purpose, public_key) VALUES (?, 0, 'sig', ?)",
+            params![node_id, pubkey.bundle()],
         )
         .unwrap();
     }

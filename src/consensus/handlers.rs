@@ -533,11 +533,8 @@ mod leave_tests {
         for id in 1..=n_validators {
             let key = SigningKey::from_bytes(&[id as u8; 32]);
             let pubkey = crate::types::PubKey(key.verifying_key());
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                rusqlite::params![id, format!("node-{id}"), &pubkey],
-            )
-            .unwrap();
+            crate::db::nodes::insert_node_row(&conn, id, &format!("node-{id}"), 1, &pubkey)
+                .unwrap();
             conn.execute(
                 "INSERT INTO validators (effective_height, node_id, is_active) VALUES (10, ?, true)",
                 rusqlite::params![id],
@@ -856,11 +853,8 @@ mod vote_out_tests {
         for id in 1..=n_validators {
             let key = SigningKey::from_bytes(&[id as u8; 32]);
             let pubkey = crate::types::PubKey(key.verifying_key());
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                rusqlite::params![id, format!("node-{id}"), &pubkey],
-            )
-            .unwrap();
+            crate::db::nodes::insert_node_row(&conn, id, &format!("node-{id}"), 1, &pubkey)
+                .unwrap();
             conn.execute(
                 "INSERT INTO validators (effective_height, node_id, is_active) VALUES (10, ?, true)",
                 rusqlite::params![id],
@@ -992,11 +986,7 @@ mod activation_batch_tests {
         let add_node = |id: i32| {
             let key = SigningKey::from_bytes(&[id as u8; 32]);
             let pk = crate::types::PubKey(key.verifying_key());
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                rusqlite::params![id, format!("node-{id}"), &pk],
-            )
-            .unwrap();
+            crate::db::nodes::insert_node_row(&conn, id, &format!("node-{id}"), 1, &pk).unwrap();
         };
         for id in 1..=seated {
             add_node(id);

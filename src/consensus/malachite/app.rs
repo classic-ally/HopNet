@@ -203,10 +203,8 @@ impl HopNetApplication {
         let chain_id = hopnet_consensus::store::chain_id(db_tx)
             .map_err(|e| db_failure("chain id", &e))?
             .ok_or("no consensus genesis installed")?;
-        let node_keys = sig_keys(db_tx, "SELECT node_id, pubkey FROM nodes")
-            .map_err(|e| db_failure("node keys", &e))?;
-        let user_keys = sig_keys(db_tx, "SELECT user_id, pubkey FROM users")
-            .map_err(|e| db_failure("user keys", &e))?;
+        let node_keys = node_sig_keys(db_tx).map_err(|e| db_failure("node keys", &e))?;
+        let user_keys = user_sig_keys(db_tx).map_err(|e| db_failure("user keys", &e))?;
         for tx in block.data.transactions.iter() {
             if origin == ValidationOrigin::Live && !tx.is_chain_bound() {
                 return Err(format!("transaction {} is format 1", tx.rpc.function).into());
@@ -328,15 +326,27 @@ impl From<&str> for ValidateFailure {
     }
 }
 
-fn sig_keys(
-    db_tx: &rusqlite::Transaction<'_>,
-    sql: &str,
-) -> Result<HashMap<i32, hopnet_crypto::PublicKeyBundle>, rusqlite::Error> {
-    let mut stmt = db_tx.prepare_cached(sql)?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get(0)?, row.get::<_, crate::db::PubKey>(1)?.bundle()))
-    })?;
-    rows.collect()
+type SigKeys = HashMap<i32, hopnet_crypto::PublicKeyBundle>;
+
+/// Every node's current signing key.
+fn node_sig_keys(db_tx: &rusqlite::Transaction<'_>) -> Result<SigKeys, rusqlite::Error> {
+    // Ascending, so that a later generation replaces an earlier one.
+    db_tx
+        .prepare_cached(
+            "SELECT node_id, public_key FROM node_keys WHERE purpose = 'sig' ORDER BY generation",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// Every user's signing key.
+fn user_sig_keys(db_tx: &rusqlite::Transaction<'_>) -> Result<SigKeys, rusqlite::Error> {
+    db_tx
+        .prepare_cached("SELECT user_id, pubkey FROM users")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get::<_, crate::db::PubKey>(1)?.bundle()))
+        })?
+        .collect()
 }
 
 impl<C: DerefMut<Target = Connection> + 'static> Application<SqliteStorage<C>>

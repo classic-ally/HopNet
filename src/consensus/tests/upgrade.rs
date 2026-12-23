@@ -25,11 +25,7 @@ fn register_node(node: &MockNode) {
         ],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, 'n', 1, ?)",
-        rusqlite::params![node.node_id, &node.verifying_key],
-    )
-    .unwrap();
+    crate::db::nodes::insert_node_row(&conn, node.node_id, "n", 1, &node.verifying_key).unwrap();
 }
 
 fn attestation(node_id: i32, running: u32, staged: Option<u32>, height: u64) -> NodeStagedVersion {

@@ -157,17 +157,14 @@ impl MockNetwork {
                     .get()
                     .expect("Failed to get existing node DB");
 
-                existing_node_db
-                    .execute(
-                        "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, ?, ?)",
-                        rusqlite::params![
-                            i as i32,
-                            format!("node_{}", i),
-                            0,
-                            joining_node.verifying_key
-                        ],
-                    )
-                    .expect("Failed to insert joining node into existing node");
+                crate::db::nodes::insert_node_row(
+                    &existing_node_db,
+                    i as i32,
+                    &format!("node_{}", i),
+                    0,
+                    &joining_node.verifying_key,
+                )
+                .expect("Failed to insert joining node into existing node");
 
                 existing_node_db.execute(
                     "INSERT INTO validators (effective_height, node_id, is_active) VALUES (?, ?, ?)",
@@ -274,10 +271,7 @@ impl MockNetwork {
                 })?;
                 for row in rows {
                     let (node_id, name, owner, pubkey) = row?;
-                    dest_db.execute(
-                        "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, ?, ?)",
-                        rusqlite::params![node_id, name, owner, pubkey],
-                    )?;
+                    crate::db::nodes::insert_node_row(&dest_db, node_id, &name, owner, &pubkey)?;
                 }
                 Ok(())
             })
@@ -554,4 +548,14 @@ pub fn create_test_app_state() -> AppState {
         crate::db::PrivKey(signing_key),
         crate::db::PubKey(verifying_key),
     )
+}
+
+/// A bare user row, for fixtures whose nodes only need an owner.
+pub fn insert_test_user(conn: &rusqlite::Connection, user_id: i32) {
+    conn.execute(
+        "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
+         VALUES (?, ?, X'00', X'00', X'00', X'00')",
+        rusqlite::params![user_id, format!("user_{user_id}")],
+    )
+    .unwrap();
 }

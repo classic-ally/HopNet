@@ -35,8 +35,15 @@ pub async fn get_fragment_health_check(
 ) -> impl IntoResponse {
     let my_node_id = app_state.get_node_id().unwrap_or(-1);
 
-    let nodes: Vec<Node> = match crate::db::nodes::get_nodes(app_state.db_pool.get()) {
-        Ok(n) => n.into_iter().filter(|n| n.node_id != my_node_id).collect(),
+    let peers = app_state
+        .db_pool
+        .get()
+        .map_err(|e| e.to_string())
+        .and_then(|conn| {
+            crate::db::nodes::other_nodes(&conn, my_node_id).map_err(|e| e.to_string())
+        });
+    let peers = match peers {
+        Ok(peers) => peers,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -57,16 +64,12 @@ pub async fn get_fragment_health_check(
         }
     };
 
-    let total_nodes = nodes.len();
+    let total_nodes = peers.len();
     let mut tasks = Vec::new();
 
-    for node in &nodes {
+    for peer in peers {
         let comms = app_state.comms.clone();
-        let node_id = node.node_id;
-        let peer = hopnet_comms::PeerRef {
-            node_id,
-            pubkey: node.pubkey.0.to_bytes(),
-        };
+        let node_id = peer.node_id;
         let hash = fragment_hash;
 
         tasks.push(tokio::spawn(async move {

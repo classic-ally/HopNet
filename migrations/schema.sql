@@ -80,6 +80,18 @@ CREATE TABLE schema_ordinals (
     ordinal         INTEGER NOT NULL    -- a real position of that module's chain
 );
 
+CREATE TABLE node_keys (
+            node_id     INTEGER NOT NULL,
+            generation  INTEGER NOT NULL, -- 0: the key the node registered with
+            purpose     TEXT NOT NULL,    -- 'sig' or 'transport'
+            key_id      BLOB NOT NULL,    -- KeyId of public_key
+            public_key  BLOB NOT NULL,    -- canonical PublicKeyBundle (suite, key)
+
+            PRIMARY KEY (node_id, generation, purpose),
+            UNIQUE (purpose, key_id),
+            FOREIGN KEY (node_id) REFERENCES nodes(node_id)
+        );
+
 CREATE TABLE metrics (
                 from_node       INTEGER NOT NULL,
                 to_node         INTEGER NOT NULL,

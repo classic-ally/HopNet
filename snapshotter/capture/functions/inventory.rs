@@ -43,6 +43,17 @@ pub fn capture(
             "db::inventory::batch_query_fragment_inventory".into(),
             wrap(|| {
                 inventory::batch_query_fragment_inventory(pool.get(), &ctx.fragment_hashes, Some(3))
+                    .map(|sources| {
+                        // Named by node: a peer reference has no serialized form.
+                        sources
+                            .into_iter()
+                            .map(|(hash, peers)| {
+                                let peers: Vec<_> =
+                                    peers.iter().map(|p| (p.node_id, p.pubkey)).collect();
+                                (hash.to_hex(), peers)
+                            })
+                            .collect::<BTreeMap<_, _>>()
+                    })
             }),
         );
     }

@@ -394,13 +394,12 @@ fn probe_loopback_direct_connect() {
     for (me, other) in [(&a, &b), (&b, &a)] {
         let conn = me.app_state.db_pool.get().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-        conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 0, ?)",
-            rusqlite::params![
-                other.node_id,
-                format!("node_{}", other.node_id),
-                other.verifying_key
-            ],
+        crate::db::nodes::insert_node_row(
+            &conn,
+            other.node_id,
+            &format!("node_{}", other.node_id),
+            0,
+            &other.verifying_key,
         )
         .unwrap();
     }
@@ -1481,11 +1480,8 @@ fn straggler_rejoins_across_an_epoch_boundary() {
     let straggler_keys = crate::consensus::tests::MockUser::new(2);
     let prev_chain = {
         let conn = mesh.db_pool.get().unwrap();
-        conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (1, 'straggler', 0, ?)",
-            rusqlite::params![straggler_keys.verifying_key],
-        )
-        .unwrap();
+        crate::db::nodes::insert_node_row(&conn, 1, "straggler", 0, &straggler_keys.verifying_key)
+            .unwrap();
         conn.execute("UPDATE nodes SET running_version_code = 20260800", [])
             .unwrap();
         hopnet_consensus::store::meta_get(&conn, hopnet_consensus::store::META_CHAIN_ID)

@@ -74,14 +74,11 @@ fn peers(db_pool: &Pool<SqliteConnectionManager>, my_node_id: i32) -> Result<Vec
         .map_or(0u64, |h| h.0.saturating_add(1));
     let validators = crate::db::consensus::get_validators_with_conn(&conn, pending)
         .map_err(|e| format!("validators: {e:?}"))?;
-    Ok(validators
-        .into_iter()
-        .filter(|n| n.node_id != my_node_id)
-        .map(|n| PeerRef {
-            node_id: n.node_id,
-            pubkey: n.pubkey.0.to_bytes(),
-        })
-        .collect())
+    let peers = validators
+        .iter()
+        .map(|n| n.node_id)
+        .filter(|id| *id != my_node_id);
+    crate::db::nodes::dial_targets(&conn, peers).map_err(|e| format!("dial targets: {e}"))
 }
 
 /// How long the publisher trusts its cached peer list before re-reading the

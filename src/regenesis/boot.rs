@@ -1399,9 +1399,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         for id in [1i32, 2i32] {
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                params![id, format!("node{id}"), pubkey_blob(&key(id as u8))],
+            crate::db::nodes::insert_node_row(
+                &conn,
+                id,
+                &format!("node{id}"),
+                1,
+                &crate::db::PubKey(key(id as u8).verifying_key()),
             )
             .unwrap();
             conn.execute(
@@ -2085,9 +2088,12 @@ pub(crate) mod tests {
             crate::db::shared::apply_connection_pragmas(&conn).unwrap();
             conn.execute("DELETE FROM validators", []).unwrap();
             for id in [8i32, 9i32] {
-                conn.execute(
-                    "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                    params![id, format!("node{id}"), pubkey_blob(&key(id as u8))],
+                crate::db::nodes::insert_node_row(
+                    &conn,
+                    id,
+                    &format!("node{id}"),
+                    1,
+                    &crate::db::PubKey(key(id as u8).verifying_key()),
                 )
                 .unwrap();
                 conn.execute(
@@ -2922,7 +2928,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = sealed_db(dir.path());
         // Simulate the pre-chain sealed shape by reverting every
-        // post-baseline step: identity 0001 (schema_ordinals), storage
+        // post-baseline step: identity 0001 (schema_ordinals) and 0002
+        // (node_keys, derived again on the way back up), storage
         // 0002 (RFC-STORAGE-003: the goal column, its indexes, the
         // transition record), storage 0003 (the disk-truth columns),
         // storage 0004 (the held-fragment index), storage 0005 (the sweep
@@ -3004,6 +3011,7 @@ pub(crate) mod tests {
             FOREIGN KEY (photo_id) REFERENCES photos(id),
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
+                 DROP TABLE node_keys;
                  DROP TABLE schema_ordinals;
                  DROP TABLE hopnet_storage_sweep_rotations;
                  DROP TABLE hopnet_storage_local_uploads;
@@ -3080,8 +3088,8 @@ pub(crate) mod tests {
         {
             let conn = open(&db_path);
             conn.execute(
-                "UPDATE nodes SET pubkey = ? WHERE node_id = 1",
-                params![pubkey_blob(&key(8))],
+                "UPDATE node_keys SET public_key = ? WHERE node_id = 1 AND purpose = 'sig'",
+                params![crate::db::PubKey(key(8).verifying_key()).bundle()],
             )
             .unwrap();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")

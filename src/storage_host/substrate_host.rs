@@ -78,6 +78,14 @@ pub fn get_net(
     }
 }
 
+fn dial_targets(
+    conn: &rusqlite::Connection,
+    validators: &[crate::types::Node],
+) -> Result<Vec<PeerRef>, StorageError> {
+    crate::db::nodes::dial_targets(conn, validators.iter().map(|n| n.node_id))
+        .map_err(|e| StorageError::Host(format!("dial targets: {e}")))
+}
+
 impl StateReader for SubstrateHost {
     fn placement_inputs(&self) -> Result<PlacementInputs, StorageError> {
         // One scoped checkout for all placement inputs, dropped at return —
@@ -92,17 +100,12 @@ impl StateReader for SubstrateHost {
             .map_err(|e| StorageError::Host(format!("current height: {e:?}")))?;
         let validators = crate::db::consensus::get_validators_with_conn(&conn, height)
             .map_err(|e| StorageError::Host(format!("validators: {e:?}")))?;
+        let validators = dial_targets(&conn, &validators)?;
         let metrics = crate::db::metrics::get_all_node_metrics_with_conn(&conn, height)
             .map_err(|e| StorageError::Host(format!("node metrics: {e:?}")))?;
         Ok(PlacementInputs {
             height,
-            validators: validators
-                .into_iter()
-                .map(|n| PeerRef {
-                    node_id: n.node_id,
-                    pubkey: n.pubkey.0.to_bytes(),
-                })
-                .collect(),
+            validators,
             metrics: metrics.into_iter().map(Into::into).collect(),
         })
     }
@@ -115,17 +118,12 @@ impl StateReader for SubstrateHost {
             .map_err(|e| StorageError::Host(format!("pool checkout: {e}")))?;
         let validators = crate::db::consensus::get_validators_with_conn(&conn, height)
             .map_err(|e| StorageError::Host(format!("validators at {height}: {e:?}")))?;
+        let validators = dial_targets(&conn, &validators)?;
         let metrics = crate::db::metrics::get_all_node_metrics_with_conn(&conn, height)
             .map_err(|e| StorageError::Host(format!("node metrics at {height}: {e:?}")))?;
         Ok(PlacementInputs {
             height,
-            validators: validators
-                .into_iter()
-                .map(|n| PeerRef {
-                    node_id: n.node_id,
-                    pubkey: n.pubkey.0.to_bytes(),
-                })
-                .collect(),
+            validators,
             metrics: metrics.into_iter().map(Into::into).collect(),
         })
     }
@@ -147,27 +145,12 @@ impl StateReader for SubstrateHost {
         &self,
         fragment_hashes: &[Blake3Hash],
     ) -> Result<std::collections::HashMap<Blake3Hash, Vec<PeerRef>>, StorageError> {
-        let sources = crate::db::inventory::batch_query_fragment_inventory(
+        crate::db::inventory::batch_query_fragment_inventory(
             self.app_state.db_pool.get(),
             fragment_hashes,
             None,
         )
-        .map_err(|e| StorageError::Host(format!("fragment inventory: {e:?}")))?;
-        Ok(sources
-            .into_iter()
-            .map(|(hash, nodes)| {
-                (
-                    hash,
-                    nodes
-                        .into_iter()
-                        .map(|n| PeerRef {
-                            node_id: n.node_id,
-                            pubkey: n.pubkey.0.to_bytes(),
-                        })
-                        .collect(),
-                )
-            })
-            .collect())
+        .map_err(|e| StorageError::Host(format!("fragment inventory: {e:?}")))
     }
 
     fn all_peers(&self) -> Result<Vec<PeerRef>, StorageError> {
@@ -175,18 +158,13 @@ impl StateReader for SubstrateHost {
             .app_state
             .get_node_id()
             .map_err(|_| StorageError::Host("node id not set".to_string()))?;
-        let nodes = crate::db::nodes::get_all_nodes_as_connection_info(
-            self.app_state.db_pool.get(),
-            my_node_id,
-        )
-        .map_err(|e| StorageError::Host(format!("gossip nodes: {e:?}")))?;
-        Ok(nodes
-            .into_iter()
-            .map(|n| PeerRef {
-                node_id: n.node_id,
-                pubkey: n.pubkey.0.to_bytes(),
-            })
-            .collect())
+        let conn = self
+            .app_state
+            .db_pool
+            .get()
+            .map_err(|e| StorageError::Host(format!("pool checkout: {e}")))?;
+        crate::db::nodes::other_nodes(&conn, my_node_id)
+            .map_err(|e| StorageError::Host(format!("gossip nodes: {e}")))
     }
 
     fn pull_target(

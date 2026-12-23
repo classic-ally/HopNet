@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use tracing::debug;
 
 use crate::db::DatabaseError;
-use crate::types::{Blake3Hash, NodeConnectionInfo};
+use crate::types::Blake3Hash;
+use hopnet_comms::PeerRef;
 use hopnet_storage::SelfCheckFragments;
 
 // apply_self_check_updates moved to crate::storage_host::db_apply
@@ -106,7 +107,7 @@ pub fn batch_query_fragment_inventory(
     db_connection: Result<PooledConnection<SqliteConnectionManager>, r2d2::Error>,
     fragment_hashes: &[Blake3Hash],
     max_nodes_per_fragment: Option<usize>,
-) -> Result<HashMap<Blake3Hash, Vec<NodeConnectionInfo>>, DatabaseError> {
+) -> Result<HashMap<Blake3Hash, Vec<PeerRef>>, DatabaseError> {
     if fragment_hashes.is_empty() {
         return Ok(HashMap::new());
     }
@@ -122,9 +123,9 @@ pub fn batch_query_fragment_inventory(
                 .collect::<Vec<_>>()
                 .join(", ");
             let query = format!(
-                "SELECT fragment_hash, node_id, pubkey
+                "SELECT fragment_hash, node_id
                  FROM (
-                     SELECT fi.fragment_hash, fi.node_id, n.pubkey,
+                     SELECT fi.fragment_hash, fi.node_id,
                             ROW_NUMBER() OVER (PARTITION BY fi.fragment_hash
                                                ORDER BY fi.verified_height DESC NULLS LAST) as rn
                      FROM fragment_inventory fi
@@ -145,16 +146,17 @@ pub fn batch_query_fragment_inventory(
                 .query(rusqlite::params_from_iter(fragment_hashes.iter()))
                 .map_err(|_| DatabaseError::RecallError)?;
 
-            // Group results by fragment hash, constructing NodeConnectionInfo directly
-            let mut result: HashMap<Blake3Hash, Vec<NodeConnectionInfo>> = HashMap::new();
+            // Group results by fragment hash, constructing PeerRef directly
+            let mut result: HashMap<Blake3Hash, Vec<PeerRef>> = HashMap::new();
 
             while let Some(row) = rows.next().map_err(|_| DatabaseError::RecallError)? {
                 let fragment_hash: Blake3Hash =
                     row.get(0).map_err(|_| DatabaseError::RecallError)?;
-                let node_info = NodeConnectionInfo {
-                    node_id: row.get(1).map_err(|_| DatabaseError::RecallError)?,
-                    pubkey: row.get(2).map_err(|_| DatabaseError::RecallError)?,
-                };
+                let node_id: i32 = row.get(1).map_err(|_| DatabaseError::RecallError)?;
+                let pubkey = crate::db::nodes::transport_endpoint_id(&conn, node_id)
+                    .map_err(|_| DatabaseError::RecallError)?
+                    .ok_or(DatabaseError::RecallError)?;
+                let node_info = PeerRef { node_id, pubkey };
 
                 result.entry(fragment_hash).or_default().push(node_info);
             }
@@ -340,11 +342,7 @@ mod tests {
             // nodes.pubkey is UNIQUE — each fixture node needs its own key.
             let node_key = ed25519_dalek::SigningKey::from_bytes(&[100 + n as u8; 32]);
             let node_pubkey = crate::db::PubKey(node_key.verifying_key());
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                params![n, format!("n{n}"), &node_pubkey],
-            )
-            .unwrap();
+            crate::db::nodes::insert_node_row(&conn, n, &format!("n{n}"), 1, &node_pubkey).unwrap();
         }
         let blob = "01890a5d-ac96-774b-b9aa-9f8b24f0c9a1";
         conn.execute(
@@ -425,11 +423,7 @@ mod tests {
         for n in 1..=2 {
             let node_key = ed25519_dalek::SigningKey::from_bytes(&[100 + n as u8; 32]);
             let node_pubkey = crate::db::PubKey(node_key.verifying_key());
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, 1, ?)",
-                params![n, format!("n{n}"), &node_pubkey],
-            )
-            .unwrap();
+            crate::db::nodes::insert_node_row(&conn, n, &format!("n{n}"), 1, &node_pubkey).unwrap();
         }
         let blob = "01890a5d-ac96-774b-b9aa-9f8b24f0c9a1";
         conn.execute(

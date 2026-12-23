@@ -38,11 +38,7 @@ pub(crate) fn register_node(node: &MockNode) {
         ],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, 'n', 1, ?)",
-        rusqlite::params![node.node_id, &node.verifying_key],
-    )
-    .unwrap();
+    crate::db::nodes::insert_node_row(&conn, node.node_id, "n", 1, &node.verifying_key).unwrap();
 }
 
 /// Seat the node as a validator and give it a committed running version.
@@ -67,10 +63,10 @@ fn register_extra_seated(node: &MockNode, node_id: i32, running: Option<u32>) {
     // A distinct VALID encoded pubkey — get_validators decodes the blob.
     let extra_key = MockUser::new(node_id).verifying_key;
     let conn = node.app_state.db_pool.get().unwrap();
+    crate::db::nodes::insert_node_row(&conn, node_id, "extra", 1, &extra_key).unwrap();
     conn.execute(
-        "INSERT INTO nodes (node_id, name, owner, pubkey, running_version_code)
-         VALUES (?, 'extra', 1, ?, ?)",
-        rusqlite::params![node_id, &extra_key, running],
+        "UPDATE nodes SET running_version_code = ? WHERE node_id = ?",
+        rusqlite::params![running, node_id],
     )
     .unwrap();
     conn.execute(

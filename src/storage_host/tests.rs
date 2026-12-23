@@ -754,11 +754,7 @@ mod lifecycle_handlers {
         super::insert_dummy_user(&conn, 1);
         let node_key = ed25519_dalek::SigningKey::from_bytes(&[101u8; 32]);
         let node_pubkey = crate::db::PubKey(node_key.verifying_key());
-        conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (1, 'n1', 1, ?)",
-            rusqlite::params![&node_pubkey],
-        )
-        .unwrap();
+        crate::db::nodes::insert_node_row(&conn, 1, "n1", 1, &node_pubkey).unwrap();
         let db_tx = conn.transaction().unwrap();
         let handler = crate::storage_host::handlers::SelfCheckFragmentsHandler;
         handler

@@ -135,31 +135,6 @@ pub fn get_node_pubkey(
     }
 }
 
-pub fn get_all_node_pubkeys(
-    db_lock: &r2d2::PooledConnection<SqliteConnectionManager>,
-) -> Result<std::collections::HashMap<i32, PubKey>, DatabaseError> {
-    let mut stmt = db_lock
-        .prepare("SELECT node_id, pubkey FROM nodes")
-        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-    let rows = stmt
-        .query_map([], |row| {
-            let node_id: i32 = row.get(0)?;
-            let pubkey: PubKey = row.get(1)?;
-            Ok((node_id, pubkey))
-        })
-        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-    let mut map = std::collections::HashMap::new();
-    for row in rows {
-        let (node_id, pubkey) =
-            row.map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-        map.insert(node_id, pubkey);
-    }
-
-    Ok(map)
-}
-
 pub fn get_all_user_pubkeys(
     db_lock: &r2d2::PooledConnection<SqliteConnectionManager>,
 ) -> Result<std::collections::HashMap<i32, PubKey>, DatabaseError> {
@@ -330,19 +305,9 @@ mod tests {
         ).unwrap();
 
         // Insert test nodes
-        conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey)
-             VALUES (?, ?, ?, ?)",
-            params![1, "node1", 1, &node1_pubkey],
-        )
-        .unwrap();
+        crate::db::nodes::insert_node_row(&conn, 1, "node1", 1, &node1_pubkey).unwrap();
 
-        conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey)
-             VALUES (?, ?, ?, ?)",
-            params![2, "node2", 1, &node2_pubkey],
-        )
-        .unwrap();
+        crate::db::nodes::insert_node_row(&conn, 2, "node2", 1, &node2_pubkey).unwrap();
 
         // Activate validators at different heights
         conn.execute(
@@ -391,11 +356,7 @@ mod tests {
              VALUES (?, ?, ?, ?, ?, ?)",
             params![1, "test", &user_pubkey, &vec![0u8; 32], &vec![0u8; 44], &vec![0u8; 16]]
         ).unwrap();
-        conn.execute(
-            "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, ?, ?)",
-            params![1, "node1", 1, &node1_pubkey],
-        )
-        .unwrap();
+        crate::db::nodes::insert_node_row(&conn, 1, "node1", 1, &node1_pubkey).unwrap();
 
         let activation = i64::MAX as u64 - 10;
         conn.execute(

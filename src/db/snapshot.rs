@@ -24,6 +24,24 @@ pub const IDENTITY_SECTION: SectionSpec = SectionSpec {
     // v1: schema_ordinals joined (RFC-020 S3, step 0001) — node-local,
     //     so the wire shape is unchanged; the bump is the ordinal
     //     tracking chain position (ordinal IS format_version).
+    // v2: node_keys joined (RFC-028 Phase 2, step 0002) — replicated, so
+    //     identity@1 artifacts import through the frozen v1 spec below
+    //     before the step derives it from nodes.pubkey.
+    format_version: 2,
+    tables: &[
+        TableSpec::exported("sequences"),
+        TableSpec::exported("users"),
+        TableSpec::exported("nodes"),
+        TableSpec::exported("node_keys"),
+        TableSpec::exported("device_tokens"),
+    ],
+};
+
+/// The identity section as sealed from 2026.8.6 to 2026.10.15 (ordinal 1):
+/// no `node_keys`. FROZEN — the import mapping for identity@1 artifacts;
+/// step 0002 derives the table after import.
+pub const PRE_NODE_KEYS_IDENTITY_SECTION: SectionSpec = SectionSpec {
+    name: "identity",
     format_version: 1,
     tables: &[
         TableSpec::exported("sequences"),
@@ -177,6 +195,14 @@ pub fn resolve_import_plan(headers: &[(String, u32)]) -> Result<ImportPlan, Stri
                 plan.specs.push(&PRE_SPLIT_CONSENSUS_SECTION);
                 plan.expected.insert(name.clone(), *fv);
                 plan.targets.insert("consensus", 2);
+            }
+            "identity" if *fv == PRE_NODE_KEYS_IDENTITY_SECTION.format_version => {
+                // Covered-set bump (identity step 0002, RFC-028 Phase 2):
+                // identity@1 imports with the frozen v1 spec at ordinal 1,
+                // then step 0002 derives node_keys from nodes.pubkey.
+                plan.specs.push(&PRE_NODE_KEYS_IDENTITY_SECTION);
+                plan.expected.insert(name.clone(), *fv);
+                plan.targets.insert("identity", *fv);
             }
             "storage"
                 if *fv == hopnet_storage::store::PRE_GRANT_SNAPSHOT_SECTION.format_version =>
@@ -411,8 +437,8 @@ pub(crate) mod tests {
             "INSERT INTO sequences VALUES ('users', 2);
              INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
              VALUES (1, 'alice', X'AA01', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CC03', X'DD04');
-             INSERT INTO nodes VALUES (1, 'n1', 1, X'0A', 20260800, NULL, 3);
-             INSERT INTO nodes VALUES (2, 'n2', 1, X'0B', NULL, NULL, NULL);
+             INSERT INTO nodes VALUES (1, 'n1', 1, X'20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 20260800, NULL, 3);
+             INSERT INTO nodes VALUES (2, 'n2', 1, X'20BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', NULL, NULL, NULL);
              INSERT INTO metrics VALUES (1, 2, '2026-01-01T00:00:00Z', 10.5, 0.25, 0.125, 1000, 5, 1, 100, 50);
              INSERT INTO fragment_request_metrics VALUES (1, 1, 2, 5, 10, 9);
              INSERT INTO device_tokens VALUES ('dt1', 1, X'EE05', 'abcd', X'FF06');
@@ -470,9 +496,36 @@ pub(crate) mod tests {
             conn.execute_batch("INSERT INTO storage_view_transitions VALUES (3, X'A1');")
                 .unwrap();
         }
+        seed_node_keys(conn);
         seed_wraps(conn);
         seed_incoming_share(conn);
         seed_photo_wraps(conn);
+    }
+
+    /// The seeded nodes' generation-0 keys, where the shape has them
+    /// (identity step 0002 on).
+    fn seed_node_keys(conn: &rusqlite::Connection) {
+        let has_keys: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                                WHERE type = 'table' AND name = 'node_keys')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if !has_keys {
+            return;
+        }
+        for (node_id, key) in [(1, [0xAA; 32]), (2, [0xBB; 32])] {
+            let key = hopnet_crypto::PublicKeyBundle::ed25519_v1(key);
+            for purpose in ["sig", "transport"] {
+                conn.execute(
+                    "INSERT INTO node_keys VALUES (?, 0, ?, ?, ?)",
+                    rusqlite::params![node_id, purpose, key.key_id(), key],
+                )
+                .unwrap();
+            }
+        }
     }
 
     /// The seed's photo key wraps, all user 1's: a photo's metadata key, a
@@ -715,11 +768,11 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "4d1c8cc19071329b27338223ce4f17dd934cc76f9f7c925b27ca381b3d671843";
+    const EMPTY_TOP_HASH: &str = "9a03616f31ed3117e44c5a318a0d5ec846e8fd2697362e7498afc50a2cc1d90c";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
-            "e2ba132a65c3c66a588ff5b917ba0248a853fe317a85cd5ec40fad771ce35356",
+            "245d059c1d8fa6b05b37555ca409eb95b5291c89564f86ae5c2b5d99d32efea9",
         ),
         (
             "telemetry",
@@ -770,9 +823,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "15788eadcff708ac5218994262ce572487ff87d1c7845c0406f5fb9a8babf12f";
+        "84b8080f909cb414a9b3f65f5e79e96df58c7d3eeb123e995e088ce9bcb2886b";
     const SEEDED_ARTIFACT_HASH: &str =
-        "2854b10a040e3a04ce36b34065f727b741ff8dd6fea220d4adf575494427999e";
+        "307ab0b7e05749649e1fadc0a02a9fb796c08c0f17807b6a177b44f3bbd03b15";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -785,8 +838,9 @@ pub(crate) mod tests {
     // key, in place of the old placeholder bytes; + 154 for the pending
     // share's file access, a real bincode grant in place of one byte, and
     // its NULL display-name grant; + 250 for the photo metadata, library and
-    // invite wraps as real grants, and user 1's key at its real length.
-    const SEEDED_ARTIFACT_LEN: usize = 6004;
+    // invite wraps as real grants, and user 1's key at its real length;
+    // + 617 for the two nodes' keys at their real length and node_keys.
+    const SEEDED_ARTIFACT_LEN: usize = 6621;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently

@@ -940,22 +940,17 @@ async fn handle_as_forwarder(
     proposer: i32,
     conn: &mut r2d2::PooledConnection<SqliteConnectionManager>,
 ) -> (Vec<QueuedTransaction>, DispatchOutcome) {
-    let proposer_pubkey = {
-        let pubkeys = match db::get_all_node_pubkeys(conn) {
-            Ok(map) => map,
-            Err(_) => return (batch, DispatchOutcome::RetryAfterDelay),
-        };
-        match pubkeys.get(&proposer) {
-            Some(pubkey) => *pubkey,
-            None => {
-                tracing::error!("proposer node {} not in nodes table", proposer);
-                return (batch, DispatchOutcome::RetryAfterDelay);
-            }
+    let pubkey = match crate::db::nodes::transport_endpoint_id(conn, proposer) {
+        Ok(Some(pubkey)) => pubkey,
+        Ok(None) => {
+            tracing::error!("proposer node {} not in nodes table", proposer);
+            return (batch, DispatchOutcome::RetryAfterDelay);
         }
+        Err(_) => return (batch, DispatchOutcome::RetryAfterDelay),
     };
     let proposer_ref = hopnet_comms::PeerRef {
         node_id: proposer,
-        pubkey: proposer_pubkey.0.to_bytes(),
+        pubkey,
     };
 
     let transactions: Vec<Transaction> = batch.iter().map(|q| q.tx.clone()).collect();

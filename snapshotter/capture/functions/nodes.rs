@@ -32,8 +32,15 @@ pub fn capture(
         wrap(|| nodes::node_exists(pool.get(), 99)),
     );
 
+    let conn = pool.get().unwrap();
     results.insert(
-        "db::nodes::get_all_nodes_as_connection_info(exclude=0)".into(),
-        wrap(|| nodes::get_all_nodes_as_connection_info(pool.get(), 0)),
+        "db::nodes::other_nodes(exclude=0)".into(),
+        wrap(|| match nodes::other_nodes(&conn, 0) {
+            Ok(peers) => Ok(peers
+                .iter()
+                .map(|p| (p.node_id, p.pubkey))
+                .collect::<Vec<_>>()),
+            Err(_) => Err(hopnet::db::DatabaseError::RecallError),
+        }),
     );
 }

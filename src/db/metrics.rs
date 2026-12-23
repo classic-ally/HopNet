@@ -133,46 +133,6 @@ pub fn insert_metrics_batch(
     Ok(())
 }
 
-/// Get all network nodes excluding specified node (for metrics collection)
-pub fn get_nodes_to_measure(
-    db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
-    exclude_node_id: i32,
-) -> Result<Vec<crate::types::Node>, DatabaseError> {
-    match db_connection {
-        Ok(db_lock) => {
-            let mut stmt = db_lock
-                .prepare(
-                    "SELECT node_id, name, owner, pubkey
-                FROM nodes
-                WHERE node_id != ?
-                ORDER BY node_id",
-                )
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-            let nodes = stmt
-                .query_map([exclude_node_id], |row| {
-                    Ok(crate::types::Node {
-                        node_id: row.get(0)?,
-                        name: row.get(1)?,
-                        owner: row.get(2)?,
-                        pubkey: row.get(3)?,
-                    })
-                })
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?
-                .collect::<Result<Vec<crate::types::Node>, _>>()
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-            tracing::debug!(
-                "Found {} network nodes to measure (excluding node {})",
-                nodes.len(),
-                exclude_node_id
-            );
-            Ok(nodes)
-        }
-        Err(_) => Err(DatabaseError::LockError),
-    }
-}
-
 /// Computed node scores for placement algorithm
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NodeMetrics {
@@ -529,11 +489,8 @@ mod tests {
             // nodes.pubkey is UNIQUE — each fixture node needs its own key.
             let node_key = ed25519_dalek::SigningKey::from_bytes(&[100 + n as u8; 32]);
             let node_pubkey = crate::db::PubKey(node_key.verifying_key());
-            conn.execute(
-                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (?, ?, ?, ?)",
-                params![n, format!("node{n}"), 1, &node_pubkey],
-            )
-            .unwrap();
+            crate::db::nodes::insert_node_row(conn, n, &format!("node{n}"), 1, &node_pubkey)
+                .unwrap();
         }
     }
 
