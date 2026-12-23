@@ -287,7 +287,7 @@ pub fn wire_commit_signature_at_round(
         Address(address),
     );
     let sig = crate::signing::sign_vote(chain_id, key, &vote);
-    (address, crate::codec::WireSig(sig.0.to_bytes()))
+    (address, crate::codec::sig_to_wire(&sig))
 }
 
 #[cfg(test)]

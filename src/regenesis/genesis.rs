@@ -921,6 +921,33 @@ pub(crate) mod tests {
         );
     }
 
+    // Impact: the chain id of every epoch is this hash. A straggler on the
+    // previous release re-derives it with its own code, and every later
+    // epoch's record points back at it, so one changed byte in how the
+    // genesis block of an existing record is built splits the mesh there.
+    // Should: derive the pinned chain id for a fixed format-1 record.
+    #[test]
+    fn genesis_block_hash_golden() {
+        let record = EpochGenesisRecord {
+            format_version: 1,
+            epoch: 5,
+            required_version_code: 20261015,
+            prev_chain_id: [0x11; 32],
+            final_block_hash: [0x22; 32],
+            seal_height: 4321,
+            snapshot_hash: [0x33; 32],
+            quorum_profile: "bft".into(),
+            seated: vec![
+                (1, key(1).verifying_key().to_bytes()),
+                (2, key(2).verifying_key().to_bytes()),
+            ],
+        };
+        assert_eq!(
+            hex::encode(genesis_block_for(&record).unwrap().block_hash.0.as_bytes()),
+            "5b9629dc23421833e51afc33928309ff508ce539e7779789776c9cbf07ab85c5"
+        );
+    }
+
     // Impact: this is the identity every production node binds its ALPNs
     // with (RFC-025) — a wrong truncation partitions the mesh at TLS at
     // the enforcement release.
@@ -1035,7 +1062,10 @@ pub(crate) mod tests {
 
         // Tampered signature: flip one byte.
         let mut bad = cert.clone();
-        bad.signatures[0].1.0[0] ^= 1;
+        let mut flipped = bad.signatures[0].1.ed25519().unwrap();
+        flipped[0] ^= 1;
+        bad.signatures[0].1 =
+            hopnet_consensus::codec::WireSig::Tagged(hopnet_crypto::Sig::ed25519_v1(flipped));
         assert!(verify_lineage(&lineage.record, &final_block, &bad, &valset, &profile).is_err());
 
         // Sub-quorum: majority of 2 needs both signatures.

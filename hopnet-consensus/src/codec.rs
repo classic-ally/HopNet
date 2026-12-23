@@ -62,14 +62,34 @@ fn round_from_wire(v: i64) -> Result<Round, CodecError> {
     }
 }
 
-/// 64-byte signature on the wire. serde only derives array impls up to 32
-/// bytes, so this newtype serializes as a bytes blob.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WireSig(pub [u8; 64]);
+/// A signature on the wire. Everything signed from generation 2 on carries
+/// its suite; `Untagged` is the bare Ed25519 form earlier epochs wrote,
+/// kept as read so that their certificates re-encode byte for byte.
+///
+/// The two forms tell themselves apart by length: 64 bytes is untagged, and
+/// no canonical `Sig` is that short.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireSig {
+    Untagged([u8; 64]),
+    Tagged(hopnet_crypto::Sig),
+}
+
+impl WireSig {
+    /// The Ed25519 signature, the only suite consensus accepts.
+    pub fn ed25519(&self) -> Option<[u8; 64]> {
+        match self {
+            WireSig::Untagged(bytes) => Some(*bytes),
+            WireSig::Tagged(sig) => sig.as_legacy_bytes(),
+        }
+    }
+}
 
 impl Serialize for WireSig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
+        match self {
+            WireSig::Untagged(bytes) => serializer.serialize_bytes(bytes),
+            WireSig::Tagged(sig) => serializer.serialize_bytes(&sig.to_bytes()),
+        }
     }
 }
 
@@ -79,19 +99,21 @@ impl<'de> Deserialize<'de> for WireSig {
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = WireSig;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("64 signature bytes")
+                f.write_str("a suite-tagged signature, or 64 untagged bytes")
             }
             fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<WireSig, E> {
-                let arr: [u8; 64] = v
-                    .try_into()
-                    .map_err(|_| E::custom("signature must be exactly 64 bytes"))?;
-                Ok(WireSig(arr))
+                if let Ok(untagged) = v.try_into() {
+                    return Ok(WireSig::Untagged(untagged));
+                }
+                hopnet_crypto::Sig::from_bytes(v)
+                    .map(WireSig::Tagged)
+                    .map_err(E::custom)
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<WireSig, A::Error> {
-                let mut bytes = Vec::with_capacity(64);
+                let mut bytes = Vec::with_capacity(66);
                 while let Some(b) = seq.next_element::<u8>()? {
                     bytes.push(b);
                 }
@@ -102,12 +124,14 @@ impl<'de> Deserialize<'de> for WireSig {
     }
 }
 
-fn sig_to_wire(s: &Sig) -> WireSig {
-    WireSig(s.0.to_bytes())
+pub(crate) fn sig_to_wire(s: &Sig) -> WireSig {
+    WireSig::Tagged(hopnet_crypto::Sig::ed25519_v1(s.0.to_bytes()))
 }
 
-fn sig_from_wire(b: &WireSig) -> Sig {
-    Sig(ed25519_dalek::Signature::from_bytes(&b.0))
+fn sig_from_wire(w: &WireSig) -> Result<Sig, CodecError> {
+    w.ed25519()
+        .map(|bytes| Sig(ed25519_dalek::Signature::from_bytes(&bytes)))
+        .ok_or(CodecError::Invalid("signature suite"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +204,7 @@ impl TryFrom<&WireVote> for SignedVote {
             voter: Address(w.voter),
             extension: None,
         };
-        Ok(SignedMessage::new(vote, sig_from_wire(&w.signature)))
+        Ok(SignedMessage::new(vote, sig_from_wire(&w.signature)?))
     }
 }
 
@@ -221,7 +245,7 @@ impl TryFrom<&WireProposal> for SignedProposal {
             pol_round: round_from_wire(w.pol_round)?,
             proposer: Address(w.proposer),
         };
-        Ok(SignedMessage::new(proposal, sig_from_wire(&w.signature)))
+        Ok(SignedMessage::new(proposal, sig_from_wire(&w.signature)?))
     }
 }
 
@@ -304,11 +328,13 @@ impl TryFrom<&WireCommitCertificate> for CommitCertificate<HopNetContext> {
             commit_signatures: w
                 .signatures
                 .iter()
-                .map(|(addr, sig)| CommitSignature {
-                    address: Address(*addr),
-                    signature: sig_from_wire(sig),
+                .map(|(addr, sig)| {
+                    Ok(CommitSignature {
+                        address: Address(*addr),
+                        signature: sig_from_wire(sig)?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, CodecError>>()?,
         })
     }
 }
@@ -347,11 +373,13 @@ impl TryFrom<&WirePolkaCertificate> for PolkaCertificate<HopNetContext> {
             polka_signatures: w
                 .signatures
                 .iter()
-                .map(|(addr, sig)| PolkaSignature {
-                    address: Address(*addr),
-                    signature: sig_from_wire(sig),
+                .map(|(addr, sig)| {
+                    Ok(PolkaSignature {
+                        address: Address(*addr),
+                        signature: sig_from_wire(sig)?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, CodecError>>()?,
         })
     }
 }
@@ -427,7 +455,7 @@ impl TryFrom<&WireRoundCertificate> for RoundCertificate<HopNetContext> {
                             Some(h) => NilOrVal::Val(h),
                         },
                         address: Address(rs.address),
-                        signature: sig_from_wire(&rs.signature),
+                        signature: sig_from_wire(&rs.signature)?,
                     })
                 })
                 .collect::<Result<Vec<_>, CodecError>>()?,

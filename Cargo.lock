@@ -3079,6 +3079,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hopnet-common",
+ "hopnet-crypto",
  "rusqlite",
  "serde",
  "tokio",

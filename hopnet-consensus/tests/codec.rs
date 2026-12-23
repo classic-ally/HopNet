@@ -8,7 +8,7 @@ mod common;
 use common::{chain_id, key, valset};
 use hopnet_consensus::codec::{
     decode, encode, SignedProposal, SignedVote, WireCommitCertificate, WireConsensusMsg,
-    WireProposal, WireProposedValue, WireVote, WireWalEntry,
+    WireProposal, WireProposedValue, WireSig, WireVote, WireWalEntry,
 };
 use hopnet_consensus::context::ConsensusProposal;
 use hopnet_consensus::signing::{sign_proposal, sign_vote};
@@ -236,12 +236,48 @@ fn golden_bytes_wire_vote() {
     );
     let bytes = encode(&WireVote::from(&sv)).unwrap();
 
-    let expected_hex = "01070201201111111111111111111111111111111111111111111111111111111111111111064022222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222";
+    let expected_hex = "010702012011111111111111111111111111111111111111111111111111111111111111110642000122222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222";
     assert_eq!(
         hex::encode(&bytes),
         expected_hex,
         "wire format drifted — if intentional, bump the format and update this golden"
     );
+}
+
+// Impact: certificates of earlier epochs sit in lineage records forever and
+// a straggler on the previous release compares their bytes; reading one and
+// writing it back must not upgrade it.
+// Should: read an untagged signature, write back its exact bytes, and carry
+// the same Ed25519 signature as the tagged form.
+#[test]
+fn untagged_signature_reencodes_unchanged() {
+    let mut old = vec![64u8];
+    old.extend_from_slice(&[0x22; 64]);
+    let sig: WireSig = decode(&old).unwrap();
+    assert_eq!(sig, WireSig::Untagged([0x22; 64]));
+    assert_eq!(encode(&sig).unwrap(), old);
+
+    let tagged = WireSig::Tagged(hopnet_crypto::Sig::ed25519_v1([0x22; 64]));
+    let bytes = encode(&tagged).unwrap();
+    assert_eq!(bytes[..3], [66, 0x00, 0x01], "length, then the suite");
+    assert_eq!(decode::<WireSig>(&bytes).unwrap(), tagged);
+    assert_eq!(sig.ed25519(), tagged.ed25519());
+}
+
+// Should not: decode a signature of a reserved or unknown suite, or of the
+// wrong length.
+#[test]
+fn malformed_wire_signatures_are_refused() {
+    let with_len = |body: Vec<u8>| {
+        let mut out = vec![body.len() as u8];
+        out.extend(body);
+        out
+    };
+    let mut unknown_suite = vec![0xff, 0xff];
+    unknown_suite.extend_from_slice(&[0x22; 64]);
+    for bad in [unknown_suite, vec![0x22; 63], vec![0x22; 65], vec![]] {
+        assert!(decode::<WireSig>(&with_len(bad)).is_err());
+    }
 }
 
 // Should: expose the message height for host lag detection on every variant.
