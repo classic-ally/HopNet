@@ -137,20 +137,27 @@ impl TestScenario for GracefulLeave {
             "https://{}:{}/api/consensus/leave",
             leaver.ip_address, leaver.port
         );
-        let leave_ok = client
+        let (leave_ok, refusal) = match client
             .post(&leave_url)
             .header("Authorization", format!("Bearer {}", leaver.jwt_token))
             .timeout(Duration::from_secs(90))
             .send()
             .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
+        {
+            Ok(r) if r.status().is_success() => (true, None),
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                (false, Some(format!("{status}: {body}")))
+            }
+            Err(e) => (false, Some(e.to_string())),
+        };
         print_and_add_check(
             &mut result,
             Check {
                 name: format!("POST /consensus/leave (node {leaver_id}) commits"),
                 passed: leave_ok,
-                detail: None,
+                detail: refusal,
             },
         );
 
