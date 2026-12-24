@@ -197,30 +197,13 @@ impl HopNetApplication {
         }
 
         // Per-transaction signature verification against the registered
-        // keys, under this epoch's chain id. Format-1 signatures bind
-        // neither chain nor nonce, so nothing new may carry one; a decided
-        // block being replayed is judged by its certificate.
-        let chain_id = hopnet_consensus::store::chain_id(db_tx)
-            .map_err(|e| db_failure("chain id", &e))?
-            .ok_or("no consensus genesis installed")?;
-        let node_keys = node_sig_keys(db_tx).map_err(|e| db_failure("node keys", &e))?;
-        let user_keys = user_sig_keys(db_tx).map_err(|e| db_failure("user keys", &e))?;
+        // keys, under this epoch's chain id. A decided block being replayed
+        // may carry format 1: its certificate judges it.
+        let verifier = TxVerifier::load(db_tx)?;
         for tx in block.data.transactions.iter() {
-            if origin == ValidationOrigin::Live && !tx.is_chain_bound() {
-                return Err(format!("transaction {} is format 1", tx.rpc.function).into());
-            }
-            let node_id = tx.submitter_node();
-            let key = node_keys
-                .get(&node_id)
-                .ok_or_else(|| format!("unknown submitter node {node_id}"))?;
-            tx.verify_signature(&chain_id, key)
-                .map_err(|_| format!("bad node signature (node {node_id})"))?;
-            if let Some(user_id) = tx.user_id() {
-                let key = user_keys
-                    .get(&user_id)
-                    .ok_or_else(|| format!("unknown user {user_id}"))?;
-                tx.verify_user_signature(&chain_id, key)
-                    .map_err(|_| format!("bad user signature (user {user_id})"))?;
+            match origin {
+                ValidationOrigin::Live => verifier.check_new(tx)?,
+                ValidationOrigin::Sync => verifier.check_signatures(tx)?,
             }
         }
 
@@ -328,21 +311,76 @@ impl From<&str> for ValidateFailure {
 
 type SigKeys = HashMap<i32, hopnet_crypto::PublicKeyBundle>;
 
+/// The signature check every live transaction must pass, against committed
+/// state: this epoch's chain id and the registered keys. The validator, the
+/// proposer and the forward receiver share it: whatever one lets through and
+/// another refuses costs the proposer its whole block.
+pub(crate) struct TxVerifier {
+    chain_id: engine::Blake3Hash,
+    node_keys: SigKeys,
+    user_keys: SigKeys,
+}
+
+impl TxVerifier {
+    fn load(conn: &Connection) -> Result<Self, ValidateFailure> {
+        Ok(Self {
+            chain_id: hopnet_consensus::store::chain_id(conn)
+                .map_err(|e| db_failure("chain id", &e))?
+                .ok_or("no consensus genesis installed")?,
+            node_keys: node_sig_keys(conn).map_err(|e| db_failure("node keys", &e))?,
+            user_keys: user_sig_keys(conn).map_err(|e| db_failure("user keys", &e))?,
+        })
+    }
+
+    /// The verifier for work this node is about to pool or propose.
+    pub(crate) fn for_new_work(conn: &Connection) -> Result<Self, String> {
+        Self::load(conn).map_err(|e| match e {
+            ValidateFailure::Transient(reason) | ValidateFailure::Semantic(reason) => reason,
+        })
+    }
+
+    /// Both signatures under this chain. Format-1 signatures bind neither
+    /// chain nor nonce, so nothing new may carry one.
+    pub(crate) fn check_new(&self, tx: &Transaction) -> Result<(), String> {
+        if !tx.is_chain_bound() {
+            return Err(format!("transaction {} is format 1", tx.rpc.function));
+        }
+        self.check_signatures(tx)
+    }
+
+    fn check_signatures(&self, tx: &Transaction) -> Result<(), String> {
+        let node_id = tx.submitter_node();
+        let key = self
+            .node_keys
+            .get(&node_id)
+            .ok_or_else(|| format!("unknown submitter node {node_id}"))?;
+        tx.verify_signature(&self.chain_id, key)
+            .map_err(|_| format!("bad node signature (node {node_id})"))?;
+        if let Some(user_id) = tx.user_id() {
+            let key = self
+                .user_keys
+                .get(&user_id)
+                .ok_or_else(|| format!("unknown user {user_id}"))?;
+            tx.verify_user_signature(&self.chain_id, key)
+                .map_err(|_| format!("bad user signature (user {user_id})"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Every node's current signing key.
-fn node_sig_keys(db_tx: &rusqlite::Transaction<'_>) -> Result<SigKeys, rusqlite::Error> {
+fn node_sig_keys(conn: &Connection) -> Result<SigKeys, rusqlite::Error> {
     // Ascending, so that a later generation replaces an earlier one.
-    db_tx
-        .prepare_cached(
-            "SELECT node_id, public_key FROM node_keys WHERE purpose = 'sig' ORDER BY generation",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect()
+    conn.prepare_cached(
+        "SELECT node_id, public_key FROM node_keys WHERE purpose = 'sig' ORDER BY generation",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
 }
 
 /// Every user's signing key.
-fn user_sig_keys(db_tx: &rusqlite::Transaction<'_>) -> Result<SigKeys, rusqlite::Error> {
-    db_tx
-        .prepare_cached("SELECT user_id, pubkey FROM users")?
+fn user_sig_keys(conn: &Connection) -> Result<SigKeys, rusqlite::Error> {
+    conn.prepare_cached("SELECT user_id, pubkey FROM users")?
         .query_map([], |row| {
             Ok((row.get(0)?, row.get::<_, crate::db::PubKey>(1)?.bundle()))
         })?
@@ -594,6 +632,11 @@ pub(crate) fn build_value_with_budget(
     let now = chrono::Utc::now();
     let max_proposable_age = MAX_TRANSACTION_AGE - PROPOSAL_AGE_MARGIN;
 
+    // Signatures: whatever the validators would refuse costs the block it rides
+    // in, and every block after it while it stays pooled. Checked before the
+    // write lock below is taken.
+    let verifier = TxVerifier::for_new_work(conn)?;
+
     let mut survivors: Vec<(usize, &Transaction)> = Vec::new();
     for (i, tx) in candidates.iter().enumerate() {
         if committed.contains(&tx.nonce.to_string()) {
@@ -626,6 +669,13 @@ pub(crate) fn build_value_with_budget(
                     max_proposable_age.num_seconds()
                 )),
             ));
+        } else if let Err(reason) = verifier.check_new(tx) {
+            tracing::warn!(
+                height = height.0,
+                function = %tx.rpc.function,
+                "dropped a transaction the validators would refuse: {reason}"
+            );
+            rejected.push((i, crate::consensus::queue::RejectReason::Permanent(reason)));
         } else {
             survivors.push((i, tx));
         }

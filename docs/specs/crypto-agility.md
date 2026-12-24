@@ -591,9 +591,13 @@ Status: done [x] (`hopnet-consensus/src/transaction.rs`).
 - **Epoch binding**
   - `chain_id` rebinds at every regenesis, so a transaction signed in
     epoch E is invalid in E+1
-  - nothing is in flight across the boundary: the pool is in memory, the
+  - a node's own pool does not cross the boundary: it is in memory, the
     boundary restarts the process, and the moratorium and sealed phases
     already answer with retryable errors
+  - a node still on epoch E can forward to one already in E+1. The receiver
+    checks both signatures before pooling and answers with a retry; the
+    proposer runs the validators' signature check too, since one
+    transaction they refuse voids its whole block
   - a process reads its chain id once: an epoch lasts at least as long
   - the epoch-1 genesis transaction signs with a zero chain id: its block
     defines the real one

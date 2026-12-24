@@ -164,3 +164,105 @@ fn forwarded_work_is_refused_only_during_a_boundary_and_only_when_new() {
     );
     assert!(moratorium_refusal(None, "attest_fragments", || false).is_none());
 }
+
+/// A chain this node is not on: the epoch a straggler still signs for.
+const OTHER_CHAIN: [u8; 32] = [7; 32];
+
+/// A transaction whose handler accepts it, correctly signed for `chain_id`.
+fn signed_for(
+    network: &MockNetwork,
+    chain_id: &hopnet_consensus::types::Blake3Hash,
+) -> Transaction {
+    let node = &network.nodes[0];
+    Transaction::new(
+        chain_id,
+        "test.budget_noop".to_string(),
+        Vec::new(),
+        node.node_id,
+        &node.signing_key,
+    )
+    .expect("sign transaction")
+}
+
+// Impact: signatures bind the epoch's chain. A straggler's transaction,
+// signed under the previous epoch and forwarded across the boundary, was
+// pooled unchecked and rode in every block the receiver proposed; each was
+// refused, so nothing submitted at the receiver could commit. Rejected would
+// be the wrong answer: a mount turns it into "file exists".
+// Should: answer a transaction signed for another chain with a retry.
+// Should not: pool it.
+#[test]
+fn a_forward_signed_for_another_epoch_is_refused_and_not_pooled() {
+    let network = MockNetwork::setup_with_validators(3);
+    let app_state = &network.nodes[0].app_state;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let response = rt.block_on(crate::consensus::rpc::handle_transaction_forward(
+        crate::consensus::rpc::TransactionForwardRequest {
+            transactions: vec![signed_for(
+                &network,
+                &hopnet_consensus::types::Blake3Hash::from_bytes(OTHER_CHAIN),
+            )],
+            height: 1,
+        },
+        app_state,
+    ));
+    assert!(
+        matches!(
+            response.results.as_slice(),
+            [TransactionForwardResult::Retry { reason }] if reason.contains("bad node signature")
+        ),
+        "{:?}",
+        response.results
+    );
+    assert_eq!(app_state.consensus_queue.pending_pool().staged_len(), 0);
+}
+
+// Impact: the proposer never re-validates its own block, so a transaction
+// the validators refuse must not reach it: one voids the whole block, round
+// after round, for as long as it stays pooled.
+// Should: drop a badly signed transaction for good and still propose the
+// good one beside it, in a block the validators accept.
+#[test]
+fn a_badly_signed_transaction_does_not_poison_the_proposal() {
+    use crate::consensus::malachite::app::build_value;
+    use crate::consensus::queue::RejectReason;
+    use crate::consensus::tests::byzantine::validate_at_height_1;
+    use hopnet_consensus::{Round, context::Height, traits::ValidationVerdict};
+
+    let network = MockNetwork::setup_with_validators(1);
+    let app_state = &network.nodes[0].app_state;
+    let mut conn = app_state.db_pool.get().expect("pool");
+    let good = signed_for(&network, &network.nodes[0].chain_id());
+
+    let built = build_value(
+        app_state,
+        &mut conn,
+        Height(1),
+        Round::new(0),
+        vec![
+            signed_for(
+                &network,
+                &hopnet_consensus::types::Blake3Hash::from_bytes(OTHER_CHAIN),
+            ),
+            good.clone(),
+        ],
+    )
+    .expect("build_value");
+    assert!(
+        matches!(built.rejected.as_slice(), [(0, RejectReason::Permanent(_))]),
+        "{:?}",
+        built.rejected
+    );
+    let proposed = built.block.data.transactions.to_vec();
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].nonce, good.nonce);
+    drop(conn);
+    assert_eq!(
+        validate_at_height_1(app_state, proposed),
+        ValidationVerdict::Valid
+    );
+}

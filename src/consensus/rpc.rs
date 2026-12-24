@@ -89,6 +89,16 @@ pub async fn handle_transaction_forward(
         .ok()
         .and_then(|conn| crate::db::regenesis::read_regenesis_state(&conn).ok())
         .filter(|state| state.phase != crate::db::regenesis::RegenesisPhase::Normal);
+    // A signature binds this epoch's chain, and a sender still on the epoch
+    // before signs for that one. Nothing it signed can commit here, and pooled
+    // it would void every block this node proposes. Retry, not Rejected: the
+    // work is not at fault, its sender is behind, and a submitter told
+    // "rejected" takes that as final.
+    let verifier = app_state
+        .db_pool
+        .get()
+        .map_err(|e| format!("pool: {e}"))
+        .and_then(|conn| super::malachite::app::TxVerifier::for_new_work(&conn));
     let pool = app_state.consensus_queue.pending_pool();
 
     for (i, tx) in req.transactions.into_iter().enumerate() {
@@ -102,6 +112,16 @@ pub async fn handle_transaction_forward(
         } else if let Some(reason) = moratorium_refusal(boundary.as_ref(), &tx.rpc.function, || {
             pool.contains_nonce(&tx.nonce)
         }) {
+            results_map[i] = Some(TransactionForwardResult::Retry { reason });
+        } else if let Err(reason) = verifier
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|v| v.check_new(&tx))
+        {
+            tracing::debug!(
+                function = %tx.rpc.function,
+                "refused a forwarded transaction: {reason}"
+            );
             results_map[i] = Some(TransactionForwardResult::Retry { reason });
         } else {
             pending_indices.push(i);

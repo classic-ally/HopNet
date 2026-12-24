@@ -575,8 +575,9 @@ impl ConsensusQueue {
         results
     }
 
-    /// Enqueue forwarded transactions (from another node). Skips pre-validation
-    /// since the submitting node already validated and the leader's preflight will catch issues.
+    /// Enqueue forwarded transactions (from another node). Skips pre-validation:
+    /// the receiver (`rpc::handle_transaction_forward`) has already checked each
+    /// signature against this epoch, and the leader's preflight does the rest.
     /// The moratorium gate runs before this, at the receiver
     /// (`rpc::handle_transaction_forward`): a forwarder's own gate reads its
     /// own committed phase, which is stale while it syncs toward the tip.
