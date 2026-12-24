@@ -2043,13 +2043,25 @@ impl TestScenario for ReleaseCrossing {
         //    previous release's unsealed epoch-1 database. It must notice
         //    the boundary, fetch the artifact the previous release sealed,
         //    stage it and ask for its restart...
+        //    On its old launch root, seed-guard would keep the previous
+        //    release's binary (the mesh it knows never agreed to this one)
+        //    under this build's claimed version: give it a fresh one, as a
+        //    node installed without the launcher would be.
+        let straggler_env: Vec<(&str, &str)> = crossed_env
+            .iter()
+            .copied()
+            .chain([(
+                "HOPNET_ORCH_LAUNCH_ROOT",
+                "/root/.local/share/hopnet/.launch-straggler",
+            )])
+            .collect();
         let since = event_mark();
         recreate_node_with_env(
             &docker,
             mesh_id,
             straggler.node_id,
             Some(&new_image),
-            crossed_env,
+            &straggler_env,
         )
         .await?;
         let code = wait_for_exit_code(
@@ -2076,6 +2088,18 @@ impl TestScenario for ReleaseCrossing {
         // ...then its boot (the restart policy's) builds epoch 2 from
         // that artifact.
         let rejoined = reauth_node(&docker, mesh_id, &straggler).await?;
+        let running = format!("hopnet launch: running v{}", env!("CARGO_PKG_VERSION"));
+        let logs =
+            crate::tests::version_enforcement::container_logs(&docker, mesh_id, straggler.node_id)
+                .await?;
+        print_and_add_check(
+            &mut result,
+            Check {
+                name: "The straggler runs this build's binary, not just its version".to_string(),
+                passed: logs.contains(&running),
+                detail: None,
+            },
+        );
         let on_epoch2 = wait_for_epoch(&rejoined, "2", Duration::from_secs(180)).await?;
         let v = regenesis_status(&rejoined).await?;
         let joined = on_epoch2 && v["boundary_error"].is_null() && ordinal_map(&v) == expected;

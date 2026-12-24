@@ -3,6 +3,8 @@ use bollard::Docker;
 use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
 
+use hopnet_comms::alpn::{COMPAT_HEAD, compat_floor};
+
 use crate::tests::files::upload_file;
 use crate::tests::{Check, NodeInfo, TestResult, TestScenario, print_and_add_check};
 
@@ -161,7 +163,8 @@ impl TestScenario for MixedVersionMesh {
             let pong = &row["pong"];
             if pong["skew"] == true {
                 named = pong["version"] == SKEW_VERSION && pong["stranded"] == false;
-                window_pinned = pong["floor"] == 0 && pong["head"] == 1;
+                window_pinned =
+                    pong["floor"] == compat_floor(COMPAT_HEAD) && pong["head"] == COMPAT_HEAD;
                 let seen = row["seen_age_ms"].as_u64().unwrap_or(u64::MAX);
                 let contact = row["age_ms"].as_u64().unwrap_or(0);
                 clocks_split = seen < 10_000 && contact > seen;
