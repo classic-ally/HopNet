@@ -3,6 +3,7 @@ use bollard::Docker;
 use reqwest::Client;
 use std::time::{Duration, Instant};
 
+use crate::tests::crossing_data::Stage;
 use crate::tests::files::upload_file;
 use crate::tests::multi_user::fetch_state_snapshots;
 use crate::tests::persistence::{start_node, wait_for_node_ready};
@@ -2122,7 +2123,7 @@ impl TestScenario for ReleaseCrossing {
         let mut all_nodes = crossed.clone();
         all_nodes.push(rejoined);
         for node in &all_nodes {
-            data.check_reads(&mut result, node).await;
+            data.check_reads(&mut result, node, Stage::Seeded).await;
         }
         data.check_continues(&mut result, &all_nodes).await;
 
@@ -2191,7 +2192,7 @@ impl TestScenario for ReleaseCrossing {
         let tip = decided_height(&everyone[0]).await.unwrap_or(second_seal);
         let (converged, heights) = wait_for_convergence(&everyone, tip, 180).await;
         for node in &everyone {
-            data.check_reads(&mut result, node).await;
+            data.check_reads(&mut result, node, Stage::Continued).await;
         }
         let snapshots = fetch_state_snapshots(&everyone).await?;
         let (coherent, detail) = coherence(&snapshots);

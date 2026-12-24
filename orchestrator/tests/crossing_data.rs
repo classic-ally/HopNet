@@ -26,8 +26,19 @@ const ACCEPTED: &str = "shared-before-upgrade.txt";
 const ACCEPTED_BYTES: &[u8] = b"shared and accepted on the previous release";
 const PENDING: &str = "pending across upgrade é.txt";
 const PENDING_BYTES: &[u8] = b"shared on the previous release, accepted on this one";
+/// What `check_continues` turns the accepted share's file into.
+const EDITED_BYTES: &[u8] = b"edited on this build";
 const LIBRARY: &str = "Library before upgrade";
 const WAIT: Duration = Duration::from_secs(60);
+
+/// How far the seeded data has come when it is read back.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    /// As the previous release left it.
+    Seeded,
+    /// After `check_continues`: file edited, share and invite accepted.
+    Continued,
+}
 
 /// Everything needed to read the seeded data back after the crossing.
 pub(crate) struct SeededData {
@@ -157,7 +168,16 @@ impl SeededData {
     /// Read everything back on one crossed node, as each user. Changes
     /// nothing, so every node can be asked in turn. `owner` carries the
     /// owner's session on that node.
-    pub(crate) async fn check_reads(&self, result: &mut TestResult, owner: &NodeInfo) {
+    pub(crate) async fn check_reads(
+        &self,
+        result: &mut TestResult,
+        owner: &NodeInfo,
+        stage: Stage,
+    ) {
+        let (shared_bytes, carol_status) = match stage {
+            Stage::Seeded => (ACCEPTED_BYTES, "invited"),
+            Stage::Continued => (EDITED_BYTES, "member"),
+        };
         let client = crate::insecure_client();
         let n = owner.node_id;
         let logins = async {
@@ -178,9 +198,9 @@ impl SeededData {
         };
 
         let files = async {
-            expect_file(owner, &format!("/{ACCEPTED}"), ACCEPTED_BYTES).await?;
+            expect_file(owner, &format!("/{ACCEPTED}"), shared_bytes).await?;
             expect_file(owner, &format!("/{PENDING}"), PENDING_BYTES).await?;
-            expect_file(&bob, &format!("/{ACCEPTED}"), ACCEPTED_BYTES).await
+            expect_file(&bob, &format!("/{ACCEPTED}"), shared_bytes).await
         }
         .await;
         record(
@@ -190,22 +210,39 @@ impl SeededData {
             |_| None,
         );
 
-        let pending = async {
-            let share = pending_share(&bob).await?;
-            let name = share["display_name"].as_str().unwrap_or("").to_string();
-            anyhow::ensure!(name == PENDING, "share is named {name:?}");
-            Ok(name)
+        match stage {
+            Stage::Seeded => {
+                let pending = async {
+                    let share = pending_share(&bob).await?;
+                    let name = share["display_name"].as_str().unwrap_or("").to_string();
+                    anyhow::ensure!(name == PENDING, "share is named {name:?}");
+                    Ok(name)
+                }
+                .await;
+                record(
+                    result,
+                    format!("Node {n}: the pending share still shows its name"),
+                    pending,
+                    |name| Some(name.clone()),
+                );
+            }
+            Stage::Continued => {
+                let opened = async {
+                    expect_file(&bob, &format!("/{PENDING}"), PENDING_BYTES).await?;
+                    dev_seed::enable_sidecar(&client, &base_url(&carol), &carol.jwt_token).await?;
+                    expect_photo(&client, &carol, &self.library_photo_id, &self.library_photo).await
+                }
+                .await;
+                record(
+                    result,
+                    format!("Node {n}: the share and invite accepted since still open"),
+                    opened,
+                    |_| None,
+                );
+            }
         }
-        .await;
-        record(
-            result,
-            format!("Node {n}: the pending share still shows its name"),
-            pending,
-            |name| Some(name.clone()),
-        );
-
         let libraries = async {
-            for (user, status) in [(owner, "member"), (&bob, "member"), (&carol, "invited")] {
+            for (user, status) in [(owner, "member"), (&bob, "member"), (&carol, carol_status)] {
                 let entry = wait_for_library_entry(&client, user, &self.library_id, WAIT).await?;
                 anyhow::ensure!(
                     entry["name"] == LIBRARY && entry["status"] == status,
@@ -237,7 +274,7 @@ impl SeededData {
     }
 
     /// Finish on this build what the previous release left open. Runs once,
-    /// after every node's `check_reads`. `nodes` carry the owner's session.
+    /// after every node's `Stage::Seeded` read. `nodes` carry the owner's session.
     pub(crate) async fn check_continues(&self, result: &mut TestResult, nodes: &[NodeInfo]) {
         let client = crate::insecure_client();
         let owner = &nodes[0];
@@ -258,11 +295,10 @@ impl SeededData {
         let edited = async {
             let inode = extract_inode_id(&list_files(owner, "/").await?, ACCEPTED)
                 .context("shared file not listed")?;
-            let contents = b"edited on this build".to_vec();
-            modify_file(owner, &inode, contents.clone()).await?;
+            modify_file(owner, &inode, EDITED_BYTES.to_vec()).await?;
             for node in nodes {
                 let bob = login_with_retry(node, "bob", &self.bob_passphrase).await?;
-                expect_file(&bob, &format!("/{ACCEPTED}"), &contents).await?;
+                expect_file(&bob, &format!("/{ACCEPTED}"), EDITED_BYTES).await?;
             }
             Ok(())
         }
