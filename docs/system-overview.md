@@ -948,7 +948,9 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       [~]: grants in every wrap table, envelope and client DTO [x],
       transaction v2 (bound to chain, nonce and key), tagged signatures,
       `node_keys` and compat generation 2 [x], in 2026.12.2 with the photos
-      client floor raised to it [x]; Phase 3 classical rotation [~];
+      client floor raised to it [x]; Phase 3 classical rotation [~]:
+      passphrase change with background re-wrapping, group keys for shared
+      libraries replaced on removal [x], compromise rotation [ ];
       Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)

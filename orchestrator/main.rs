@@ -143,6 +143,13 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // What `reqwest` falls back on: our clients offer the post-quantum key
+    // exchange, as a current browser does. A node changes no passphrase without.
+    let _ = hopnet_comms::kx::tls_provider()
+        .as_ref()
+        .clone()
+        .install_default();
+
     let cli = Cli::parse();
 
     // Auto-detect and connect to container runtime (Docker or Podman)

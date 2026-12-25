@@ -4,8 +4,9 @@
 //! An empty mesh crosses even when a migration garbles every key wrap, so
 //! `release-crossing` seeds one row of each kind that holds a wrap: an
 //! accepted share, a pending one (whose file name is sealed too), a
-//! shared photo library with a member, a pending library invite, and a
-//! photo of a user's own.
+//! shared photo library with members, a pending library invite, a photo of a
+//! user's own, and a paired device. On this build it then changes a passphrase
+//! and removes a library member, and the next crossing carries the result.
 
 use anyhow::{Context, Result};
 use reqwest::Client;
@@ -13,11 +14,16 @@ use std::time::Duration;
 
 use crate::NodeInfo;
 use crate::tests::TestResult;
+use crate::tests::device_tokens::{
+    poll_until_token_accepted, poll_until_token_rejected, register_device,
+};
 use crate::tests::files::{download_file, list_files, modify_file, upload_file};
+use crate::tests::key_rotation::change_passphrase;
 use crate::tests::multi_user::create_user;
 use crate::tests::photos_shared_library::{
     base_url, create_library, fetch_matching_resource, get_user_id, ingest_into_library,
-    login_with_retry, post_member_action, record, wait_for_gallery, wait_for_library_entry,
+    login_with_retry, post_member_action, record, wait_for_gallery, wait_for_library_absent,
+    wait_for_library_entry, wait_for_resource_status,
 };
 use crate::tests::sharing::{accept_share, extract_inode_id, get_incoming_shares, share_file};
 use hopnet::dev_seed::{self, GeneratedPhoto};
@@ -30,13 +36,15 @@ const PENDING_BYTES: &[u8] = b"shared on the previous release, accepted on this 
 const EDITED_BYTES: &[u8] = b"edited on this build";
 const LIBRARY: &str = "Library before upgrade";
 const WAIT: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_secs(2);
 
 /// How far the seeded data has come when it is read back.
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
     /// As the previous release left it.
     Seeded,
-    /// After `check_continues`: file edited, share and invite accepted.
+    /// After `check_continues`: file edited, share and invite accepted, bob's
+    /// passphrase changed, dave removed from the library.
     Continued,
 }
 
@@ -44,15 +52,19 @@ pub(crate) enum Stage {
 pub(crate) struct SeededData {
     bob_passphrase: String,
     carol_passphrase: String,
+    dave_passphrase: String,
+    bob_device: String,
     library_id: String,
     library_photo_id: String,
     library_photo: GeneratedPhoto,
+    /// Added to the library once dave is out of it.
+    later_photo: Option<(String, GeneratedPhoto)>,
     bob_photo_id: String,
     bob_photo: GeneratedPhoto,
 }
 
 /// The one pending share `user` should see.
-async fn pending_share(user: &NodeInfo) -> Result<serde_json::Value> {
+pub(crate) async fn wait_pending_share(user: &NodeInfo) -> Result<serde_json::Value> {
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         let mut shares = get_incoming_shares(user).await?;
@@ -70,7 +82,7 @@ async fn pending_share(user: &NodeInfo) -> Result<serde_json::Value> {
 
 /// Download until the content matches: a node may still be applying the
 /// decision that changed it.
-async fn expect_file(user: &NodeInfo, path: &str, expected: &[u8]) -> Result<()> {
+pub(crate) async fn expect_file(user: &NodeInfo, path: &str, expected: &[u8]) -> Result<()> {
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         let outcome = download_file(user, path).await;
@@ -85,17 +97,23 @@ async fn expect_file(user: &NodeInfo, path: &str, expected: &[u8]) -> Result<()>
     }
 }
 
-async fn share_with_bob(owner: &NodeInfo, name: &str, contents: &[u8]) -> Result<()> {
+/// Upload `name` as `owner` and offer it to `recipient`.
+pub(crate) async fn share_with(
+    owner: &NodeInfo,
+    recipient: &str,
+    name: &str,
+    contents: &[u8],
+) -> Result<()> {
     upload_file(owner, "/", name, contents.to_vec()).await?;
     let inode = extract_inode_id(&list_files(owner, "/").await?, name)
         .with_context(|| format!("{name} not listed"))?;
-    let status = share_file(owner, &inode, "bob").await?;
+    let status = share_file(owner, &inode, recipient).await?;
     anyhow::ensure!(status == 200, "share {name}: {status}");
     Ok(())
 }
 
-async fn accept_pending(user: &NodeInfo, name: &str) -> Result<()> {
-    let share = pending_share(user).await?;
+pub(crate) async fn accept_pending(user: &NodeInfo, name: &str) -> Result<()> {
+    let share = wait_pending_share(user).await?;
     let listed = share["display_name"].as_str().unwrap_or("");
     anyhow::ensure!(listed == name, "share is named {listed:?}, not {name:?}");
     let id = share["id"].as_str().context("share id missing")?;
@@ -104,7 +122,7 @@ async fn accept_pending(user: &NodeInfo, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn expect_photo(
+pub(crate) async fn expect_photo(
     client: &Client,
     user: &NodeInfo,
     photo_id: &str,
@@ -124,16 +142,20 @@ pub(crate) async fn seed(nodes: &[NodeInfo]) -> Result<SeededData> {
 
     let bob_passphrase = create_user(owner, "bob").await?;
     let carol_passphrase = create_user(owner, "carol").await?;
+    let dave_passphrase = create_user(owner, "dave").await?;
     let bob = login_with_retry(&nodes[1], "bob", &bob_passphrase).await?;
     let carol = login_with_retry(&nodes[1], "carol", &carol_passphrase).await?;
+    let dave = login_with_retry(&nodes[1], "dave", &dave_passphrase).await?;
     let bob_id = get_user_id(&client, &bob).await?;
     let carol_id = get_user_id(&client, &carol).await?;
+    let dave_id = get_user_id(&client, &dave).await?;
+    let bob_device = register_device(&client, &bob, "bobs-phone").await?.api_key;
 
-    share_with_bob(owner, ACCEPTED, ACCEPTED_BYTES).await?;
+    share_with(owner, "bob", ACCEPTED, ACCEPTED_BYTES).await?;
     accept_pending(&bob, ACCEPTED).await?;
     expect_file(&bob, &format!("/{ACCEPTED}"), ACCEPTED_BYTES).await?;
-    share_with_bob(owner, PENDING, PENDING_BYTES).await?;
-    pending_share(&bob).await?;
+    share_with(owner, "bob", PENDING, PENDING_BYTES).await?;
+    wait_pending_share(&bob).await?;
 
     dev_seed::enable_sidecar(&client, &base_url(owner), &owner.jwt_token).await?;
     dev_seed::enable_sidecar(&client, &base_url(&bob), &bob.jwt_token).await?;
@@ -144,6 +166,9 @@ pub(crate) async fn seed(nodes: &[NodeInfo]) -> Result<SeededData> {
     wait_for_library_entry(&client, &bob, &library_id, WAIT).await?;
     post_member_action(&client, &bob, &library_id, "accept", None).await?;
     expect_photo(&client, &bob, &library_photo_id, &library_photo).await?;
+    post_member_action(&client, owner, &library_id, "invite", Some(dave_id)).await?;
+    wait_for_library_entry(&client, &dave, &library_id, WAIT).await?;
+    post_member_action(&client, &dave, &library_id, "accept", None).await?;
     post_member_action(&client, owner, &library_id, "invite", Some(carol_id)).await?;
     wait_for_library_entry(&client, &carol, &library_id, WAIT).await?;
 
@@ -156,9 +181,12 @@ pub(crate) async fn seed(nodes: &[NodeInfo]) -> Result<SeededData> {
     Ok(SeededData {
         bob_passphrase,
         carol_passphrase,
+        dave_passphrase,
+        bob_device,
         library_id,
         library_photo_id,
         library_photo,
+        later_photo: None,
         bob_photo_id,
         bob_photo,
     })
@@ -213,7 +241,7 @@ impl SeededData {
         match stage {
             Stage::Seeded => {
                 let pending = async {
-                    let share = pending_share(&bob).await?;
+                    let share = wait_pending_share(&bob).await?;
                     let name = share["display_name"].as_str().unwrap_or("").to_string();
                     anyhow::ensure!(name == PENDING, "share is named {name:?}");
                     Ok(name)
@@ -237,6 +265,48 @@ impl SeededData {
                     result,
                     format!("Node {n}: the share and invite accepted since still open"),
                     opened,
+                    |_| None,
+                );
+            }
+        }
+        let devices = crate::tests::device_client();
+        let here = std::slice::from_ref(owner);
+        match stage {
+            Stage::Seeded => {
+                let accepted =
+                    poll_until_token_accepted(&devices, here, &self.bob_device, WAIT, POLL).await;
+                record(
+                    result,
+                    format!("Node {n}: a device paired before the upgrade signs in"),
+                    accepted.then_some(()).context("refused"),
+                    |_| None,
+                );
+            }
+            Stage::Continued => {
+                let ended = async {
+                    let refused =
+                        poll_until_token_rejected(&devices, here, &self.bob_device, WAIT, POLL)
+                            .await;
+                    anyhow::ensure!(refused, "bob's old device still signs in");
+                    let dave = login_with_retry(owner, "dave", &self.dave_passphrase).await?;
+                    wait_for_library_absent(&client, &dave, &self.library_id, WAIT).await?;
+                    let (later, photo) = self.later_photo.as_ref().context("no later photo")?;
+                    for id in [&self.library_photo_id, later] {
+                        wait_for_resource_status(&client, &dave, id, "original", 403, WAIT).await?;
+                    }
+                    for user in [owner, &bob, &carol] {
+                        expect_photo(&client, user, later, photo).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                record(
+                    result,
+                    format!(
+                        "Node {n}: the old device and the removed member stay out, the members \
+                         open what was added since"
+                    ),
+                    ended,
                     |_| None,
                 );
             }
@@ -275,7 +345,7 @@ impl SeededData {
 
     /// Finish on this build what the previous release left open. Runs once,
     /// after every node's `Stage::Seeded` read. `nodes` carry the owner's session.
-    pub(crate) async fn check_continues(&self, result: &mut TestResult, nodes: &[NodeInfo]) {
+    pub(crate) async fn check_continues(&mut self, result: &mut TestResult, nodes: &[NodeInfo]) {
         let client = crate::insecure_client();
         let owner = &nodes[0];
 
@@ -323,5 +393,42 @@ impl SeededData {
             joined,
             |_| None,
         );
+
+        // Keys the previous release made, replaced by this one.
+        let removed = async {
+            let bob = login_with_retry(&nodes[1], "bob", &self.bob_passphrase).await?;
+            let dave = login_with_retry(&nodes[1], "dave", &self.dave_passphrase).await?;
+            let dave_id = get_user_id(&client, &dave).await?;
+            post_member_action(&client, &bob, &self.library_id, "leave", Some(dave_id)).await?;
+            wait_for_library_absent(&client, &dave, &self.library_id, WAIT).await?;
+            let photo = dev_seed::generate_photo(28, 2, 3);
+            let id = ingest_into_library(&client, &bob, &photo, &self.library_id).await?;
+            expect_photo(&client, owner, &id, &photo).await?;
+            anyhow::Ok((id, photo))
+        }
+        .await;
+        self.later_photo = record(
+            result,
+            "A member from the previous release is removed, and the library goes on without them",
+            removed,
+            |_| None,
+        );
+
+        let changed = async {
+            let bob = login_with_retry(&nodes[1], "bob", &self.bob_passphrase).await?;
+            let (passphrase, bob) = change_passphrase(&client, &bob, &self.bob_passphrase).await?;
+            expect_file(&bob, &format!("/{ACCEPTED}"), EDITED_BYTES).await?;
+            expect_photo(&client, &bob, &self.bob_photo_id, &self.bob_photo).await?;
+            Ok(passphrase)
+        }
+        .await;
+        if let Some(passphrase) = record(
+            result,
+            "A user from the previous release changes their passphrase",
+            changed,
+            |_| None,
+        ) {
+            self.bob_passphrase = passphrase;
+        }
     }
 }

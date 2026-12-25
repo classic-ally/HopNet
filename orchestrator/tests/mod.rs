@@ -17,7 +17,7 @@ mod client_version_skew;
 mod consensus_queue;
 mod crossing_data;
 mod db_pragma_bench;
-mod device_tokens;
+pub(crate) mod device_tokens;
 mod documentprovider_write;
 mod eviction;
 pub(crate) mod evidence_observe;
@@ -30,6 +30,7 @@ pub(crate) mod graceful_leave;
 mod import;
 mod iroh_ping;
 mod iroh_reject_unknown;
+mod key_rotation;
 mod launcher;
 mod lifecycle_cutover;
 mod malachite;
@@ -656,6 +657,12 @@ pub async fn run_test_by_name(
                 .run(mesh_id, nodes, flags)
                 .await
         }
+        "key-rotation" => key_rotation::KeyRotation.run(mesh_id, nodes, flags).await,
+        "library-rotation" => {
+            key_rotation::LibraryRotation
+                .run(mesh_id, nodes, flags)
+                .await
+        }
         "photos-ingress-shared" => {
             photos_ingress_shared::PhotosIngressShared
                 .run(mesh_id, nodes, flags)
@@ -802,6 +809,7 @@ pub fn list_test_names() -> Vec<&'static str> {
         "three-timescales",
         "evidence-drives-voteout",
         "device-token-consistency",
+        "key-rotation",
         "tls-pinned-https",
         "documentprovider-write-consistency",
         "iroh-ping",
@@ -830,6 +838,7 @@ pub fn list_test_names() -> Vec<&'static str> {
         "photos-ingress-publish",
         "photos-ingress-identity",
         "photos-shared-library",
+        "library-rotation",
         "photos-ingress-shared",
         "photos-ingress-tombstone",
         "photos-ingress-edit",

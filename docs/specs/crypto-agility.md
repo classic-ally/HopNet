@@ -278,59 +278,70 @@ Leans on I1, I2, I3, I4.
 Leans on I3, I5, I6, I7.
 
 - **State**
-  - `user_roots(user_id, generation, created_height, retired_height)`
-  - `user_root_wraps(user_id, generation, unwrapper, wrap)`: one row for
-    the passphrase KEK and one per device; Argon2id parameters travel
-    with the wrap
-  - `user_keys(user_id, generation, purpose, suite, key_id, public_key)`:
-    `purpose` is `kem` or `sig`
+  - `user_roots(user_id, generation, passphrase_wrap, carried,
+    previous_root, created_height)`, from generation 1 on: the root under
+    its passphrase (Argon2id parameters travel with the wrap), and under the
+    root the carried secrets and the root before it. A superseded
+    generation's `passphrase_wrap` is NULL
+  - `device_tokens.wrapped_user_key`: the root of `root_generation` under the
+    device's secret
+  - `user_keys(user_id, generation, purpose, key_id, public_key,
+    revoked_height)`: `purpose` is `kem` or `sig`; a retired key keeps its
+    row, with the height
 - **Generation 0 is read in place**
-  - `users.encrypted_privkey`, `key_salt`, `pubkey`, and `x25519_pubkey`
-    are read as generation 0 rows; nothing is rewritten
-  - its keys keep today's derivations and contexts (`src/auth.rs:318-389`)
+  - `users.encrypted_privkey` and `key_salt` stay its passphrase wrap;
+    `user_keys` holds its public keys, written by the migration
+  - its keys keep today's derivations and contexts
 - **Generation N ≥ 1**
   - root: 32 random bytes
-  - derived, under `hopnet-crypto` contexts: an X-Wing keypair, an
-    Ed25519 keypair, an ML-DSA-65 keypair (for the commitment only)
+  - derived, under `hopnet-crypto` contexts: an X25519 and an Ed25519
+    keypair; from Phase 4 an X-Wing keypair, and an ML-DSA-65 keypair (for
+    the commitment only)
   - carried forward, not derived: the path key and the fingerprint keys,
     wrapped under the root (I5)
     - generation 1 carries generation 0's derived values
+  - the previous root, wrapped under the new one, opens what is not
+    re-wrapped yet; it is deleted when that generation retires
 - **Channel requirement**
-  - creating a generation, rotating a passphrase, and re-issuing a
-    device secret happen only over a hybrid or loopback connection
+  - creating a generation happens only over a hybrid or loopback connection
   - the node checks the negotiated key exchange group of the session's
     connection; on a classical channel the operation is refused, with a
     message saying why
   - no fallback: a client that cannot negotiate the hybrid group needs
     a newer OS
 - **Creation (routine rotation)**
-  - only in a passphrase session
-  - triggered by the user's first such session after the release that
-    makes `XWing768V1` writable (§Suite Floor)
-  - custody mints the root and a new passphrase; the user re-enters it;
-    only then is `create_root_generation` submitted, signed by
-    generation N-1
+  - on request, by a user who gives their current passphrase: a session does
+    not record how it was opened. From Phase 4 also prompted at the first
+    sign-in after the release that makes `XWing768V1` writable (§Suite Floor)
+  - the node mints the root and a new passphrase, held in memory for ten
+    minutes; the user re-enters it; only then is `create_root_generation`
+    submitted, signed by generation N-1
   - the new root is wrapped under the new passphrase's KEK only;
     generation N-1's passphrase wrap is deleted with it
-  - each device gets a new secret on its next request, with a wrap of
-    the new root under it; its old secret and wrap are deleted
-  - a device that cannot (classical channel, or never reconnects) keeps
-    nothing of generation N and re-pairs
-  - device-only users do not migrate until they sign in with their
-    passphrase; until then they count as classical (§Suite Floor)
+  - older sessions, tokens and device secrets are refused on every node from
+    then on. The Mac app registers its own again; every other device is
+    paired again, and the device list says which. A device secret is not
+    re-issued over the old one: whoever holds a leaked secret would be
+    handed the new root
+  - device-only users do not migrate until they give their passphrase; until
+    then they count as classical (§Suite Floor)
 - **After creation**
   - senders seal to the highest generation's `kem` key with a writable suite
   - the wrap lane re-wraps the user's existing grants to the new `KeyId`
     (§Re-Key); generation N-1 grants are deleted once re-wrapped
-  - generation N-1 is retired once nothing references its keys
-- **Passphrase rotation without a new generation**
-  - a new passphrase re-wraps the current root; the old wrap is deleted
-  - same channel requirement and confirmation step as creation
+  - generation N-1 is retired once nothing references its keys. Until then
+    its signing key stays valid, for transactions already on their way
+- **No new passphrase for an old root**
+  - a passphrase change is always a new generation: a second path would
+    protect less, since a copied old wrap would still open the current root
 - **Compromise rotation**
-  - a new generation with every device revoked, and the path and
-    fingerprint keys re-minted
-  - triggers the path rewrite, the fingerprint re-index, and blob re-keys
-    (§Re-Key)
+  - a new generation with every device revoked, the old signing key refused
+    at once, and the path key re-minted
+  - triggers the path rewrite, blob re-keys, and new keys for the user's
+    libraries and the mesh (§Re-Key)
+  - the fingerprint keys are carried even here: a photo's cloud id is not
+    stored on the mesh, so nothing could be re-hashed. What they reveal is
+    whether a known cloud id is in the library
 - **Commitments**
   - `commit_pq_keys { subject, generation, commitment }`, signed with the
     subject's current Ed25519 key
@@ -389,8 +400,8 @@ Leans on I7. Defends against adversary A on every link.
     exchange to protect; it takes the provider when `crates/` rejoins
     the workspace (iroh 1.7 dropped the pin that split it off)
 - **One provider, assembled in one place**
-  - no code calls the deprecated `ring::default_provider()` or relies on
-    a process-default provider
+  - no node code calls the deprecated `ring::default_provider()` or relies
+    on a process-default provider (the orchestrator's test clients do)
   - switching to aws-lc-rs (for ML-DSA pins, or if ring loses
     maintenance) is a change in that one place
 - **Observability** (`GET /api/debug/tls`, owner only)
@@ -476,9 +487,8 @@ Leans on I1, I2, I4, I6.
   - display names: a `SymKey` sealed under a drive `WrapDomain`, the name
     encrypted with it; the hand-rolled ECIES (`hopnet-drive/src/http/shares.rs:53`)
     goes away
-- **Through the substrate only**
-  - projections stop deleting `blob_access` rows themselves
-    (`hopnet-photos/src/db/libraries.rs:312`)
+- **Through the substrate only** [x]
+  - no projection writes or deletes `blob_access` rows itself
 - **Cost, measured on a live node**
   - 100,451 `blob_access` rows: 13 MB today, about 120 MB hybrid
 
@@ -701,6 +711,8 @@ Leans on I3, I5, I6, I8.
   - convergence-style: each pass diffs desired against actual state,
     submits idempotent batches (first wins), and resumes after a crash
     by diffing again; no persisted cursor
+  - the blob lane is the exception: what a compromise must re-encrypt is
+    not visible in the state afterwards, so its queue is persisted
   - one worker per signed-in user (`src/rekey/`), started and ended with
     their session; photos' access convergence is one of its lanes
 - **Wrap lane: same key, new recipient**
@@ -733,7 +745,7 @@ Leans on I3, I5, I6, I8.
   - routine rotation: the wrap lane over every grant to the user's
     previous `KeyId`, including their library and mesh grants
   - compromise rotation: the same, plus the path rewrite, the
-    fingerprint re-index, and the blob lane over the user's own blobs
+    blob lane over the user's own blobs, and new library and mesh keys
 - **Path rewrite** (compromise only, I5)
   - `inodes.path_next` filled in batches under the new path key; a final
     `commit_path_generation` swaps it in and bumps the user's path
@@ -743,9 +755,6 @@ Leans on I3, I5, I6, I8.
   - `inodes.id` is stable, so FileProvider identifiers do not change
     (`hopnet-drive/src/db/fileprovider.rs:52`)
   - `device_tokens.encrypted_device_name` is rewritten in the same pass
-- **Fingerprint re-index** (compromise only)
-  - each photo's cloud id is decrypted from its metadata and re-hashed
-    under the new fingerprint key, in batches
 - **Library lane**
   - a removal mints a new library generation, granted to the remaining
     members, with the carried-forward secrets re-wrapped under it
@@ -890,6 +899,8 @@ three consecutive releases.
     `create_root_generation`, `retire_root_generation`; the Mac app replaces
     its own device tokens, other devices are marked for pairing again [x]
   - library group recipient and removal rotation, sessions as `KeyRing`s [x]
+  - meshes [x]: `key-rotation`, `library-rotation`, and both on a mesh born
+    on the previous release (`release-crossing`)
   - compromise rotation: blob lane, path rewrite [ ]
 - **Phase 4: bridge (release N)**
   - `XWing768V1` writable; generations created at passphrase sessions

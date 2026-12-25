@@ -271,7 +271,7 @@ async fn gallery_excludes(client: &Client, node: &NodeInfo, forbidden: &[&str]) 
     Ok(ids.len())
 }
 
-async fn fetch_resource(
+pub(crate) async fn fetch_resource(
     client: &Client,
     node: &NodeInfo,
     photo_id: &str,
@@ -298,7 +298,7 @@ async fn fetch_resource(
 
 /// Poll until the resource fetch returns `want` (revocation applies at
 /// consensus decide; the reading node may lag the submitting node briefly).
-async fn wait_for_resource_status(
+pub(crate) async fn wait_for_resource_status(
     client: &Client,
     node: &NodeInfo,
     photo_id: &str,
@@ -379,7 +379,7 @@ pub(crate) async fn wait_for_library_entry(
 }
 
 /// Poll until the caller's library listing no longer contains `library_id`.
-async fn wait_for_library_absent(
+pub(crate) async fn wait_for_library_absent(
     client: &Client,
     node: &NodeInfo,
     library_id: &str,

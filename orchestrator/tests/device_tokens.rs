@@ -10,9 +10,9 @@ use crate::tests::{Check, TestResult, TestScenario, print_and_add_check};
 pub struct DeviceTokenConsistency;
 
 #[derive(Debug, Deserialize)]
-struct RegisterDeviceResponse {
-    device_id: String,
-    api_key: String,
+pub(crate) struct RegisterDeviceResponse {
+    pub(crate) device_id: String,
+    pub(crate) api_key: String,
 }
 
 impl TestScenario for DeviceTokenConsistency {
@@ -181,7 +181,7 @@ impl TestScenario for DeviceTokenConsistency {
 }
 
 /// Poll until all nodes accept a device token
-async fn poll_until_token_accepted(
+pub(crate) async fn poll_until_token_accepted(
     client: &Client,
     nodes: &[NodeInfo],
     api_key: &str,
@@ -209,7 +209,7 @@ async fn poll_until_token_accepted(
 }
 
 /// Poll until all nodes reject a device token
-async fn poll_until_token_rejected(
+pub(crate) async fn poll_until_token_rejected(
     client: &Client,
     nodes: &[NodeInfo],
     api_key: &str,
@@ -237,7 +237,7 @@ async fn poll_until_token_rejected(
 }
 
 /// Register a device on a node, returns the device_id and api_key
-async fn register_device(
+pub(crate) async fn register_device(
     client: &Client,
     node: &NodeInfo,
     device_name: &str,

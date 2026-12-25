@@ -1947,7 +1947,7 @@ impl TestScenario for ReleaseCrossing {
             b"written by the previous release".to_vec(),
         )
         .await?;
-        let Some(data) = crate::tests::photos_shared_library::record(
+        let Some(mut data) = crate::tests::photos_shared_library::record(
             &mut result,
             "The previous release holds shares, a photo library and photos",
             crate::tests::crossing_data::seed(nodes).await,
