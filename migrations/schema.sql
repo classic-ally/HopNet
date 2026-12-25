@@ -252,12 +252,6 @@ CREATE TABLE data_blocks (
             file_size        INTEGER NOT NULL  -- Total size of the file in bytes (i64, max ~9.2 EB)
         , desired_placement_height INTEGER NOT NULL DEFAULT 0);
 
-CREATE TABLE mesh_key (
-            internal_id INTEGER PRIMARY KEY CHECK(internal_id = 1),
-            pubkey      BLOB NOT NULL,   -- 32 bytes X25519
-            key_version INTEGER NOT NULL DEFAULT 1
-        );
-
 CREATE TABLE fragment_hashes (
             data_block_id    TEXT NOT NULL,
             chunk_number     INTEGER NOT NULL,
@@ -347,10 +341,28 @@ CREATE TABLE "blob_access" (
             FOREIGN KEY (blob_id) REFERENCES data_blocks(id)
         );
 
-CREATE TABLE "mesh_key_access" (
-            recipient_key_id BLOB PRIMARY KEY, -- member's KeyId
-            grant            BLOB NOT NULL     -- canonical Grant of the mesh private key
+CREATE TABLE group_keys (
+            key_id         BLOB PRIMARY KEY,  -- KeyId of public_key
+            kind           TEXT NOT NULL,     -- 'mesh' or 'photo_library'
+            group_id       TEXT NOT NULL,     -- the library's id; '' for the mesh
+            generation     INTEGER NOT NULL,
+            public_key     BLOB NOT NULL,     -- canonical PublicKeyBundle (suite, key)
+            created_height INTEGER NOT NULL,  -- 0: from before group keys, or genesis
+            retired_height INTEGER,           -- nothing new may be sealed to it from here on
+
+            UNIQUE (kind, group_id, generation)
         );
+
+CREATE TABLE group_key_access (
+            group_key_id     BLOB NOT NULL,
+            recipient_key_id BLOB NOT NULL,  -- a member's KeyId
+            grant            BLOB NOT NULL,  -- canonical Grant of the group's private key
+
+            PRIMARY KEY (group_key_id, recipient_key_id),
+            FOREIGN KEY (group_key_id) REFERENCES group_keys(key_id)
+        );
+
+CREATE INDEX idx_group_key_access_recipient ON group_key_access(recipient_key_id);
 
 CREATE INDEX idx_blob_access_recipient ON blob_access(recipient_key_id);
 

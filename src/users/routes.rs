@@ -208,22 +208,6 @@ pub struct UserRequest {
     username: String,
 }
 
-/// Rewrap the mesh key from the creator's own grant to a new member.
-fn grant_mesh_key(
-    creator: &dyn hopnet_crypto::Custody,
-    mesh_pubkey: &hopnet_crypto::PublicKeyBundle,
-    creator_grant: &hopnet_storage::MeshKeyGrant,
-    member: &hopnet_crypto::PublicKeyBundle,
-) -> Result<hopnet_storage::MeshKeyGrant, hopnet_crypto::CryptoError> {
-    let grant = creator.rewrap(
-        &creator_grant.grant,
-        &hopnet_crypto::GroupKind::Mesh.domain(),
-        &hopnet_crypto::GroupKind::Mesh.grant_id(mesh_pubkey),
-        member,
-    )?;
-    Ok(hopnet_storage::MeshKeyGrant { grant })
-}
-
 pub async fn post_users(
     State(app_state): State<AppState>,
     Extension(user_id): Extension<i32>,
@@ -271,23 +255,32 @@ pub async fn post_users(
             Ok(c) => c,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let mesh_pubkey = match crate::db::mesh::get_mesh_pubkey(&conn) {
-            Ok(Some(p)) => p,
+        let mesh = hopnet_storage::groups::GroupRef::mesh();
+        let mesh_key = match hopnet_storage::groups::newest_key(&conn, &mesh) {
+            Ok(Some(key)) => key.public_key,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let creator_keys = hopnet_crypto::Custody::key_ids(&*session.custody);
-        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, &creator_keys) {
+        let creator_grant = match hopnet_storage::groups::grant_to(
+            &conn,
+            &mesh_key.key_id(),
+            &hopnet_crypto::Custody::key_ids(&*session.custody),
+        ) {
             Ok(Some(g)) => g,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         drop(conn);
-        match grant_mesh_key(
+        let kind = hopnet_crypto::GroupKind::Mesh;
+        match hopnet_crypto::Custody::rewrap(
             &*session.custody,
-            &mesh_pubkey,
             &creator_grant,
+            &kind.domain(),
+            &kind.grant_id(&mesh_key),
             &user.x25519_pubkey.kem_key(),
         ) {
-            Ok(grant) => grant,
+            Ok(grant) => hopnet_storage::GroupGrant {
+                group_key: mesh_key.key_id(),
+                grant,
+            },
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     };

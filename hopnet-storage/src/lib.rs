@@ -19,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod eviction;
 pub mod fragstore;
+pub mod groups;
 pub mod lifecycle;
 pub mod membership;
 pub mod observe;
@@ -42,7 +43,7 @@ pub use error::StorageError;
 pub use hopnet_common::Blake3Hash;
 pub use hopnet_common::CustomUUID;
 pub use types::{
-    BlobAccess, BlobId, DeleteOrphanedDataBlocksPayload, FragmentAttestation, MeshKeyGrant,
+    BlobAccess, BlobId, DeleteOrphanedDataBlocksPayload, FragmentAttestation, GroupGrant,
     PlacementUpdate, SelfCheckFragments,
 };
 // RFC-STORAGE-003 lifecycle tx payloads (storage-owned; the host registers

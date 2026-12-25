@@ -114,6 +114,14 @@ impl DatabaseError {
             _ => fallback,
         }
     }
+
+    /// The same for a failure of the storage substrate.
+    pub fn of_storage(e: hopnet_storage::StorageError, fallback: DatabaseError) -> DatabaseError {
+        match e {
+            hopnet_storage::StorageError::Transient(code) => DatabaseError::Transient(code),
+            _ => fallback,
+        }
+    }
 }
 
 pub type HandlerResult = Result<(), DatabaseError>;

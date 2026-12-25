@@ -420,10 +420,24 @@ pub fn build_artifact_db(
 }
 
 /// Every exported table the plan's artifact covers, in plan (= FK)
-/// order — the set the transplant replaces in the target.
-pub fn covered_exported_tables(plan: &crate::db::snapshot::ImportPlan) -> Vec<&'static str> {
+/// order, named as they were at the artifact's shape.
+fn covered_exported_tables(plan: &crate::db::snapshot::ImportPlan) -> Vec<&'static str> {
     plan.specs
         .iter()
+        .flat_map(|s| s.tables.iter())
+        .filter(|t| t.role == hopnet_common::snapshot::TableRole::Exported)
+        .map(|t| t.name)
+        .collect()
+}
+
+/// Every table the head schema exports for the modules the plan covers, in
+/// section (= FK) order: the set the transplant replaces. The artifact's own
+/// list ([`covered_exported_tables`]) will not do once the scratch is at head,
+/// because the steps in between drop tables and derive new ones.
+fn head_exported_tables(plan: &crate::db::snapshot::ImportPlan) -> Vec<&'static str> {
+    crate::db::snapshot::sections()
+        .into_iter()
+        .filter(|s| plan.targets.contains_key(s.name))
         .flat_map(|s| s.tables.iter())
         .filter(|t| t.role == hopnet_common::snapshot::TableRole::Exported)
         .map(|t| t.name)
@@ -444,7 +458,7 @@ pub fn transplant_from_scratch(
     tx: &rusqlite::Connection,
     plan: &crate::db::snapshot::ImportPlan,
 ) -> Result<(), SchemaError> {
-    for table in covered_exported_tables(plan) {
+    for table in head_exported_tables(plan) {
         tx.execute(&format!("DELETE FROM \"{table}\""), [])
             .map_err(|e| SchemaError::InvalidStamp {
                 detail: format!("transplant delete {table}: {e}"),
@@ -1323,7 +1337,7 @@ mod tests {
     }
 
     const STEP_FIXTURE_STORAGE_0008_HASH: &str =
-        "1d37827123495b750d5f02cac56123aa40f13956c5e3e73db20e7b1477494adc";
+        "ce779ce3f86a83ef7974cca8305007fbf2ee28540ef17eee184ce284b4c9cf0c";
 
     // Impact: every node of a crossing mesh re-encodes its own copy of the
     // pending shares; they must land byte-identical or the mesh diverges
@@ -1546,6 +1560,41 @@ mod tests {
         }
     }
 
+    /// Transplant `built` (an artifact's database, already at head) into a
+    /// freshly installed one, and check the target then holds exactly the
+    /// replicated state the scratch held, tables the steps created included.
+    fn assert_transplants_whole(
+        built: &rusqlite::Connection,
+        plan: &crate::db::snapshot::ImportPlan,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratch.db");
+        built
+            .execute("VACUUM INTO ?1", [path.to_string_lossy()])
+            .unwrap();
+        let mut main = rusqlite::Connection::open_in_memory().unwrap();
+        install(&main).unwrap();
+        main.execute("ATTACH DATABASE ?1 AS scratch", [path.to_string_lossy()])
+            .unwrap();
+        main.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let tx = main.transaction().unwrap();
+        transplant_from_scratch(&tx, plan).unwrap();
+        assert_fk_clean(&tx).unwrap();
+        tx.commit().unwrap();
+
+        let sections = crate::db::snapshot::sections();
+        let head_state = |conn: &rusqlite::Connection| {
+            let tx = conn.unchecked_transaction().unwrap();
+            hopnet_common::snapshot::serialize_snapshot(&tx, &sections)
+                .unwrap()
+                .0
+        };
+        assert!(
+            head_state(&main) == head_state(built),
+            "the transplant left replicated rows behind"
+        );
+    }
+
     /// Seal a seeded database whose `spec.name` module sits at `spec`'s
     /// ordinal (every other module at head), the shape a seal at that
     /// ordinal serialized from; resolve the artifact, check it maps back to
@@ -1583,6 +1632,7 @@ mod tests {
             blake3::hash(&artifact).as_bytes(),
         )
         .unwrap();
+        assert_transplants_whole(&scratch, &plan);
         scratch
     }
 
@@ -1643,14 +1693,17 @@ mod tests {
             .unwrap();
         assert_eq!(blob_id, "blob1");
         assert_eq!(grant.recipient(), user);
-        let mesh_grant = crate::db::mesh::get_mesh_grant(&built, &[user])
-            .unwrap()
-            .expect("user 1's mesh grant, found by key id");
-        assert_eq!(mesh_grant.recipient(), user);
+        let mesh =
+            hopnet_storage::groups::newest_key(&built, &hopnet_storage::groups::GroupRef::mesh())
+                .unwrap()
+                .expect("the mesh key, now a group key");
         assert_eq!(
-            crate::db::mesh::get_mesh_pubkey(&built).unwrap(),
-            Some(hopnet_crypto::PublicKeyBundle::x25519_v1([0xAB; 32]))
+            mesh.public_key,
+            hopnet_crypto::PublicKeyBundle::x25519_v1([0xAB; 32])
         );
+        let mesh_grant =
+            hopnet_storage::groups::grant_to(&built, &mesh.public_key.key_id(), &[user]).unwrap();
+        assert!(mesh_grant.is_some(), "user 1's mesh grant, found by key id");
     }
 
     // Impact: every release from 2026.8.6 to 2026.12.1 sealed identity@1,
@@ -1755,7 +1808,7 @@ mod tests {
     // in regenesis/boot.rs, isolated: a seal the previous release wrote
     // must build and verify at its own shape in this build.
     // Should: resolve the previous release's artifact and build it
-    // against its own hash.
+    // against its own hash, then transplant all of it.
     #[test]
     fn previous_release_artifact_builds_against_its_own_hash() {
         let artifact = std::fs::read(concat!(
@@ -1773,6 +1826,7 @@ mod tests {
             blake3::hash(&artifact).as_bytes(),
         )
         .unwrap();
+        assert_transplants_whole(&scratch, &plan);
     }
 
     /// The oldest ordinal a released binary has sealed for each module:

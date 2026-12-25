@@ -78,8 +78,8 @@ pub(crate) fn db_err(what: &'static str) -> impl Fn(rusqlite::Error) -> StorageE
 
 /// This substrate's section of the canonical state snapshot (RFC-019 S1).
 ///
-/// mesh_key/mesh_key_access are public replicated state — losing them
-/// across an epoch boundary would strand every all-users blob, so they
+/// group_keys/group_key_access are public replicated state — losing them
+/// across an epoch boundary would strand every blob sealed to a group, so they
 /// are covered. stored_locally and self_verified_height are node-local
 /// columns of otherwise-replicated tables, excluded from canonical bytes.
 pub const SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionSpec {
@@ -104,21 +104,42 @@ pub const SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionS
     // rotation history the attestation refresh budgets and dates against;
     // the covered set is unchanged, and storage@6 artifacts import through
     // the frozen v6 spec below.
-    // v8 (RFC-028 Phase 2): storage step 0008 (Rust) turns every wrap into
-    // a suite-tagged grant keyed by recipient key id (blob_access,
-    // mesh_key_access) and mesh_key.pubkey into bundle bytes; the covered
-    // tables are the same, their columns are not, and storage@7 artifacts
-    // import through the frozen v7 spec below before the step runs.
+    // v8 (RFC-028 Phases 2 and 3): storage step 0008 (Rust) turns every wrap
+    // into a suite-tagged grant keyed by recipient key id, and the mesh key
+    // tables into group_keys and group_key_access; storage@7 artifacts import
+    // through the frozen v7 spec below before the step runs.
     format_version: 8,
     tables: STORAGE_TABLES,
 };
 
-/// The covered tables shared by every spec since v3: the v4 (index), v5
-/// (node-local cursor), v6 (node-local ledger) and v7 (node-local rotation
-/// history) bumps changed no covered table or column; v8 changed the wrap
-/// tables' columns but not the set (columns are checked against the shape
-/// the artifact's ordinal replays to, so one list serves every ordinal).
+/// The covered tables from v8 on.
 const STORAGE_TABLES: &[hopnet_common::TableSpec] = &[
+    hopnet_common::TableSpec::exported("data_blocks"),
+    hopnet_common::TableSpec::exported("storage_view_transitions"),
+    hopnet_common::TableSpec::exported("blob_access"),
+    hopnet_common::TableSpec::exported("group_keys"),
+    hopnet_common::TableSpec::exported("group_key_access"),
+    FRAGMENT_HASHES,
+    FRAGMENT_INVENTORY,
+    hopnet_common::TableSpec::exported("hopnet_storage_policy"),
+];
+
+const FRAGMENT_HASHES: hopnet_common::TableSpec = hopnet_common::TableSpec {
+    name: "fragment_hashes",
+    role: hopnet_common::TableRole::Exported,
+    excluded_columns: &["stored_locally"],
+};
+
+const FRAGMENT_INVENTORY: hopnet_common::TableSpec = hopnet_common::TableSpec {
+    name: "fragment_inventory",
+    role: hopnet_common::TableRole::Exported,
+    excluded_columns: &["self_verified_height"],
+};
+
+/// The covered tables of v3 to v7. FROZEN: the v4 (index), v5 (node-local
+/// cursor), v6 (node-local ledger) and v7 (node-local rotation history)
+/// bumps changed no covered table or column.
+const PRE_GRANT_TABLES: &[hopnet_common::TableSpec] = &[
     hopnet_common::TableSpec::exported("data_blocks"),
     hopnet_common::TableSpec::exported("storage_view_transitions"),
     hopnet_common::TableSpec::exported("blob_access"),
@@ -145,7 +166,7 @@ pub const PRE_SCAN_INDEX_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
     hopnet_common::SectionSpec {
         name: "storage",
         format_version: 3,
-        tables: STORAGE_TABLES,
+        tables: PRE_GRANT_TABLES,
     };
 
 /// The storage section as sealed by 2026.10.5 and 2026.10.6 (ordinal 4).
@@ -156,7 +177,7 @@ pub const PRE_ROLLING_SWEEP_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
     hopnet_common::SectionSpec {
         name: "storage",
         format_version: 4,
-        tables: STORAGE_TABLES,
+        tables: PRE_GRANT_TABLES,
     };
 
 /// The storage section as sealed by 2026.10.7 through 2026.10.10
@@ -167,7 +188,7 @@ pub const PRE_UPLOAD_LEDGER_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
     hopnet_common::SectionSpec {
         name: "storage",
         format_version: 5,
-        tables: STORAGE_TABLES,
+        tables: PRE_GRANT_TABLES,
     };
 
 /// The storage section as sealed by 2026.10.11 through 2026.10.13
@@ -178,7 +199,7 @@ pub const PRE_ROTATION_HISTORY_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
     hopnet_common::SectionSpec {
         name: "storage",
         format_version: 6,
-        tables: STORAGE_TABLES,
+        tables: PRE_GRANT_TABLES,
     };
 
 /// The storage section as sealed by 2026.10.14 to 2026.12.1 (ordinal 7):
@@ -188,7 +209,7 @@ pub const PRE_ROTATION_HISTORY_SNAPSHOT_SECTION: hopnet_common::SectionSpec =
 pub const PRE_GRANT_SNAPSHOT_SECTION: hopnet_common::SectionSpec = hopnet_common::SectionSpec {
     name: "storage",
     format_version: 7,
-    tables: STORAGE_TABLES,
+    tables: PRE_GRANT_TABLES,
 };
 
 /// The storage section as sealed by S1–S4 binaries (ordinal 2): the v3
@@ -1761,12 +1782,11 @@ mod tests {
     // every blob and out of the mesh key.
     // Should: turn each raw X25519 blob and mesh-key wrap into a grant
     // that still opens for its recipient, found by the recipient's key id.
-    // Should: rewrite the mesh public key as its bundle bytes.
+    // Should: make the mesh key generation 0 of its group, granted to the same
+    // members.
     #[test]
     fn step_0008_converts_raw_wraps_into_grants() {
-        use hopnet_crypto::{
-            Custody, GroupCustody, GroupKind, PublicKeyBundle, SymKey, UserCustody,
-        };
+        use hopnet_crypto::{Custody, GroupCustody, GroupKind, SymKey, UserCustody};
 
         let member = UserCustody::from_keychain(&[1; 32]);
         let blob_id = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
@@ -1814,19 +1834,13 @@ mod tests {
             blob_key
         );
 
-        let (recipient, grant): (KeyId, hopnet_crypto::Grant) = tx
-            .query_row(
-                "SELECT recipient_key_id, grant FROM mesh_key_access",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let stored = crate::groups::newest_key(&tx, &crate::groups::GroupRef::mesh())
+            .unwrap()
             .unwrap();
-        assert_eq!(recipient, member.kem_key().key_id());
-        let stored_pub: PublicKeyBundle = tx
-            .query_row("SELECT pubkey FROM mesh_key", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(stored_pub, mesh_pub);
-        assert!(GroupCustody::open(GroupKind::Mesh, &member, &grant, &stored_pub).is_ok());
+        assert_eq!((stored.generation, &stored.public_key), (0, &mesh_pub));
+        let opened = crate::groups::open_granted(&tx, &member).unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].public_key(), mesh_pub);
     }
 
     // Should not: let a wrap that is not a 48-byte wrapped key cross;

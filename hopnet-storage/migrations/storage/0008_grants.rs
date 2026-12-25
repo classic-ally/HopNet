@@ -1,11 +1,11 @@
-//! Storage step 8 (RFC-028 Phase 2): key wraps become suite-tagged grants
+//! Storage step 8 (RFC-028 Phases 2 and 3): key wraps become suite-tagged grants
 //! addressed by key id.
 //!
 //! - `blob_access(blob_id, recipient_pubkey, ephemeral_pubkey,
 //!   wrapped_key)` becomes `blob_access(blob_id, recipient_key_id, grant)`
-//! - `mesh_key_access(recipient_pubkey, ephemeral_pubkey,
-//!   wrapped_privkey)` becomes `mesh_key_access(recipient_key_id, grant)`
-//! - `mesh_key.pubkey` becomes the key's canonical bundle bytes
+//! - `mesh_key` and `mesh_key_access` become the first rows of `group_keys`
+//!   and `group_key_access`: every group whose private key is granted to its
+//!   members, by generation. The mesh key is generation 0 of its group.
 //!
 //! Every existing wrap is an X25519 (suite 0) wrap; it converts through
 //! `Grant::from_x25519_v1`, which derives the recipient's key id. A row
@@ -14,17 +14,17 @@
 //!
 //! FROZEN once released (RFC-020): a later change is a new step.
 
-use hopnet_crypto::{Grant, PublicKeyBundle};
+use hopnet_crypto::{CryptoError, Grant, PublicKeyBundle};
 use rusqlite::Connection;
 
-fn corrupt(e: hopnet_crypto::CryptoError) -> rusqlite::Error {
+fn corrupt(e: CryptoError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(e))
 }
 
 fn x25519(bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
     bytes
         .try_into()
-        .map_err(|_| corrupt(hopnet_crypto::CryptoError::Malformed("x25519 key")))
+        .map_err(|_| corrupt(CryptoError::Malformed("x25519 key")))
 }
 
 /// The raw wrap in columns `at` (recipient), `at + 1` (ephemeral) and
@@ -46,10 +46,26 @@ pub(crate) fn grants(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (blob_id, recipient_key_id),
             FOREIGN KEY (blob_id) REFERENCES data_blocks(id)
         );
-        CREATE TABLE mesh_key_access_grants (
-            recipient_key_id BLOB PRIMARY KEY, -- member's KeyId
-            grant            BLOB NOT NULL     -- canonical Grant of the mesh private key
-        );",
+        CREATE TABLE group_keys (
+            key_id         BLOB PRIMARY KEY,  -- KeyId of public_key
+            kind           TEXT NOT NULL,     -- 'mesh' or 'photo_library'
+            group_id       TEXT NOT NULL,     -- the library's id; '' for the mesh
+            generation     INTEGER NOT NULL,
+            public_key     BLOB NOT NULL,     -- canonical PublicKeyBundle (suite, key)
+            created_height INTEGER NOT NULL,  -- 0: from before group keys, or genesis
+            retired_height INTEGER,           -- nothing new may be sealed to it from here on
+
+            UNIQUE (kind, group_id, generation)
+        );
+        CREATE TABLE group_key_access (
+            group_key_id     BLOB NOT NULL,
+            recipient_key_id BLOB NOT NULL,  -- a member's KeyId
+            grant            BLOB NOT NULL,  -- canonical Grant of the group's private key
+
+            PRIMARY KEY (group_key_id, recipient_key_id),
+            FOREIGN KEY (group_key_id) REFERENCES group_keys(key_id)
+        );
+        CREATE INDEX idx_group_key_access_recipient ON group_key_access(recipient_key_id);",
     )?;
 
     let blob_rows: Vec<(String, Grant)> = conn
@@ -67,29 +83,38 @@ pub(crate) fn grants(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
-    let mesh_rows: Vec<Grant> = conn
+    let mesh_keys: Vec<Vec<u8>> = conn
+        .prepare("SELECT pubkey FROM mesh_key")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mesh_grants: Vec<Grant> = conn
         .prepare("SELECT recipient_pubkey, ephemeral_pubkey, wrapped_privkey FROM mesh_key_access")?
         .query_map([], |r| grant_at(r, 0))?
         .collect::<Result<_, _>>()?;
-    {
-        let mut insert = conn.prepare(
-            "INSERT INTO mesh_key_access_grants (recipient_key_id, grant) VALUES (?1, ?2)",
-        )?;
-        for grant in mesh_rows {
-            insert.execute(rusqlite::params![grant.recipient(), grant])?;
-        }
-    }
-
-    let mesh_pubkeys: Vec<(i64, Vec<u8>)> = conn
-        .prepare("SELECT internal_id, pubkey FROM mesh_key")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    for (id, pubkey) in mesh_pubkeys {
-        let bundle = PublicKeyBundle::x25519_v1(x25519(pubkey)?);
+    // A singleton table, so one key or none.
+    let mesh_key = match mesh_keys.into_iter().next() {
+        Some(pubkey) => Some(PublicKeyBundle::x25519_v1(x25519(pubkey)?)),
+        None if mesh_grants.is_empty() => None,
+        None => return Err(corrupt(CryptoError::Malformed("mesh key"))),
+    };
+    if let Some(mesh_key) = mesh_key {
         conn.execute(
-            "UPDATE mesh_key SET pubkey = ?1 WHERE internal_id = ?2",
-            rusqlite::params![bundle, id],
+            "INSERT INTO group_keys
+                 (key_id, kind, group_id, generation, public_key, created_height)
+             VALUES (?1, 'mesh', '', 0, ?2, 0)",
+            rusqlite::params![mesh_key.key_id(), mesh_key],
         )?;
+        let mut insert = conn.prepare(
+            "INSERT INTO group_key_access (group_key_id, recipient_key_id, grant)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for grant in mesh_grants {
+            insert.execute(rusqlite::params![
+                mesh_key.key_id(),
+                grant.recipient(),
+                grant
+            ])?;
+        }
     }
 
     conn.execute_batch(
@@ -98,6 +123,6 @@ pub(crate) fn grants(conn: &Connection) -> rusqlite::Result<()> {
         ALTER TABLE blob_access_grants RENAME TO blob_access;
         CREATE INDEX idx_blob_access_recipient ON blob_access(recipient_key_id);
         DROP TABLE mesh_key_access;
-        ALTER TABLE mesh_key_access_grants RENAME TO mesh_key_access;",
+        DROP TABLE mesh_key;",
     )
 }

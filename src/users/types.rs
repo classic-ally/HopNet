@@ -26,5 +26,5 @@ pub struct UpdateUserOnboardingPayload {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct InsertUserPayload {
     pub user: crate::types::User,
-    pub mesh_grant: hopnet_storage::MeshKeyGrant,
+    pub mesh_grant: hopnet_storage::GroupGrant,
 }

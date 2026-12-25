@@ -424,7 +424,7 @@ Leans on I1, I2, I4, I6.
     recipient `KeyId`, and encapsulation
   - size: about 112 bytes today, about 1.2 KB hybrid
 - **Every wrap table is keyed by `KeyId`**
-  - `blob_access`, `mesh_key_access`, `photo_metadata_access`,
+  - `blob_access`, `group_key_access`, `photo_metadata_access`,
     `shared_library_keys`, `shared_library_invites`,
     `incoming_shares.file_access`
   - user-keyed tables (`photo_metadata_access`, `shared_library_*`) move
@@ -433,7 +433,8 @@ Leans on I1, I2, I4, I6.
     at a snapshot import; each table's `format_version` bumps with a
     frozen predecessor spec and a `resolve_import_plan` arm
 - **Mesh key generations**
-  - `mesh_key.key_version` becomes the mesh generation
+  - the mesh key is a group key like a library's (`group_keys`,
+    `group_key_access`, in storage); today's key is its generation 0
   - activation mints an X-Wing mesh keypair, wraps it to every member
     with a hybrid `kem` key (I9), and re-wraps mesh grants to it
     (`GroupCustody`, §Re-Key)
@@ -524,7 +525,7 @@ marked (the format boundary).
 - **Storage substrate**
   - `pub use x25519_dalek`, `RecipientKey`, `StaticRecipient`, the
     storage `WrapDomain`, the chunk cipher and mesh wrap functions are
-    gone; since Phase 2 `BlobAccess` and `MeshKeyGrant` hold a `Grant`,
+    gone; since Phase 2 `BlobAccess` and `GroupGrant` hold a `Grant`,
     their tables are keyed by `KeyId` (storage step 8), and a blob insert
     carrying another blob's rows is refused
   - the dead `wrap_file_key_legacy` is deleted
@@ -636,7 +637,7 @@ Status: done [x], but for commitments (Phase 4).
   - `node_keys(node_id, generation, purpose, key_id, public_key)`;
     `purpose` is `sig` or `transport`
   - no `suite` column: `public_key` is the canonical bundle, which starts
-    with its suite (as `mesh_key.pubkey` does)
+    with its suite
   - generation 0: the existing Ed25519 key, under both purposes.
     `nodes.pubkey` stays as the registration key, like `users.pubkey`
   - a database sealed by an earlier release has no `node_keys` while its
@@ -839,7 +840,7 @@ three consecutive releases.
 - **Phase 2: the format boundary** [~] (one regenesis)
   - data formats [x]:
     - `Grant`s in every wrap table and envelope: `blob_access` and
-      `mesh_key_access` keyed by `KeyId`, photos' tables by `user_id`
+      the mesh key's grants keyed by `KeyId`, photos' tables by `user_id`
       (storage step 8, drive step 2, photos step 2)
     - `PublicKeyBundle`s and `Grant`s in thin-client DTOs
     - display names sealed under a granted key
@@ -860,7 +861,8 @@ three consecutive releases.
   - identity tables (`user_keys`, `user_roots`,
     `device_tokens.root_generation`), reads and signature checks under any
     live key, sessions, tokens and devices tied to a generation [x]
-  - group keys, `grant_rewrap` and its worker [ ]
+  - group keys in storage, the mesh key moved in as generation 0 [x]
+  - `grant_rewrap` and its worker [ ]
   - rotating a passphrase, retirement, devices [ ]
   - library group recipient and removal rotation [ ]
   - compromise rotation: blob lane, path rewrite [ ]

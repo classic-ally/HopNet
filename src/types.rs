@@ -100,7 +100,7 @@ mod golden {
     use super::*;
     use crate::consensus::handlers::GenesisPayload;
     use crate::users::types::InsertUserPayload;
-    use hopnet_storage::MeshKeyGrant;
+    use hopnet_storage::GroupGrant;
 
     fn encode<T: Serialize>(value: &T) -> String {
         hex::encode(bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap())
@@ -130,11 +130,8 @@ mod golden {
         )
     }
 
-    fn mesh_grant() -> MeshKeyGrant {
-        MeshKeyGrant {
-            grant: hopnet_crypto::Grant::from_x25519_v1(&[0x99; 32], &[0x55; 32], &[0x66; 48])
-                .unwrap(),
-        }
+    fn mesh_grant() -> hopnet_crypto::Grant {
+        hopnet_crypto::Grant::from_x25519_v1(&[0x99; 32], &[0x55; 32], &[0x66; 48]).unwrap()
     }
 
     // Impact: insert_node transactions and the epoch-1 genesis carry this, and
@@ -190,16 +187,19 @@ mod golden {
 
     // Impact: insert_user transactions replay through this payload within
     // the epoch.
-    // Should: encode the user, then its mesh grant.
+    // Should: encode the user, then the mesh key's id and their grant of it.
     #[test]
     fn insert_user_payload_golden_bytes() {
         let payload = InsertUserPayload {
             user: user(),
-            mesh_grant: mesh_grant(),
+            mesh_grant: GroupGrant {
+                group_key: hopnet_crypto::PublicKeyBundle::x25519_v1([0xdd; 32]).key_id(),
+                grant: mesh_grant(),
+            },
         };
         assert_eq!(
             encode(&payload),
-            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb00000000720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac65555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb00000000202f81fc3f20f895101fd5a21edd7cf1ae85942915149e61c5aaf71b4649cbc4bd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac65555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
         );
     }
 }

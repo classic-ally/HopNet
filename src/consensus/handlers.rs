@@ -314,7 +314,7 @@ pub struct GenesisPayload {
     pub mesh_pubkey: hopnet_crypto::PublicKeyBundle,
     /// Mesh private key granted to user 0 — in the payload (not
     /// recomputed) so joining nodes reproduce it via deterministic replay.
-    pub mesh_grant: hopnet_storage::MeshKeyGrant,
+    pub mesh_grant: hopnet_crypto::Grant,
     /// Mesh storage policy seed rows (RFC-STORAGE-002 Configuration):
     /// key/value pairs for `hopnet_storage_policy`. Empty = code defaults.
     pub storage_policy: Vec<(String, String)>,
@@ -420,8 +420,20 @@ impl TransactionHandler for InsertGenesisHandler {
         tracing::debug!("InsertGenesisHandler: Activated validator");
 
         // 5. Install the mesh keypair: public key + user-0 grant
-        crate::db::mesh::insert_mesh_key_tx(db_tx, &genesis_data.mesh_pubkey)?;
-        crate::db::mesh::insert_mesh_grant_tx(db_tx, &genesis_data.mesh_grant)?;
+        hopnet_storage::groups::insert_key(
+            db_tx,
+            &hopnet_storage::groups::GroupRef::mesh(),
+            0,
+            &genesis_data.mesh_pubkey,
+            0,
+        )
+        .map_err(|e| DatabaseError::of_storage(e, DatabaseError::InsertError))?;
+        let mesh_grant = hopnet_storage::GroupGrant {
+            group_key: genesis_data.mesh_pubkey.key_id(),
+            grant: genesis_data.mesh_grant,
+        };
+        hopnet_storage::groups::insert_grant(db_tx, &mesh_grant)
+            .map_err(|e| DatabaseError::of_storage(e, DatabaseError::InsertError))?;
         tracing::debug!("InsertGenesisHandler: Installed mesh keypair + genesis grant");
 
         // 6. Seed the mesh storage policy (absent keys resolve to code

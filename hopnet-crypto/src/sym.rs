@@ -99,8 +99,8 @@ pub struct WrapDomain {
 }
 
 impl WrapDomain {
-    /// The storage substrate's domain: every `blob_access` and
-    /// `mesh_key_access` row.
+    /// The storage substrate's domain: every `blob_access` row, and the grants
+    /// of the mesh key.
     pub const BLOB: WrapDomain = WrapDomain {
         key_context: "hopnet-storage key_wrap v1",
         nonce_context: "hopnet-storage wrap_nonce v1",

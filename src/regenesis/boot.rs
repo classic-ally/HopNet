@@ -2982,7 +2982,13 @@ pub(crate) mod tests {
             let conn = open(&db_path);
             conn.execute_batch(
                 "DROP TABLE blob_access;
-                 DROP TABLE mesh_key_access;
+                 DROP TABLE group_key_access;
+                 DROP TABLE group_keys;
+                 CREATE TABLE mesh_key (
+            internal_id INTEGER PRIMARY KEY CHECK(internal_id = 1),
+            pubkey      BLOB NOT NULL,   -- 32 bytes X25519
+            key_version INTEGER NOT NULL DEFAULT 1
+        );
                  CREATE TABLE blob_access (
             blob_id          TEXT NOT NULL,
             recipient_pubkey BLOB NOT NULL,  -- 32 bytes X25519 (user or mesh key)

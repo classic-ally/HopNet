@@ -7,6 +7,8 @@ use crate::{
     handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta},
 };
 
+use hopnet_storage::groups;
+
 pub struct InsertUserHandler;
 
 impl TransactionHandler for InsertUserHandler {
@@ -27,14 +29,21 @@ impl TransactionHandler for InsertUserHandler {
         >(tx.payload, bincode::config::standard())
         .map_err(|_| DatabaseError::InvalidPayload)?;
 
-        // Grant must target the new user's key — a mismatched grant would
-        // strand the member outside all-users blobs.
-        if payload.mesh_grant.recipient() != payload.user.x25519_pubkey.kem_key().key_id() {
+        // The grant must be of the newest mesh key, to the new user's own key:
+        // any other would strand the member outside all-users blobs. One made
+        // just before the mesh key rotated is refused; the creator retries.
+        let mesh_key = groups::newest_key(db_tx, &groups::GroupRef::mesh())
+            .map_err(|e| DatabaseError::of_storage(e, DatabaseError::RecallError))?
+            .ok_or(DatabaseError::InvalidPayload)?;
+        if payload.mesh_grant.group_key != mesh_key.public_key.key_id()
+            || payload.mesh_grant.grant.recipient() != payload.user.x25519_pubkey.kem_key().key_id()
+        {
             return Err(DatabaseError::InvalidPayload);
         }
 
         insert_user_tx(db_tx, payload.user)?;
-        crate::db::mesh::insert_mesh_grant_tx(db_tx, &payload.mesh_grant)?;
+        groups::insert_grant(db_tx, &payload.mesh_grant)
+            .map_err(|e| DatabaseError::of_storage(e, DatabaseError::InsertError))?;
         Ok(())
     }
 }

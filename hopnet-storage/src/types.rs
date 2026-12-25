@@ -10,20 +10,14 @@ pub use hopnet_common::{Blake3Hash, CustomUUID};
 /// the blob's life (rekey mints a NEW blob id).
 pub type BlobId = CustomUUID;
 
-/// One grant of the mesh private key to a member, sealed under
-/// `WrapDomain::BLOB` bound to the mesh-key wrap id. Replicated: rides the
-/// genesis and insert_user transactions into the `mesh_key_access` table,
-/// keyed by the grant's recipient [`KeyId`].
+/// One grant of a group's private key to a member (`group_key_access`). The
+/// grant itself is bound to the group key it opens to, so a wrong
+/// `group_key` cannot open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MeshKeyGrant {
+pub struct GroupGrant {
+    /// Which generation of which group.
+    pub group_key: KeyId,
     pub grant: Grant,
-}
-
-impl MeshKeyGrant {
-    /// Who can open it.
-    pub fn recipient(&self) -> KeyId {
-        self.grant.recipient()
-    }
 }
 
 /// One blob's placement commit: records the consensus height whose
@@ -138,14 +132,16 @@ mod golden {
         assert_eq!(encode(&access()), "10000000000000700080000000000000b172000073d66a7b8c63f1c69ea96bb378a8a380f20c2de5d69376fceda49651b0ba8b6f2222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333");
     }
 
-    // Impact: rides genesis and insert_user into mesh_key_access.
-    // Should: encode the length-prefixed canonical grant.
+    // Impact: rides insert_user and library transactions into group_key_access.
+    // Should: encode the group key's id, then the length-prefixed canonical
+    // grant.
     #[test]
-    fn mesh_key_grant_golden_bytes() {
-        let grant = MeshKeyGrant {
+    fn group_grant_golden_bytes() {
+        let grant = GroupGrant {
+            group_key: hopnet_crypto::PublicKeyBundle::x25519_v1([0x99; 32]).key_id(),
             grant: Grant::from_x25519_v1(&[0x44; 32], &[0x55; 32], &[0x66; 48]).unwrap(),
         };
-        assert_eq!(encode(&grant), "7200009c83dcd16e69646e2be9e41453252c4c88c4ce85fef65e3f2ac49438bce5eddc5555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666");
+        assert_eq!(encode(&grant), "20a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac67200009c83dcd16e69646e2be9e41453252c4c88c4ce85fef65e3f2ac49438bce5eddc5555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666");
     }
 
     // Impact: every blob-creating transaction nests this op.
