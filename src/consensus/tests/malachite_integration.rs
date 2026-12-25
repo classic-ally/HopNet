@@ -1018,10 +1018,7 @@ fn seal_mesh_end_to_end(label: &str, compute_delay: Duration) {
             .clone();
         tokio::spawn(async move { queue.enqueue_forwarded(vec![start_tx]).await });
 
-        let state_of = |st: &AppState| {
-            let conn = st.db_pool.get().unwrap();
-            crate::db::regenesis::read_regenesis_state(&conn).unwrap()
-        };
+        let state_of = regenesis_state_of;
 
         // Moratorium mesh-wide, then the drain watcher + proposer carry it
         // to the seal with no further help from the test.
@@ -1201,10 +1198,7 @@ fn regenesis_transition_restarts_into_epoch_2() {
         )
     };
 
-    let state_of = |st: &AppState| {
-        let conn = st.db_pool.get().unwrap();
-        crate::db::regenesis::read_regenesis_state(&conn).unwrap()
-    };
+    let state_of = regenesis_state_of;
     let node_priv = node_keys.signing_key.clone();
     let node_priv2 = node_keys.signing_key.clone();
     fn build_start_tx(
@@ -1517,10 +1511,7 @@ fn straggler_rejoins_across_an_epoch_boundary() {
             .unwrap();
     }
 
-    let state_of = |st: &AppState| {
-        let conn = st.db_pool.get().unwrap();
-        crate::db::regenesis::read_regenesis_state(&conn).unwrap()
-    };
+    let state_of = regenesis_state_of;
     let node_priv = node_keys.signing_key.clone();
     let rt = crate::consensus::tests::test_iroh_rt();
 
@@ -1705,4 +1696,20 @@ fn straggler_rejoins_across_an_epoch_boundary() {
     );
 
     std::fs::remove_dir_all(&data_dir).ok();
+}
+
+/// A node's regenesis state, read while its engine writes: the shared
+/// in-memory test database refuses a read under another connection's write
+/// lock, which is a wait and not an answer.
+fn regenesis_state_of(st: &AppState) -> crate::db::regenesis::RegenesisState {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let conn = st.db_pool.get().unwrap();
+        match crate::db::regenesis::read_regenesis_state(&conn) {
+            Err(crate::db::DatabaseError::Transient(_)) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state => return state.unwrap(),
+        }
+    }
 }
