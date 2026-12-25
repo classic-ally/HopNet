@@ -632,7 +632,7 @@ impl TestScenario for RegenesisRestart {
 
         // 9. Coherence in the NEW epoch: hash-identical replicas at one
         //    height above H — strictly stronger than S5's sealed cluster.
-        let snapshots = fetch_state_snapshots(&fresh_nodes).await?;
+        let snapshots = level_snapshots(&fresh_nodes).await?;
         let coherent = snapshots.windows(2).all(|w| {
             w[0].1.consensus_height == w[1].1.consensus_height
                 && w[0].1.manifest.top_hash == w[1].1.manifest.top_hash
@@ -1052,7 +1052,7 @@ impl TestScenario for RegenesisCutover {
         all_nodes.push(joined);
         let tip = decided_height(&fresh_nodes[0]).await.unwrap_or(seal_height);
         let (converged, heights) = wait_for_convergence(&all_nodes, tip, 120).await;
-        let snapshots = fetch_state_snapshots(&all_nodes).await?;
+        let snapshots = level_snapshots(&all_nodes).await?;
         let (coherent, detail) = coherence(&snapshots);
         print_and_add_check(
             &mut result,
@@ -1356,7 +1356,7 @@ impl TestScenario for EnforcementCrossing {
         all_nodes.push(rejoined);
         let tip = decided_height(&crossed[0]).await.unwrap_or(seal_height);
         let (converged, heights) = wait_for_convergence(&all_nodes, tip, 180).await;
-        let snapshots = fetch_state_snapshots(&all_nodes).await?;
+        let snapshots = level_snapshots(&all_nodes).await?;
         let (coherent, detail) = coherence(&snapshots);
         let mut skew_cleared = false;
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -1640,6 +1640,26 @@ pub(crate) async fn wait_for_convergence(
     (false, heights)
 }
 
+/// State reports taken at ONE height. The mesh keeps deciding, and a round
+/// that catches a node between two blocks differs without meaning anything.
+/// After a minute without a level round the last one is returned, which
+/// `coherence` then fails.
+pub(crate) async fn level_snapshots(
+    nodes: &[NodeInfo],
+) -> Result<Vec<(u32, hopnet_common::NodeStateReport)>> {
+    let start = Instant::now();
+    loop {
+        let reports = fetch_state_snapshots(nodes).await?;
+        let level = reports
+            .windows(2)
+            .all(|w| w[0].1.consensus_height == w[1].1.consensus_height);
+        if level || start.elapsed() > Duration::from_secs(60) {
+            return Ok(reports);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Do these replicas hold the same state? Compares the manifest top
 /// hash at a common height — NOT the whole report, which carries the
 /// node id and would never match. Returns a detail string naming the
@@ -1665,7 +1685,11 @@ pub(crate) fn coherence(snapshots: &[(u32, hopnet_common::NodeStateReport)]) -> 
 }
 
 /// Wait until the node reports the given epoch in its status view.
-async fn wait_for_epoch(node: &NodeInfo, epoch: &str, timeout: Duration) -> Result<bool> {
+pub(crate) async fn wait_for_epoch(
+    node: &NodeInfo,
+    epoch: &str,
+    timeout: Duration,
+) -> Result<bool> {
     let start = Instant::now();
     loop {
         if let Ok(v) = regenesis_status(node).await
@@ -1683,7 +1707,7 @@ async fn wait_for_epoch(node: &NodeInfo, epoch: &str, timeout: Duration) -> Resu
 /// Drive the mesh across a same-version boundary and bring every listed
 /// node back up in epoch 2. Returns the terminal height H and the
 /// re-authenticated nodes.
-async fn cross_boundary(
+pub(crate) async fn cross_boundary(
     result: &mut TestResult,
     docker: &Docker,
     mesh_id: u32,
@@ -1872,7 +1896,7 @@ impl TestScenario for StragglerRejoin {
             },
         );
 
-        let snapshots = fetch_state_snapshots(&all_nodes).await?;
+        let snapshots = level_snapshots(&all_nodes).await?;
         let (coherent, detail) = coherence(&snapshots);
         print_and_add_check(
             &mut result,
@@ -2105,7 +2129,7 @@ impl TestScenario for ReleaseCrossing {
         all_nodes.push(rejoined);
         let tip = decided_height(&crossed[0]).await.unwrap_or(seal_height);
         let (converged, heights) = wait_for_convergence(&all_nodes, tip, 180).await;
-        let snapshots = fetch_state_snapshots(&all_nodes).await?;
+        let snapshots = level_snapshots(&all_nodes).await?;
         let (coherent, detail) = coherence(&snapshots);
         print_and_add_check(
             &mut result,
@@ -2247,7 +2271,7 @@ impl TestScenario for DivergedNodeRebuild {
             },
         );
 
-        let snapshots = fetch_state_snapshots(&all_nodes).await?;
+        let snapshots = level_snapshots(&all_nodes).await?;
         let (coherent, detail) = coherence(&snapshots);
         print_and_add_check(
             &mut result,
@@ -2473,7 +2497,7 @@ impl TestScenario for RegenesisRollback {
             converged,
             "rolled-back mesh never converged past H={seal_height}: {heights:?}"
         );
-        let snapshots = fetch_state_snapshots(&fresh).await?;
+        let snapshots = level_snapshots(&fresh).await?;
         let (coherent, detail) = coherence(&snapshots);
         print_and_add_check(
             &mut result,

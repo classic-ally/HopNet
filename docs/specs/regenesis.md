@@ -703,7 +703,8 @@ protocol it checks.
       widening concern was discharged before S6 — verified, no work)
 - [x] S7 — stragglers + rejoin: overlap verification, snapshot
       fetch, re-trust route, fragment reconcile
-  - orchestrator: straggler-rejoin, diverged-node-rebuild
+  - orchestrator: straggler-rejoin, diverged-node-rebuild, join-resume,
+    join-rescue
     (`housekeeping-regenesis` as listed IS the same-version full
     cycle S6 landed as `regenesis-restart` — recorded here rather
     than renamed, so the ledger and the scenario registry agree)
@@ -749,6 +750,27 @@ protocol it checks.
     subsumes the height-0 bootstrap, whose assertions are bypassed
     rather than loosened. The anchor is the join ceremony itself
     (TOFU), and the FULL chain from epoch 2 is verified.
+  - **A first join does not give up.** `spawn_join_bootstrap` retries
+    (5 s doubling to 60 s) until it lands; only an anchor mismatch ends
+    it. The download resumes: the partial is named by its snapshot's
+    hash, so a mesh that crosses another boundary meanwhile starts a new
+    one, and the joiner takes the newer epoch than its `JoinInfo` named
+    (an older one is refused). Chunks are 1 MiB with 60 s each, and the
+    server reads only the range asked for.
+  - **It survives a restart.** `join-pending.bin`, beside the database,
+    holds the `JoinInfo` until the node's own `nodes` row arrives. At
+    boot, `this_node` without that row is a join to carry on with, under
+    the saved key and the saved anchor's mesh code. Lineage records are
+    written before the import commits, so a crash between the two leaves
+    a node that can still derive its mesh code.
+  - **It can be started over as the same node.** With `this_node` but no
+    readable `join-pending.bin` (releases up to 2026.12.1 never wrote
+    one) the node keeps its key and offers setup again. Entering the mesh
+    code and adding it from the mesh redelivers `JoinInfo` with the node
+    id it already has: `POST /nodes` answers 200, commits nothing, and
+    refuses (409) another user's node or one that is already a member.
+  - A joiner on the wrong version keeps retrying and names the version it
+    needs; it can't stage one itself before it has joined.
   - **Overlap rule, and its floor.** `count_trusted_signers` (new,
     beside `verify_wire_certificate`, which only answers
     quorum-of-the-given-set) measures the intersection between a

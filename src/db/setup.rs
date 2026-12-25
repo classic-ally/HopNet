@@ -320,16 +320,22 @@ pub fn post_initial_setup(
 /// This creates ONLY the this_node identity row. All other state (sequences,
 /// users, nodes, validators, decided history) comes from the height-0 trusted
 /// genesis install plus decided-value sync.
+///
+/// A node re-added after a join that never finished already has the row:
+/// it is kept, provided it holds the SAME key. Another key there would be
+/// another identity, never to be overwritten.
 pub fn initialize_joining_node(
     db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
-    join_info: crate::types::JoinInfo,
+    join_info: &crate::types::JoinInfo,
     node_privkey: PrivKey,
 ) -> Result<(), DatabaseError> {
     match db_connection {
         Ok(db_lock) => {
-            db_lock
+            let written = db_lock
                 .execute(
-                    "INSERT INTO this_node (internal_id, node_id, privkey) VALUES (?, ?, ?)",
+                    "INSERT INTO this_node (internal_id, node_id, privkey) VALUES (?, ?, ?)
+                     ON CONFLICT (internal_id) DO UPDATE SET node_id = excluded.node_id
+                     WHERE this_node.privkey = excluded.privkey",
                     params![1, join_info.node_id, node_privkey],
                 )
                 .map_err(|e| {
@@ -340,6 +346,13 @@ pub fn initialize_joining_node(
                     );
                     DatabaseError::InsertError
                 })?;
+            if written == 0 {
+                tracing::error!(
+                    "Refusing to join as node {}: this database holds another node's key",
+                    join_info.node_id
+                );
+                return Err(DatabaseError::InsertError);
+            }
 
             tracing::info!(
                 "Initialized joining node {} (user_id={}) for join bootstrap",

@@ -460,6 +460,10 @@ Ordered by when they can occur:
   coordinator speaks: the ceremony visibly times out, the operator
   re-enters the code. If a rogue JoinInfo slips through anyway,
   the anchor check aborts the join at install (§The ALPN Scheme).
+- **A first join cut short.** The joiner retries by itself, across
+  restarts, with the mesh code taken from the anchor it saved. If that
+  is gone it asks for the code again under the same key, and adding it
+  from the mesh redelivers its `JoinInfo` (regenesis.md, S7).
 - **A mint escapes CI without its adapter.** The served window
   collapses to [G, G] and in-window stragglers are rejected as if
   retired — wrong, but loud and typed, never a misdecode. Recovery

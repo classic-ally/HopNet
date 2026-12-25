@@ -54,19 +54,24 @@ pub fn capture(
     }
 
     results.insert("db::consensus::get_startup_state".into(), {
-        match consensus::get_startup_state(pool.get()) {
-            Ok(state) => {
+        let conn = pool.get().unwrap();
+        let state = consensus::get_this_node(&conn).and_then(|row| {
+            let (node_id, _) = row.ok_or(hopnet::db::DatabaseError::RecallError)?;
+            let owner = consensus::get_node_owner(&conn, node_id)?;
+            Ok((
+                node_id,
+                owner.ok_or(hopnet::db::DatabaseError::RecallError)?,
+            ))
+        });
+        match state {
+            Ok((node_id, user_id)) => {
                 #[derive(Serialize)]
                 struct StartupProxy {
                     node_id: i32,
                     user_id: i32,
                 }
                 FunctionResult::Ok {
-                    value: serde_json::to_value(StartupProxy {
-                        node_id: state.node_id,
-                        user_id: state.user_id,
-                    })
-                    .unwrap(),
+                    value: serde_json::to_value(StartupProxy { node_id, user_id }).unwrap(),
                 }
             }
             Err(e) => FunctionResult::Error {

@@ -89,34 +89,32 @@ pub async fn post_nodes(
     }
 
     ///////////////
-    // 2. Validate uniqueness and get next node ID — single connection checkout
-    //    to avoid pool contention.
+    // 2. A key the mesh already knows is a node whose join never finished:
+    //    redeliver to its owner. Otherwise pick the next node ID. One
+    //    connection checkout for both, to avoid pool contention.
     ///////////////
-    let (next_node_id, complete_node) = {
+    let (registered, next_id) = {
         let conn = match app_state.db_pool.get() {
             Ok(c) => c,
             Err(_) => return StatusCode::TOO_MANY_REQUESTS,
         };
-        if nodes::pubkey_exists(&conn, &payload.pubkey) {
-            tracing::warn!(
-                "Rejecting node registration: pubkey {:?} already registered",
-                payload.pubkey
-            );
-            return StatusCode::CONFLICT;
-        }
-        let next_id = match nodes::get_next_node_id_conn(&conn) {
-            Ok(id) => id,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
+        let registered = match registered_node(&conn, &payload.pubkey, uid) {
+            Ok(node) => node,
+            Err(status) => return status,
         };
-        (
-            next_id,
-            Node {
-                node_id: next_id,
-                name: payload.name.clone(),
-                owner: payload.owner,
-                pubkey: payload.pubkey,
-            },
-        )
+        match nodes::get_next_node_id_conn(&conn) {
+            Ok(id) => (registered, id),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    };
+    if let Some(node) = registered {
+        return redeliver_join_info(&app_state, &node).await;
+    }
+    let complete_node = Node {
+        node_id: next_id,
+        name: payload.name.clone(),
+        owner: payload.owner,
+        pubkey: payload.pubkey,
     };
 
     ///////////////
@@ -197,63 +195,9 @@ pub async fn post_nodes(
     ///////////////
     // 4. Post-consensus: Create JoinInfo and send to joining node via iroh
     ///////////////
-
-    // Get current consensus height, quorum profile, and bootstrap validators
-    // on a single connection checkout.
-    let (current_height, quorum_profile, bootstrap_validators, epoch, anchor) = {
-        let mut conn = match app_state.db_pool.get() {
-            Ok(c) => c,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        // The anchor (epoch-1) chain id rides JoinInfo so the joiner can
-        // pre-flight its entered mesh code before writing anything
-        // (RFC-025 S5).
-        let anchor =
-            match crate::regenesis::genesis::anchor_chain_id(&conn, &crate::paths::data_dir()) {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::error!("anchor chain id for JoinInfo: {e}");
-                    return StatusCode::INTERNAL_SERVER_ERROR;
-                }
-            };
-        let profile =
-            hopnet_consensus::store::meta_get(&conn, hopnet_consensus::store::META_QUORUM_PROFILE)
-                .ok()
-                .flatten()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| "bft".to_string());
-        let height = {
-            let tx = match conn.transaction() {
-                Ok(tx) => tx,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            match crate::db::consensus::get_current_consensus_height(&tx) {
-                Ok(h) => h,
-                Err(e) => {
-                    tracing::error!("Failed to get consensus height: {:?}", e);
-                    return StatusCode::INTERNAL_SERVER_ERROR;
-                }
-            }
-        };
-        let validators = match crate::db::consensus::get_validators_with_conn(&conn, height) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!("Failed to get validators for bootstrap: {:?}", e);
-                return StatusCode::INTERNAL_SERVER_ERROR;
-            }
-        };
-        let epoch = crate::regenesis::genesis::current_epoch(&conn);
-        (height, profile, validators, epoch, anchor)
-    };
-
-    // Create JoinInfo structure
-    let join_info = crate::types::JoinInfo {
-        node_id: complete_node.node_id,
-        user_id: uid,
-        bootstrap_validators,
-        quorum_profile,
-        epoch,
-        anchor,
+    let join_info = match join_info_for(&app_state, &complete_node) {
+        Ok(info) => info,
+        Err(status) => return status,
     };
 
     ///////////////
@@ -279,20 +223,8 @@ pub async fn post_nodes(
     tokio::spawn(async move {
         const ATTEMPTS: u32 = 10;
         const RETRY_DELAY: Duration = Duration::from_secs(15);
-        let payload = crate::net::encode_payload(&SetupRequest::JoinDeliver(JoinDeliverRequest {
-            join_info,
-        }));
         for attempt in 1..=ATTEMPTS {
-            let reply = comms
-                .rpc(
-                    &deliver_peer,
-                    "setup",
-                    payload.clone(),
-                    Duration::from_secs(30),
-                )
-                .await
-                .and_then(|bytes| crate::net::decode_payload::<SetupResponse>(&bytes));
-            match reply {
+            match deliver_join_info(&comms, &deliver_peer, &join_info).await {
                 Ok(SetupResponse::JoinAck { success: true }) => {
                     tracing::info!(
                         "Node {node_id} accepted JoinInfo (attempt {attempt}), bootstrap running"
@@ -319,9 +251,152 @@ pub async fn post_nodes(
             tokio::time::sleep(RETRY_DELAY).await;
         }
         tracing::error!(
-            "JoinInfo delivery to node {node_id} gave up after {ATTEMPTS} attempts — the node can re-register"
+            "JoinInfo delivery to node {node_id} gave up after {ATTEMPTS} attempts — add the node again to redeliver"
         );
     });
 
     StatusCode::CREATED
+}
+
+/// The node already registered with this key, for its owner alone: anyone
+/// else adding it is refused.
+fn registered_node(
+    conn: &rusqlite::Connection,
+    pubkey: &PubKey,
+    uid: i32,
+) -> Result<Option<Node>, StatusCode> {
+    match nodes::get_node_by_pubkey(conn, pubkey) {
+        Ok(Some(node)) if node.owner != uid => {
+            tracing::warn!(
+                "Rejecting node registration: pubkey {pubkey:?} already registered to another user"
+            );
+            Err(StatusCode::CONFLICT)
+        }
+        Ok(node) => Ok(node),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// Adding a node the mesh already knows: its first join never finished
+/// (or its JoinInfo never arrived), so hand it the identity it already
+/// has. Nothing is written here — same node id, no transaction.
+///
+/// The caller has pinged it on the locked class, which proves it holds
+/// this key and entered our mesh code. The answer is awaited, unlike a new
+/// registration's: a working member refuses, and the user should see that.
+async fn redeliver_join_info(app_state: &AppState, node: &Node) -> StatusCode {
+    let join_info = match join_info_for(app_state, node) {
+        Ok(info) => info,
+        Err(status) => return status,
+    };
+    let node_id = node.node_id;
+    let peer = hopnet_comms::PeerRef {
+        node_id,
+        pubkey: node.pubkey.0.to_bytes(),
+    };
+    match deliver_join_info(&app_state.comms, &peer, &join_info).await {
+        Ok(SetupResponse::JoinAck { success: true }) => {
+            tracing::info!("Node {node_id} was already registered: it accepted its JoinInfo again");
+            StatusCode::OK
+        }
+        Ok(other) => {
+            tracing::warn!("Node {node_id} is already registered and refused to rejoin: {other:?}");
+            StatusCode::CONFLICT
+        }
+        Err(e) => {
+            tracing::warn!("JoinInfo redelivery to node {node_id} failed: {e}");
+            app_state.comms.remove_connection(node_id).await;
+            StatusCode::GATEWAY_TIMEOUT
+        }
+    }
+}
+
+async fn deliver_join_info(
+    comms: &hopnet_comms::IrohComms,
+    peer: &hopnet_comms::PeerRef,
+    join_info: &crate::types::JoinInfo,
+) -> Result<SetupResponse, hopnet_comms::CommsError> {
+    let payload = crate::net::encode_payload(&SetupRequest::JoinDeliver(JoinDeliverRequest {
+        join_info: join_info.clone(),
+    }));
+    comms
+        .rpc(peer, "setup", payload, Duration::from_secs(30))
+        .await
+        .and_then(|bytes| crate::net::decode_payload::<SetupResponse>(&bytes))
+}
+
+/// What `node` needs to join the mesh as it stands now, read on a single
+/// connection checkout.
+fn join_info_for(app_state: &AppState, node: &Node) -> Result<crate::types::JoinInfo, StatusCode> {
+    const FAILED: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
+    let conn = app_state.db_pool.get().map_err(|_| FAILED)?;
+    // The anchor (epoch-1) chain id rides JoinInfo so the joiner can
+    // pre-flight its entered mesh code before writing anything
+    // (RFC-025 S5).
+    let anchor = crate::regenesis::genesis::anchor_chain_id(&conn, &crate::paths::data_dir())
+        .map_err(|e| {
+            tracing::error!("anchor chain id for JoinInfo: {e}");
+            FAILED
+        })?;
+    let quorum_profile =
+        hopnet_consensus::store::meta_get(&conn, hopnet_consensus::store::META_QUORUM_PROFILE)
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_else(|| "bft".to_string());
+    let height = crate::db::consensus::get_current_consensus_height(&conn).map_err(|e| {
+        tracing::error!("Failed to get consensus height: {:?}", e);
+        FAILED
+    })?;
+    let bootstrap_validators = crate::db::consensus::get_validators_with_conn(&conn, height)
+        .map_err(|e| {
+            tracing::error!("Failed to get validators for bootstrap: {:?}", e);
+            FAILED
+        })?;
+    Ok(crate::types::JoinInfo {
+        node_id: node.node_id,
+        user_id: node.owner,
+        bootstrap_validators,
+        quorum_profile,
+        epoch: crate::regenesis::genesis::current_epoch(&conn),
+        anchor,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::tests::MockNode;
+
+    // Impact: re-adding hands out an existing node's identity, so it must
+    // stay with the user who registered the node.
+    // Should: find a registered node by its key, with the id it already has.
+    // Should: refuse a key registered to another user.
+    // Should not: claim a key nobody registered.
+    #[test]
+    fn a_registered_key_is_found_for_its_owner_only() {
+        let node = MockNode::new(4);
+        let stranger = MockNode::new(5);
+        let conn = node.app_state.db_pool.get().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (4, 'nas', 0, ?)",
+            [&node.verifying_key],
+        )
+        .unwrap();
+
+        let found = registered_node(&conn, &node.verifying_key, 0)
+            .unwrap()
+            .expect("registered");
+        assert_eq!(found.node_id, 4);
+        assert_eq!(
+            registered_node(&conn, &node.verifying_key, 1).unwrap_err(),
+            StatusCode::CONFLICT
+        );
+        assert!(
+            registered_node(&conn, &stranger.verifying_key, 0)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

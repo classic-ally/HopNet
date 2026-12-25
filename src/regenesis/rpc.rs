@@ -145,23 +145,32 @@ pub(crate) fn serve_request(db_path: &str, request: RegenesisNetRequest) -> Rege
             // was verified when SnapshotInfo materialized it. A racing
             // overwrite surfaces there, not as corrupt state.
             let path = data_dir.join(seal::SEAL_ARTIFACT_FILENAME);
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(_) => {
-                    return RegenesisNetResponse::NotAvailable {
+            match read_range(&path, offset, len.min(SNAPSHOT_CHUNK_MAX)) {
+                Ok(data) => RegenesisNetResponse::SnapshotChunk { data },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    RegenesisNetResponse::NotAvailable {
                         reason: "no artifact file (SnapshotInfo prepares it)".into(),
-                    };
+                    }
                 }
-            };
-            let start = (offset as usize).min(bytes.len());
-            let end = start
-                .saturating_add(len.min(SNAPSHOT_CHUNK_MAX) as usize)
-                .min(bytes.len());
-            RegenesisNetResponse::SnapshotChunk {
-                data: bytes[start..end].to_vec(),
+                Err(e) => RegenesisNetResponse::Error {
+                    message: format!("artifact read: {e}"),
+                },
             }
         }
     }
+}
+
+/// At most `len` bytes of `path` from `offset`; empty past the end. Only
+/// the range is read: the artifact runs to a GiB, and a joiner asks for
+/// it a thousand chunks at a time.
+fn read_range(path: &std::path::Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = std::fs::File::open(path)?;
+    let available = file.metadata()?.len().saturating_sub(offset).min(len);
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut data = Vec::with_capacity(available as usize);
+    file.take(available).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 fn open_read_only(db_path: &str) -> Result<rusqlite::Connection, String> {
@@ -587,5 +596,21 @@ mod tests {
             RegenesisNetResponse::SnapshotChunk { data } => assert!(data.is_empty()),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    // Should: serve exactly the bytes asked for, at the start, across the
+    // end, and past it (empty).
+    #[test]
+    fn a_snapshot_range_is_read_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert_eq!(read_range(&path, 0, 10).unwrap(), bytes[..10]);
+        assert_eq!(read_range(&path, 500, 100).unwrap(), bytes[500..600]);
+        assert_eq!(read_range(&path, 990, 100).unwrap(), bytes[990..]);
+        assert!(read_range(&path, 1000, 100).unwrap().is_empty());
+        assert!(read_range(&path, 5000, 100).unwrap().is_empty());
     }
 }

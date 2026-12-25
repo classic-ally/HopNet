@@ -540,6 +540,33 @@ impl std::fmt::Display for JoinError {
     }
 }
 
+/// The epoch join on the live database's directory, with its failures
+/// named; the typed anchor abort is preserved.
+async fn epoch_join(
+    app_state: &AppState,
+    epoch: u64,
+    peers: &[hopnet_comms::PeerRef],
+) -> Result<(), JoinError> {
+    let data_dir = std::path::Path::new(&crate::db::shared::get_database_path())
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or("database path has no parent directory")?;
+    crate::regenesis::join::epoch_join_bootstrap(
+        app_state,
+        &data_dir,
+        epoch,
+        peers,
+        crate::version::effective_running_code(),
+    )
+    .await
+    .map_err(|e| match e {
+        JoinError::AnchorMismatch { .. } => e,
+        JoinError::Other(s) => JoinError::Other(format!("epoch join: {s}")),
+    })
+}
+
+/// Safe to call again after a failure: an installed genesis and a running
+/// engine are kept, and a download resumes.
 pub async fn bootstrap_join(
     app_state: &AppState,
     join_info: &crate::types::JoinInfo,
@@ -560,41 +587,40 @@ pub async fn bootstrap_join(
             .is_some()
     };
 
-    if !already_installed && join_info.epoch >= 2 {
+    let genesis = if already_installed {
+        None
+    } else if join_info.epoch >= 2 {
         // The mesh is past its first epoch: the trusted height-0 genesis
         // no longer exists to fetch. Verify the lineage chain and import
         // the boundary snapshot instead — epoch join SUBSUMES the
         // height-0 bootstrap (RFC-019 S7). In process: the database holds
         // only this_node, so there is nothing to swap.
-        let data_dir = std::path::Path::new(&crate::db::shared::get_database_path())
-            .parent()
-            .map(|p| p.to_path_buf())
-            .ok_or("database path has no parent directory")?;
-        crate::regenesis::join::epoch_join_bootstrap(
-            app_state,
-            &data_dir,
-            join_info.epoch,
-            &peers,
-            crate::version::effective_running_code(),
-        )
-        .await
-        // Preserve the typed anchor abort; everything else keeps the
-        // historical string shape.
-        .map_err(|e| match e {
-            JoinError::AnchorMismatch { .. } => e,
-            JoinError::Other(s) => JoinError::Other(format!("epoch join: {s}")),
-        })?;
-    } else if !already_installed {
-        let profile = QuorumProfile::parse(&join_info.quorum_profile)
-            .ok_or_else(|| format!("unknown quorum profile {:?}", join_info.quorum_profile))?;
-
-        let (block, cert) = sync::fetch_genesis(
+        epoch_join(app_state, join_info.epoch, &peers).await?;
+        None
+    } else {
+        match sync::fetch_genesis(
             &app_state.comms,
             app_state.epoch.load(std::sync::atomic::Ordering::Relaxed),
             &peers,
         )
         .await
-        .map_err(|e| format!("genesis fetch: {e}"))?;
+        {
+            Ok(genesis) => Some(genesis),
+            // The mesh may have crossed its first boundary since it sent
+            // the JoinInfo, and then no peer has a height 0 any more.
+            Err(e) => match epoch_join(app_state, 2, &peers).await {
+                Ok(()) => None,
+                Err(JoinError::Other(j)) => {
+                    return Err(JoinError::Other(format!("genesis fetch: {e}; {j}")));
+                }
+                Err(mismatch) => return Err(mismatch),
+            },
+        }
+    };
+
+    if let Some((block, cert)) = genesis {
+        let profile = QuorumProfile::parse(&join_info.quorum_profile)
+            .ok_or_else(|| format!("unknown quorum profile {:?}", join_info.quorum_profile))?;
 
         // Install-time anchor check (RFC-025 S5): the FETCHED genesis
         // hash — the chain id about to be installed — must match the
@@ -641,6 +667,12 @@ pub async fn bootstrap_join(
             "join bootstrap: installed trusted genesis (chain_id {:?})",
             block.block_hash
         );
+    }
+
+    // An import whose fragment reconcile failed: the restart it asked for
+    // walks the store. No engine on partial flags meanwhile.
+    if crate::regenesis::boot::reconcile_pending(&crate::db::shared::get_database_path()) {
+        return Err("fragment reconcile pending: waiting for the restart".into());
     }
 
     spawn_engine(app_state)?;

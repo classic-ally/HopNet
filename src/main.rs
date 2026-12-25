@@ -434,31 +434,51 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     match init_result {
         Ok(()) => {
-            // Try to load existing state from database, or generate new keys if this is a new node
-            let startup_state_opt = match db::consensus::get_startup_state(pool.get()) {
-                Ok(state) => {
+            // Load who this node is, or generate new keys if this is a new node
+            let mut startup_state_opt = None;
+            let mut resume_join = None;
+            let db_path = db::shared::get_database_path();
+            let (privatekey, publickey) = match setup::startup_identity(&conn, &db_path)
+                .unwrap_or_else(|e| panic!("Failed to check for existing state: {e:?}"))
+            {
+                setup::StartupIdentity::Member(state) => {
                     tracing::info!(
                         "Loaded existing state from database (node_id: {}, user_id: {})",
                         state.node_id,
                         state.user_id
                     );
-                    Some(state)
+                    let key = state.node_privkey.0.clone();
+                    startup_state_opt = Some(state);
+                    (key.clone(), key.verifying_key())
                 }
-                Err(db::DatabaseError::RecallError) => {
+                setup::StartupIdentity::Joining {
+                    node_privkey,
+                    join_info,
+                } => {
+                    tracing::info!(
+                        "Node {} has not finished joining: carrying on",
+                        join_info.node_id
+                    );
+                    resume_join = Some(join_info);
+                    let key = node_privkey.0;
+                    (key.clone(), key.verifying_key())
+                }
+                setup::StartupIdentity::Rejoin {
+                    node_id,
+                    node_privkey,
+                } => {
+                    tracing::warn!(
+                        "Node {node_id} never finished joining and must be added again: enter \
+                         the mesh code here, then add this node from the mesh (it keeps its \
+                         key and node id)"
+                    );
+                    let key = node_privkey.0;
+                    (key.clone(), key.verifying_key())
+                }
+                setup::StartupIdentity::Fresh => {
                     tracing::info!("No existing state found, generating new Ed25519 key pairs");
-                    None
+                    consensus::dispatch::generate_ed25519_key()
                 }
-                Err(e) => {
-                    panic!("Failed to check for existing state: {:?}", e);
-                }
-            };
-
-            // Get node keys (either from loaded state or generate new)
-            let (privatekey, publickey) = if let Some(ref state) = startup_state_opt {
-                let pubkey = state.node_privkey.verifying_key();
-                (state.node_privkey.0.clone(), pubkey)
-            } else {
-                consensus::dispatch::generate_ed25519_key()
             };
 
             // Initialize fragments directory
@@ -481,7 +501,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             // Create the comms transport: host-injected peer directory (the
             // nodes table + setup-mode bypass) over the node's Ed25519 key.
             let setup_complete = Arc::new(std::sync::atomic::AtomicBool::new(
-                startup_state_opt.is_some(),
+                startup_state_opt.is_some() || resume_join.is_some(),
             ));
             let directory = Arc::new(net::directory::HostPeerDirectory::new(
                 pool.clone(),
@@ -492,9 +512,9 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             // without committed-state reads later. A set-up node that
             // cannot derive its own mesh identity must not bind: a wrong
             // or absent magic on a live member is a silent TLS partition,
-            // so derivation failure fail-stops (a half-set-up node —
-            // this_node without a malachite genesis — fails here too, by
-            // design; it cannot run consensus regardless). Parked nodes
+            // so derivation failure fail-stops. A node still joining may
+            // have no committed identity to derive one from, and takes it
+            // from the JoinInfo it saved. Parked nodes
             // derive normally from the sealed old-epoch DB and stay
             // dialable.
             //
@@ -510,7 +530,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                     Err(detail) => panic!("mesh magic derivation: {detail}"),
                 }
             } else {
-                None
+                resume_join.as_ref().map(types::JoinInfo::anchor_code)
             };
             let comms = hopnet_comms::IrohComms::bind(
                 privatekey.to_bytes(),
@@ -533,7 +553,11 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             // never succeed and fail-stops; a WRONG well-formed code
             // adopts and then fails visibly (ceremony timeout).
             let entered_join_code = Arc::new(std::sync::OnceLock::new());
-            if startup_state_opt.is_none()
+            if let Some(ref join_info) = resume_join {
+                // The code entered before the restart: the anchor was
+                // checked against it then, and the install check needs it.
+                let _ = entered_join_code.set(join_info.anchor_code());
+            } else if startup_state_opt.is_none()
                 && let Ok(raw) = std::env::var("HOPNET_JOIN_CODE")
             {
                 let Some(code) = hopnet_comms::alpn::parse_mesh_code(&raw) else {
@@ -624,6 +648,18 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                     "boundary gate refused from local state: attempting to rebuild from peers"
                 );
                 regenesis::join::spawn_parked_epoch_join(&app_state);
+            }
+
+            // Resuming a join: the identity the mesh gave this node.
+            if let Some(ref join_info) = resume_join {
+                app_state
+                    .node_id
+                    .set(join_info.node_id)
+                    .expect("Failed to set node_id in AppState");
+                app_state
+                    .user_id
+                    .set(join_info.user_id)
+                    .expect("Failed to set user_id in AppState");
             }
 
             // If we loaded state from database, populate the OnceCell fields
@@ -902,6 +938,10 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                     "consensus engine not started: the launcher reported a fault \
                      (see regenesis-status boundary_error)"
                 );
+            } else if let Some(join_info) = resume_join {
+                // Its engine starts at the end of the join: there may be no
+                // genesis to start it on yet.
+                setup::spawn_join_bootstrap(&app_state, join_info);
             } else if app_state.node_id.get().is_some()
                 && let Err(e) = consensus::malachite::engine::spawn_engine(&app_state)
             {

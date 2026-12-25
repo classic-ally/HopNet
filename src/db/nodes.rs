@@ -2,6 +2,7 @@ use super::*;
 use crate::db::Inode;
 use bincode::serde::decode_from_slice;
 use either::Either;
+use rusqlite::OptionalExtension;
 use tokio::io::Error;
 use tokio::sync::oneshot;
 
@@ -87,6 +88,27 @@ pub fn pubkey_exists(conn: &rusqlite::Connection, pubkey: &crate::types::PubKey)
         |_| Ok(()),
     )
     .is_ok()
+}
+
+/// The node row holding this pubkey, if any.
+pub fn get_node_by_pubkey(
+    conn: &rusqlite::Connection,
+    pubkey: &crate::types::PubKey,
+) -> Result<Option<Node>, DatabaseError> {
+    conn.query_row(
+        "SELECT node_id, name, owner, pubkey FROM nodes WHERE pubkey = ?",
+        params![pubkey],
+        |row| {
+            Ok(Node {
+                node_id: row.get(0)?,
+                name: row.get(1)?,
+                owner: row.get(2)?,
+                pubkey: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
 /// Core node insertion logic - operates within provided transaction for atomicity

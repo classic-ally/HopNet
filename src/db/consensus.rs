@@ -1,6 +1,6 @@
 use super::*;
 use crate::consensus::types::*;
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 // Validator-set state descended into hopnet-consensus (RFC-CONSENSUS-002
 // S1): the crate owns the table, the queries, and the writes; these shims
@@ -191,42 +191,30 @@ pub struct StartupState {
     pub node_privkey: PrivKey,
 }
 
-/// Load all necessary state from database for node restart
-pub fn get_startup_state(
-    db_connection: Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error>,
-) -> Result<StartupState, DatabaseError> {
-    match db_connection {
-        Ok(db_lock) => {
-            // First, get node_id and privkey from this_node table
-            let mut stmt = db_lock
-                .prepare("SELECT node_id, privkey FROM this_node")
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
+/// This node's saved identity (node id and key), or `None` on a node that
+/// never had one. A row that exists but can't be read is an ERROR: calling
+/// it absent would give a mesh member a new key.
+pub fn get_this_node(conn: &rusqlite::Connection) -> Result<Option<(i32, PrivKey)>, DatabaseError> {
+    conn.query_row("SELECT node_id, privkey FROM this_node", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+    .optional()
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
+}
 
-            let (node_id, node_privkey) = stmt
-                .query_row([], |row| {
-                    let node_id: i32 = row.get(0)?;
-                    let node_privkey: PrivKey = row.get(1)?;
-                    Ok((node_id, node_privkey))
-                })
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-            // Now get user_id from nodes table
-            let mut stmt = db_lock
-                .prepare("SELECT owner FROM nodes WHERE node_id = ?")
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-            let user_id: i32 = stmt
-                .query_row([node_id], |row| row.get(0))
-                .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
-
-            Ok(StartupState {
-                node_id,
-                user_id,
-                node_privkey,
-            })
-        }
-        Err(_) => Err(DatabaseError::LockError),
-    }
+/// The owner in `node_id`'s replicated `nodes` row, or `None` while this
+/// database does not hold that row (a join that has not finished).
+pub fn get_node_owner(
+    conn: &rusqlite::Connection,
+    node_id: i32,
+) -> Result<Option<i32>, DatabaseError> {
+    conn.query_row(
+        "SELECT owner FROM nodes WHERE node_id = ?",
+        [node_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
 pub fn get_current_consensus_height(conn: &rusqlite::Connection) -> Result<u64, DatabaseError> {

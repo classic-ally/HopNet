@@ -40,10 +40,118 @@ pub enum SetupResponse {
     },
 }
 
+/// 200 once this node belongs to a mesh, 404 while it can still be set up;
+/// the pubkey either way. Asks the flag, not `this_node`: a node whose join
+/// must be started over keeps its row, and needs the setup screens.
 pub async fn get_setup(State(app_state): State<AppState>) -> impl IntoResponse {
-    match setup::get_initial_setup(app_state.db_pool.get()) {
-        Ok(setupstatus) => (setupstatus, app_state.public_key),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, app_state.public_key),
+    let status = if app_state
+        .setup_complete
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (status, app_state.public_key)
+}
+
+/// Who this node is at boot, from what a previous run left behind.
+pub enum StartupIdentity {
+    /// Never had an identity: mint a key.
+    Fresh,
+    /// A mesh member.
+    Member(crate::db::consensus::StartupState),
+    /// Registered, but its first join has not finished: carry on with it.
+    Joining {
+        node_privkey: PrivKey,
+        join_info: crate::types::JoinInfo,
+    },
+    /// Registered, its join unfinished and its JoinInfo gone (releases up
+    /// to 2026.12.1 never saved it): ask for the mesh code again, under the
+    /// SAME key, so that adding it again finds the node the mesh knows.
+    Rejoin { node_id: i32, node_privkey: PrivKey },
+}
+
+/// A join is over once the database holds this node's own `nodes` row; the
+/// engine's ordinary catch-up does the rest.
+pub fn startup_identity(
+    conn: &rusqlite::Connection,
+    db_path: &str,
+) -> Result<StartupIdentity, crate::db::DatabaseError> {
+    let Some((node_id, node_privkey)) = crate::db::consensus::get_this_node(conn)? else {
+        clear_pending_join(db_path);
+        return Ok(StartupIdentity::Fresh);
+    };
+    if let Some(user_id) = crate::db::consensus::get_node_owner(conn, node_id)? {
+        clear_pending_join(db_path);
+        return Ok(StartupIdentity::Member(
+            crate::db::consensus::StartupState {
+                node_id,
+                user_id,
+                node_privkey,
+            },
+        ));
+    }
+    Ok(match read_pending_join(db_path) {
+        Some(join_info) if join_info.node_id == node_id => StartupIdentity::Joining {
+            node_privkey,
+            join_info,
+        },
+        _ => StartupIdentity::Rejoin {
+            node_id,
+            node_privkey,
+        },
+    })
+}
+
+/// The JoinInfo of a join that has not finished, beside the database.
+/// Node-local, and holds nothing secret.
+const PENDING_JOIN_FILENAME: &str = "join-pending.bin";
+const PENDING_JOIN_FORMAT: u16 = 1;
+
+fn pending_join_path(db_path: &str) -> std::path::PathBuf {
+    std::path::Path::new(db_path).with_file_name(PENDING_JOIN_FILENAME)
+}
+
+fn write_pending_join(db_path: &str, join_info: &crate::types::JoinInfo) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = pending_join_path(db_path);
+    let bytes = bincode::serde::encode_to_vec(
+        (PENDING_JOIN_FORMAT, join_info),
+        bincode::config::standard(),
+    )
+    .map_err(|e| format!("pending join encode: {e}"))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| format!("pending join {}: {e}", path.display()))
+}
+
+/// `None` when there is no file, or none this binary can read.
+fn read_pending_join(db_path: &str) -> Option<crate::types::JoinInfo> {
+    let path = pending_join_path(db_path);
+    let bytes = std::fs::read(&path).ok()?;
+    let decoded: Result<((u16, crate::types::JoinInfo), usize), _> =
+        bincode::serde::decode_from_slice(&bytes, bincode::config::standard());
+    match decoded {
+        Ok(((PENDING_JOIN_FORMAT, join_info), _)) => Some(join_info),
+        _ => {
+            tracing::warn!(path = %path.display(), "unreadable pending join: ignoring it");
+            None
+        }
+    }
+}
+
+fn clear_pending_join(db_path: &str) {
+    let path = pending_join_path(db_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(path = %path.display(), "pending join removal failed: {e}"),
     }
 }
 
@@ -174,73 +282,96 @@ pub async fn process_join_info(
         .set(join_info.node_id)
         .map_err(|_| "Failed to set node_id - already initialized".to_string())?;
 
+    // Saved BEFORE the identity row: a restart that finds the row must also
+    // find what it needs to carry on.
+    let db_path = crate::db::shared::get_database_path();
+    write_pending_join(&db_path, &join_info)?;
+
     // Initialize this_node table with identity and keys
     // Sequences, users, nodes, validators will come from genesis replay
-    setup::initialize_joining_node(
+    if let Err(e) = setup::initialize_joining_node(
         app_state.db_pool.get(),
-        join_info.clone(),
+        &join_info,
         app_state.private_key.clone(),
-    )
-    .map_err(|e| format!("Failed to initialize joining node database: {:?}", e))?;
+    ) {
+        clear_pending_join(&db_path);
+        return Err(format!("Failed to initialize joining node database: {e:?}"));
+    }
 
     // Mark setup complete — the peer directory switches to strict mode
     app_state
         .setup_complete
         .store(true, std::sync::atomic::Ordering::Relaxed);
 
-    // Spawn the malachite join bootstrap as a background task: trusted
-    // height-0 genesis install → engine spawn → decided-value sync to tip →
-    // validator activation request.
-    let app_state_clone = app_state.clone();
-    let join_info_clone = join_info.clone();
+    let node_id = join_info.node_id;
+    spawn_join_bootstrap(app_state, join_info);
+
+    tracing::info!("Node {node_id} setup initiated, catch-up running in background");
+
+    Ok(())
+}
+
+/// Run the malachite join bootstrap in the background: trusted height-0
+/// genesis install (or the epoch join) → engine spawn → decided-value sync
+/// to tip. From `process_join_info`, and from the boot of a node whose join
+/// had not finished.
+///
+/// Retries until it succeeds: every step picks up where the last attempt
+/// stopped, and nothing else would ever start the join again. Only a mesh
+/// that is not the one whose code was entered ends it.
+pub fn spawn_join_bootstrap(app_state: &AppState, join_info: crate::types::JoinInfo) {
+    const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+    const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+    use crate::consensus::malachite::engine::{JoinError, bootstrap_join};
+
+    let app_state = app_state.clone();
     tokio::spawn(async move {
+        let db_path = crate::db::shared::get_database_path();
+        let node_id = join_info.node_id;
         tracing::info!(
             "Starting join bootstrap using {} bootstrap validators",
-            join_info_clone.bootstrap_validators.len()
+            join_info.bootstrap_validators.len()
         );
 
-        let reached = match crate::consensus::malachite::engine::bootstrap_join(
-            &app_state_clone,
-            &join_info_clone,
-        )
-        .await
-        {
-            Ok(h) => h,
-            // The install-time anchor check fired (RFC-025 S5): the
-            // FETCHED state does not match the entered code — a lying
-            // coordinator. Roll the join back so a restart returns this
-            // node to fresh (the OnceCells and the adopted magic wedge
-            // THIS process; the DB row is the only persistent write).
-            Err(crate::consensus::malachite::engine::JoinError::AnchorMismatch {
-                installed,
-                entered,
-            }) => {
-                if let Err(e) = setup::rollback_joining_node(app_state_clone.db_pool.get()) {
-                    tracing::error!("join rollback failed: {e:?} — wipe the data dir manually");
+        let mut retry = RETRY_FIRST;
+        let reached = loop {
+            match bootstrap_join(&app_state, &join_info).await {
+                Ok(height) => break height,
+                // The install-time anchor check fired (RFC-025 S5): the
+                // FETCHED state does not match the entered code — a lying
+                // coordinator. Roll the join back so a restart returns this
+                // node to fresh (the OnceCells and the adopted magic wedge
+                // THIS process; the DB row and the pending file are the only
+                // persistent writes).
+                Err(JoinError::AnchorMismatch { installed, entered }) => {
+                    if let Err(e) = setup::rollback_joining_node(app_state.db_pool.get()) {
+                        tracing::error!("join rollback failed: {e:?} — wipe the data dir manually");
+                    }
+                    clear_pending_join(&db_path);
+                    // Back to never-joined: the agreement (if any write
+                    // raced ahead) leaves with the membership.
+                    crate::regenesis::boot::remove_agreed_version(&db_path);
+                    app_state
+                        .setup_complete
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(
+                        installed_anchor = %hopnet_comms::alpn::format_mesh_code(
+                            installed[..4].try_into().expect("4-byte truncation")),
+                        entered_code = %hopnet_comms::alpn::format_mesh_code(&entered),
+                        "join ABORTED: the fetched mesh identity does not match the entered \
+                         code (RFC-025). RESTART this node before joining again."
+                    );
+                    return;
                 }
-                // Back to never-joined: the agreement (if any write
-                // raced ahead) leaves with the membership.
-                crate::regenesis::boot::remove_agreed_version(
-                    &crate::db::shared::get_database_path(),
-                );
-                app_state_clone
-                    .setup_complete
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                tracing::error!(
-                    installed_anchor = %hopnet_comms::alpn::format_mesh_code(
-                        installed[..4].try_into().expect("4-byte truncation")),
-                    entered_code = %hopnet_comms::alpn::format_mesh_code(&entered),
-                    "join ABORTED: the fetched mesh identity does not match the entered \
-                     code (RFC-025). RESTART this node before joining again."
-                );
-                return;
-            }
-            Err(crate::consensus::malachite::engine::JoinError::Other(e)) => {
-                tracing::error!(
-                    "Join bootstrap failed for node {}: {e}. Node will remain inactive.",
-                    join_info_clone.node_id
-                );
-                return;
+                Err(JoinError::Other(e)) => {
+                    tracing::warn!(
+                        retry_s = retry.as_secs(),
+                        "Join bootstrap attempt failed for node {node_id} (retrying): {e}"
+                    );
+                    crate::regenesis::join::record_join_failure(&e);
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(RETRY_MAX);
+                }
             }
         };
 
@@ -251,25 +382,18 @@ pub async fn process_join_info(
         // required version, and this rewrite is byte-identical (the
         // join version gate enforces equality).
         crate::regenesis::boot::write_agreed_version(
-            &crate::db::shared::get_database_path(),
+            &db_path,
             crate::version::effective_running_code(),
         );
+        clear_pending_join(&db_path);
 
         // Mesh-initiated seating (RFC-CONSENSUS-002 S5): the joining node
         // never requests a seat — it registers, syncs, answers probes, and
         // waits to be noticed by the seat-proposal scan on the validators.
         tracing::info!(
-            "Join bootstrap complete for node {} (height {reached}); pooled, awaiting mesh seating",
-            join_info_clone.node_id
+            "Join bootstrap complete for node {node_id} (height {reached}); pooled, awaiting mesh seating"
         );
     });
-
-    tracing::info!(
-        "Node {} setup initiated, catch-up running in background",
-        join_info.node_id
-    );
-
-    Ok(())
 }
 
 // full setup from scratch (genesis node)
@@ -449,5 +573,161 @@ pub async fn post_setup(
             ))
         }
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::tests::{MockNode, TEST_MESH_MAGIC};
+
+    fn join_info(node: &MockNode) -> crate::types::JoinInfo {
+        let mut anchor = [7u8; 32];
+        anchor[..4].copy_from_slice(&TEST_MESH_MAGIC);
+        crate::types::JoinInfo {
+            node_id: node.node_id,
+            user_id: 0,
+            bootstrap_validators: vec![Node {
+                node_id: 0,
+                name: "laptop".to_string(),
+                owner: 0,
+                pubkey: node.verifying_key,
+            }],
+            quorum_profile: "majority".to_string(),
+            epoch: 21,
+            anchor,
+        }
+    }
+
+    fn save_identity(node: &MockNode) {
+        setup::initialize_joining_node(
+            node.app_state.db_pool.get(),
+            &join_info(node),
+            node.signing_key.clone(),
+        )
+        .unwrap();
+    }
+
+    fn identity(node: &MockNode, db_path: &str) -> StartupIdentity {
+        startup_identity(&node.app_state.db_pool.get().unwrap(), db_path).unwrap()
+    }
+
+    // Impact: a node registered on 2026.12.1 whose first join failed came
+    // back from a restart with a new key, which the mesh had never seen.
+    // Should: read as fresh with no saved identity, and drop a stale
+    // pending join.
+    // Should: ask to be added again, under the saved key, when the JoinInfo
+    // is gone.
+    // Should: carry on with the saved JoinInfo and key when it is there.
+    // Should: read as a member once its own node row arrives.
+    #[test]
+    fn a_restart_picks_up_what_the_join_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir
+            .path()
+            .join("database.db")
+            .to_string_lossy()
+            .into_owned();
+        let node = MockNode::new(4);
+        let saved_key = node.signing_key.0.to_bytes();
+
+        write_pending_join(&db_path, &join_info(&node)).unwrap();
+        assert!(matches!(identity(&node, &db_path), StartupIdentity::Fresh));
+        assert!(read_pending_join(&db_path).is_none(), "stale file dropped");
+
+        save_identity(&node);
+        match identity(&node, &db_path) {
+            StartupIdentity::Rejoin {
+                node_id,
+                node_privkey,
+            } => {
+                assert_eq!(node_id, 4);
+                assert_eq!(node_privkey.0.to_bytes(), saved_key);
+            }
+            _ => panic!("expected Rejoin"),
+        }
+
+        write_pending_join(&db_path, &join_info(&node)).unwrap();
+        match identity(&node, &db_path) {
+            StartupIdentity::Joining {
+                node_privkey,
+                join_info,
+            } => {
+                assert_eq!(node_privkey.0.to_bytes(), saved_key);
+                assert_eq!((join_info.node_id, join_info.epoch), (4, 21));
+                assert_eq!(join_info.anchor_code(), TEST_MESH_MAGIC);
+            }
+            _ => panic!("expected Joining"),
+        }
+
+        {
+            let conn = node.app_state.db_pool.get().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute(
+                "INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (4, 'nas', 3, ?)",
+                [&node.verifying_key],
+            )
+            .unwrap();
+        }
+        match identity(&node, &db_path) {
+            StartupIdentity::Member(state) => {
+                assert_eq!((state.node_id, state.user_id), (4, 3));
+                assert_eq!(state.node_privkey.0.to_bytes(), saved_key);
+            }
+            _ => panic!("expected Member"),
+        }
+        assert!(read_pending_join(&db_path).is_none(), "the join is over");
+    }
+
+    // Should: fall back to being added again when the saved join is damaged
+    // or belongs to another node id.
+    #[test]
+    fn an_unusable_pending_join_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir
+            .path()
+            .join("database.db")
+            .to_string_lossy()
+            .into_owned();
+        let node = MockNode::new(4);
+        save_identity(&node);
+
+        std::fs::write(pending_join_path(&db_path), b"\x01").unwrap();
+        assert!(matches!(
+            identity(&node, &db_path),
+            StartupIdentity::Rejoin { .. }
+        ));
+
+        let mut other = join_info(&node);
+        other.node_id = 9;
+        write_pending_join(&db_path, &other).unwrap();
+        assert!(matches!(
+            identity(&node, &db_path),
+            StartupIdentity::Rejoin { .. }
+        ));
+    }
+
+    // Impact: the saved key IS the node; overwriting it loses the identity
+    // the mesh knows.
+    // Should: accept being added again with the same key.
+    // Should not: let another key replace the saved one.
+    #[test]
+    fn rejoining_keeps_the_saved_key() {
+        let node = MockNode::new(4);
+        let stranger = MockNode::new(4);
+        save_identity(&node);
+        save_identity(&node);
+
+        assert!(
+            setup::initialize_joining_node(
+                node.app_state.db_pool.get(),
+                &join_info(&node),
+                stranger.signing_key.clone(),
+            )
+            .is_err()
+        );
+        let conn = node.app_state.db_pool.get().unwrap();
+        let (_, key) = crate::db::consensus::get_this_node(&conn).unwrap().unwrap();
+        assert_eq!(key.0.to_bytes(), node.signing_key.0.to_bytes());
     }
 }

@@ -1615,13 +1615,14 @@ pub(crate) async fn submit_join_code(
     }
 }
 
-async fn register_node_with_node_0(
+/// Answers 201 for a new node, 200 for one the mesh already knew.
+pub(crate) async fn register_node_with_node_0(
     docker: &Docker,
     mesh_id: u32,
     node_id: u32,
     node_name: &str,
     runtime: sys::ContainerRuntime,
-) -> Result<()> {
+) -> Result<reqwest::StatusCode> {
     let client = crate::insecure_client();
 
     // Get runtime-aware connection info for this node
@@ -1739,10 +1740,10 @@ async fn register_node_with_node_0(
                     .await
                     .unwrap_or_else(|_| "No response body".to_string());
 
-                if status == reqwest::StatusCode::CREATED {
-                    println!("  Node registration successful: {} Created", status);
+                if status.is_success() {
+                    println!("  Node registration successful: {status}");
                     println!("  Response: {}", response_text);
-                    return Ok(());
+                    return Ok(status);
                 } else if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
                     // 504 means iroh ping timed out — node discovery may still be in progress
                     println!("  Registration returned 504 (iroh discovery pending, retrying...)");

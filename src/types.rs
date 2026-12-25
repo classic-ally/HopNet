@@ -278,3 +278,10 @@ pub struct JoinInfo {
     /// construction.
     pub anchor: [u8; 32],
 }
+
+impl JoinInfo {
+    /// The mesh code of the mesh this joins.
+    pub fn anchor_code(&self) -> [u8; 4] {
+        self.anchor[..4].try_into().expect("4-byte truncation")
+    }
+}

@@ -129,7 +129,10 @@ an audit found a view-change safety hole. See RFC-013 for the full design
       units, staged-boot gate battery, an in-process straggler rejoin
       over real comms
       ending in byte-identical state, and the orchestrator
-      straggler-rejoin / diverged-node-rebuild scenarios.
+      straggler-rejoin / diverged-node-rebuild scenarios. A first
+      join retries until it lands, carries on after a restart
+      (`join-pending.bin`), and can be started over as the same node
+      by adding it again (orchestrator: join-resume).
   - S8 — upgrade epoch end-to-end: the version-bump flow was already
       covered by S6's awaiting-upgrade scenario, and a second real
       image was rejected as theatre for a no-op bump (identical
