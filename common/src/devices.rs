@@ -28,6 +28,9 @@ pub struct DeviceInfo {
     pub device_name: String, // Decrypted for display
     #[typeshare(serialized_as = "number")]
     pub created_at: i64, // Unix timestamp extracted from UUIDv7
+    /// Paired before the passphrase last changed: it can no longer sign in, and
+    /// has to be paired again.
+    pub needs_repairing: bool,
 }
 
 /// API response for GET /devices/pairing-info: what a pairing client needs

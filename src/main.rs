@@ -664,20 +664,33 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 // GUI auto-login: load owner session from keychain if available
                 #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
                 {
-                    if let Ok((kc_user_id, privkey_bytes)) =
-                        fileprovider::keychain::load_session_key(
-                            fileprovider::keychain::KeychainEnvironment::Production,
-                        )
-                    {
-                        let session = <[u8; 32]>::try_from(privkey_bytes.as_slice())
-                            .ok()
-                            .and_then(|key_bytes| {
-                                auth::SessionEntry::new(
-                                    hopnet_crypto::UserCustody::from_keychain(&key_bytes),
-                                    chrono::Utc::now() + chrono::Duration::hours(876000),
-                                )
-                                .ok()
-                            });
+                    use fileprovider::keychain;
+                    let env = keychain::KeychainEnvironment::Production;
+                    if let Ok((kc_user_id, generation, secret)) = keychain::load_session_key(env) {
+                        let root = hopnet_crypto::Root::from_keychain(generation, &secret);
+                        let kept = app_state
+                            .db_pool
+                            .get()
+                            .map_err(|_| db::DatabaseError::LockError)
+                            .and_then(|conn| db::roots::unlock_kept_root(&conn, kc_user_id, root));
+                        let session = match kept {
+                            Ok(Some(custody)) => auth::SessionEntry::new(
+                                custody,
+                                chrono::Utc::now() + chrono::Duration::hours(876000),
+                            )
+                            .ok(),
+                            Ok(None) => {
+                                tracing::info!(
+                                    "The passphrase was changed on another node; the owner has to sign in again"
+                                );
+                                let _ = keychain::remove_session_key(env);
+                                None
+                            }
+                            Err(e) => {
+                                tracing::warn!("Owner session from keychain failed: {e:?}");
+                                None
+                            }
+                        };
                         if let Some(session) = session {
                             app_state.open_session(kc_user_id, session).await;
                             tracing::info!("Loaded owner session from keychain (auto-login ready)");

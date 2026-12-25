@@ -95,6 +95,7 @@ pub fn get_device_by_id(
 pub struct DeviceListRecord {
     pub id: CustomUUID,
     pub encrypted_device_name: String,
+    pub root_generation: u32,
 }
 
 /// List devices for a user (for management UI)
@@ -105,7 +106,8 @@ pub fn get_devices_for_user(
 ) -> Result<Vec<DeviceListRecord>, DatabaseError> {
     let mut stmt = db_lock
         .prepare(
-            "SELECT id, encrypted_device_name FROM device_tokens WHERE user_id = ? ORDER BY id",
+            "SELECT id, encrypted_device_name, root_generation
+             FROM device_tokens WHERE user_id = ? ORDER BY id",
         )
         .map_err(|e| {
             tracing::error!("Failed to prepare device list query: {:?}", e);
@@ -117,6 +119,7 @@ pub fn get_devices_for_user(
             Ok(DeviceListRecord {
                 id: row.get(0)?,
                 encrypted_device_name: row.get(1)?,
+                root_generation: row.get(2)?,
             })
         })
         .map_err(|e| {

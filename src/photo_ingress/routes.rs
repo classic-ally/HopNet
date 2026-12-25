@@ -23,6 +23,7 @@ use super::flow::{self, Failure, ProvisioningDeps};
 use super::service;
 use super::{AgentRegistration, DisableRequest, DisableResponse, PhotoIngressStatus};
 use crate::db::CustomUUID;
+use crate::devices::routes::{KeptDevice, device_standing};
 use crate::fileprovider::keychain;
 use crate::{AppState, auth::auth_middleware};
 
@@ -52,16 +53,16 @@ impl ProvisioningDeps for LiveDeps {
     }
 
     fn device_row_present(&self, device_id: Option<&str>) -> bool {
-        let Some(id) = device_id.and_then(|s| CustomUUID::from_str(s).ok()) else {
-            return false;
-        };
-        let Ok(db_lock) = self.app_state.db_pool.get() else {
-            return false;
-        };
-        matches!(
-            crate::db::devices::get_device_by_id(&db_lock, &id),
-            Ok(Some(_))
-        )
+        // One from before a passphrase change is as good as gone: it cannot sign
+        // in, and enabling again replaces it.
+        device_id
+            .and_then(|s| CustomUUID::from_str(s).ok())
+            .is_some_and(|id| {
+                matches!(
+                    device_standing(&self.app_state, id),
+                    Ok(KeptDevice::Current)
+                )
+            })
     }
 
     // SMAppService calls are XPC-backed and may block — off the async

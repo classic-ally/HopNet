@@ -1,10 +1,12 @@
 <script lang="ts">
+    import { onMount } from 'svelte';
     import { currentUserStore, refreshCurrentUser } from '../../stores';
-    import { updateProfile } from '../../api/accounts';
+    import { updateProfile, fetchRekeyStatus, rekeyRemaining } from '../../api/accounts';
     import Button from '../../Button.svelte';
     import Card from '../../primitives/Card.svelte';
     import TextInput from '../../primitives/TextInput.svelte';
     import AvatarCropModal from './AvatarCropModal.svelte';
+    import ChangePassphraseModal from './ChangePassphraseModal.svelte';
 
     interface Props {
         /// Optional callback fired after a successful name save. Avatar
@@ -23,6 +25,9 @@
     let profileSuccess = $state('');
     let profileError = $state('');
     let isAvatarModalOpen = $state(false);
+    let isPassphraseModalOpen = $state(false);
+    /// Keys not yet moved to the newest passphrase; 0 most of the time.
+    let remaining = $state(0);
 
     // Sync form fields to current user when the store updates (login,
     // refresh after save, cross-device flag flip).
@@ -32,6 +37,32 @@
             editLastName = $currentUserStore.last_name || '';
         }
     });
+
+    const REKEY_POLL_MS = 10_000;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    let mounted = true;
+
+    async function pollRekey() {
+        clearTimeout(pollTimer);
+        try {
+            remaining = rekeyRemaining(await fetchRekeyStatus());
+        } catch (_) { /* signed out, or no node: nothing to show */ }
+        if (mounted && remaining > 0) pollTimer = setTimeout(pollRekey, REKEY_POLL_MS);
+    }
+
+    onMount(() => {
+        pollRekey();
+        return () => {
+            mounted = false;
+            clearTimeout(pollTimer);
+        };
+    });
+
+    function handlePassphraseChanged() {
+        profileError = '';
+        profileSuccess = 'Passphrase changed';
+        pollRekey();
+    }
 
     const avatarSrc = $derived(
         $currentUserStore?.avatar ? `data:image/jpeg;base64,${$currentUserStore.avatar}` : null
@@ -121,6 +152,11 @@
                     onClick={handleProfileSave}
                     disabled={profileSaving}
                 />
+                <Button
+                    icon="i-carbon-password"
+                    text="Change passphrase"
+                    onClick={() => isPassphraseModalOpen = true}
+                />
                 {#if profileSuccess}
                     <span class="text-sm text-green">{profileSuccess}</span>
                 {/if}
@@ -128,6 +164,11 @@
                     <span class="text-sm text-red">{profileError}</span>
                 {/if}
             </div>
+            {#if remaining > 0}
+                <p class="text-xs text-muted" role="status">
+                    Moving your files to the new passphrase: {remaining.toLocaleString()} left. Everything stays usable meanwhile.
+                </p>
+            {/if}
         </div>
     </div>
 </Card>
@@ -136,4 +177,10 @@
 <AvatarCropModal
     isOpen={isAvatarModalOpen}
     onClose={() => isAvatarModalOpen = false}
+/>
+
+<ChangePassphraseModal
+    isOpen={isPassphraseModalOpen}
+    onClose={() => isPassphraseModalOpen = false}
+    onChanged={handlePassphraseChanged}
 />

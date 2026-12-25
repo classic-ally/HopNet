@@ -82,6 +82,24 @@ impl PhotosHost {
         }
     }
 
+    /// Give a running sync worker new keys. The sidecar carries on from its
+    /// cursor; a user without one still has none.
+    pub async fn restart(
+        &self,
+        user_id: i32,
+        recipient: Arc<dyn hopnet_crypto::Custody>,
+        app_state: crate::AppState,
+    ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let Some(state) = self.states.write().await.remove(&user_id) else {
+            return Ok(());
+        };
+        stop_sidecar_state(state).await;
+        let state = open_sidecar_state(user_id, recipient, app_state)?;
+        self.states.write().await.insert(user_id, state);
+        Ok(())
+    }
+
     pub async fn get_db(&self, user_id: i32) -> Option<Arc<tokio::sync::Mutex<SidecarDb>>> {
         self.states.read().await.get(&user_id).map(|s| s.db.clone())
     }

@@ -239,10 +239,8 @@ pub async fn sign_in(
         message: "Internal error".into(),
         status_code: StatusCode::INTERNAL_SERVER_ERROR,
     })?;
-    // The keychain copy for auto-login (GUI mode, owner only, below).
     #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
-    let keychain_secret = session.custody.keychain_secret();
-
+    let custody = session.custody.clone();
     app_state.open_session(db_user.user_id, session).await;
 
     // Resume any stranded import owned by this node for this user.
@@ -251,42 +249,8 @@ pub async fn sign_in(
         db_user.user_id,
     ));
 
-    // Store in keychain for auto-login (GUI mode, owner only)
     #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
-    {
-        if let Ok(owner_id) = app_state.get_user_id() {
-            if db_user.user_id == owner_id {
-                let _ = crate::fileprovider::keychain::store_session_key(
-                    crate::fileprovider::keychain::KeychainEnvironment::Production,
-                    db_user.user_id,
-                    keychain_secret.as_slice(),
-                );
-
-                if let Err(e) = crate::devices::routes::ensure_fileprovider_device_token(
-                    &app_state,
-                    db_user.user_id,
-                )
-                .await
-                {
-                    tracing::warn!("Failed to ensure FileProvider device token: {:?}", e);
-                }
-
-                // Photo ingress is enablement-gated (the /photo-ingress/enable
-                // route is the sole minting entry): login only self-heals an
-                // EXISTING provision (revoked-token re-mint), never creates one.
-                if crate::fileprovider::keychain::load_photo_ingress_config().is_ok() {
-                    if let Err(e) = crate::devices::routes::ensure_photo_ingress_device_token(
-                        &app_state,
-                        db_user.user_id,
-                    )
-                    .await
-                    {
-                        tracing::warn!("Failed to ensure photo-ingress device token: {:?}", e);
-                    }
-                }
-            }
-        }
-    }
+    keep_owner_signed_in(&app_state, db_user.user_id, &custody).await;
 
     // Encode JWT with matching duration
     let token = encode_jwt_with_duration(
@@ -298,6 +262,44 @@ pub async fn sign_in(
     )?;
 
     Ok(Json(SignInResponse { token }))
+}
+
+/// Keep what lets the Mac app sign its owner in without a passphrase: the
+/// newest root in the keychain, and device tokens made under it for the
+/// FileProvider extension and photo ingress. Does nothing for anyone else.
+#[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
+pub(crate) async fn keep_owner_signed_in(
+    app_state: &AppState,
+    user_id: i32,
+    custody: &UserCustody,
+) {
+    if app_state.get_user_id().ok() != Some(user_id) {
+        return;
+    }
+    if let Err(e) = crate::fileprovider::keychain::store_session_key(
+        crate::fileprovider::keychain::KeychainEnvironment::Production,
+        user_id,
+        custody.generation(),
+        &custody.keychain_secret(),
+    ) {
+        tracing::warn!("Failed to keep the owner's session key: {e:?}");
+    }
+
+    if let Err(e) =
+        crate::devices::routes::ensure_fileprovider_device_token(app_state, user_id).await
+    {
+        tracing::warn!("Failed to ensure FileProvider device token: {:?}", e);
+    }
+
+    // Photo ingress is enablement-gated (the /photo-ingress/enable route is
+    // the sole minting entry): this only replaces an EXISTING provision whose
+    // token no longer signs in, never creates one.
+    if crate::fileprovider::keychain::load_photo_ingress_config().is_ok()
+        && let Err(e) =
+            crate::devices::routes::ensure_photo_ingress_device_token(app_state, user_id).await
+    {
+        tracing::warn!("Failed to ensure photo-ingress device token: {:?}", e);
+    }
 }
 
 pub fn encode_jwt_with_duration(

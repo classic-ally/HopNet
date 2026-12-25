@@ -1,15 +1,22 @@
-//! `grant_rewrap`: move grants from a key to a newer one of the same holder.
+//! The transactions that change keys: `create_root_generation` starts a new
+//! generation of a user's root, `grant_rewrap` moves grants from a key to a
+//! newer one of the same holder, and `retire_root_generation` ends a
+//! generation nothing is sealed to any more.
 
-use hopnet_crypto::{Grant, KeyId};
+use hopnet_crypto::{Grant, KeyId, PublicKeyBundle, RootRecord, Suite};
 use hopnet_projection::{rekey, user_keys};
 use hopnet_storage::groups;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::db::DatabaseError;
+use crate::db::{DatabaseError, roots};
 use crate::handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 
-pub const TX_FUNCTIONS: &[&str] = &["grant_rewrap"];
+pub const TX_FUNCTIONS: &[&str] = &[
+    "create_root_generation",
+    "grant_rewrap",
+    "retire_root_generation",
+];
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GrantRewrapPayload {
@@ -112,6 +119,144 @@ inventory::submit! {
     &GrantRewrapHandler as &dyn TransactionHandler
 }
 
+/// `create_root_generation`: a passphrase change. Everything secret in it is
+/// sealed under the new root, or under the new passphrase.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CreateRootGenerationPayload {
+    pub generation: u32,
+    pub passphrase_wrap: Vec<u8>,
+    pub carried: Vec<u8>,
+    pub previous_root: Vec<u8>,
+    pub sig_key: PublicKeyBundle,
+    pub kem_key: PublicKeyBundle,
+}
+
+/// Longest sealed value a generation stores; today's are 77 to 140 bytes.
+const MAX_SEALED: usize = 1024;
+
+pub struct CreateRootGenerationHandler;
+
+impl TransactionHandler for CreateRootGenerationHandler {
+    fn name(&self) -> &'static str {
+        "create_root_generation"
+    }
+
+    fn process(
+        &self,
+        tx: &TxMeta<'_>,
+        _execute: bool,
+        ctx: &HandlerCtx<'_>,
+        db_tx: &rusqlite::Transaction<'_>,
+    ) -> HandlerResult {
+        let (payload, _) = bincode::serde::decode_from_slice::<CreateRootGenerationPayload, _>(
+            tx.payload,
+            bincode::config::standard(),
+        )
+        .map_err(|_| DatabaseError::InvalidPayload)?;
+        let user_id = tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
+
+        // Of two rotations at once, the second was minted from a root that is
+        // no longer the newest.
+        let newest = roots::newest_generation(db_tx, user_id)?;
+        if newest.checked_add(1) != Some(payload.generation) {
+            return Err(DatabaseError::ConflictError);
+        }
+        let sealed = [
+            &payload.passphrase_wrap,
+            &payload.carried,
+            &payload.previous_root,
+        ];
+        if sealed.iter().any(|s| s.is_empty() || s.len() > MAX_SEALED)
+            || payload.sig_key.suite() != Suite::Ed25519V1
+            || payload.kem_key.suite() != Suite::X25519V1
+        {
+            return Err(DatabaseError::InvalidPayload);
+        }
+        for key in [&payload.sig_key, &payload.kem_key] {
+            if user_keys::is_taken(db_tx, &key.key_id())? {
+                return Err(DatabaseError::ConflictError);
+            }
+        }
+
+        roots::insert_generation(
+            db_tx,
+            user_id,
+            &payload.passphrase_wrap,
+            &RootRecord {
+                generation: payload.generation,
+                carried: payload.carried,
+                previous_root: Some(payload.previous_root),
+            },
+            &payload.sig_key,
+            &payload.kem_key,
+            ctx.height,
+        )
+    }
+}
+
+inventory::submit! {
+    &CreateRootGenerationHandler as &dyn TransactionHandler
+}
+
+/// `retire_root_generation`: nothing is sealed to a superseded generation any
+/// more, so its keys end.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RetireRootGenerationPayload {
+    pub generation: u32,
+}
+
+/// The user's oldest live generation, if it is superseded and no grant
+/// anywhere is sealed to it. Oldest first: a root is reached through the one
+/// after it.
+pub fn retirable_generation(conn: &Connection, user_id: i32) -> Result<Option<u32>, DatabaseError> {
+    let keys = user_keys::kem_keys(conn, user_id)?;
+    let Some((_newest, older)) = keys.split_first() else {
+        return Ok(None);
+    };
+    let Some(oldest) = older.iter().rev().find(|key| key.live) else {
+        return Ok(None);
+    };
+    let id = oldest.public_key.key_id();
+    for holder in rekey::holders() {
+        if holder.count(conn, &id)? > 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(oldest.generation))
+}
+
+pub struct RetireRootGenerationHandler;
+
+impl TransactionHandler for RetireRootGenerationHandler {
+    fn name(&self) -> &'static str {
+        "retire_root_generation"
+    }
+
+    fn process(
+        &self,
+        tx: &TxMeta<'_>,
+        _execute: bool,
+        ctx: &HandlerCtx<'_>,
+        db_tx: &rusqlite::Transaction<'_>,
+    ) -> HandlerResult {
+        let (payload, _) = bincode::serde::decode_from_slice::<RetireRootGenerationPayload, _>(
+            tx.payload,
+            bincode::config::standard(),
+        )
+        .map_err(|_| DatabaseError::InvalidPayload)?;
+        let user_id = tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
+        // Counted again here: a grant may have arrived since the worker looked.
+        if retirable_generation(db_tx, user_id)? != Some(payload.generation) {
+            return Err(DatabaseError::ValidationError);
+        }
+        roots::retire_generation(db_tx, user_id, payload.generation, ctx.height)
+    }
+}
+
+inventory::submit! {
+    &RetireRootGenerationHandler as &dyn TransactionHandler
+}
+
 #[cfg(test)]
 mod golden {
     use super::*;
@@ -143,5 +288,40 @@ mod golden {
         ];
         let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap();
         assert_eq!(hex::encode(bytes), expected.concat());
+    }
+
+    // Impact: as above.
+    // Should: encode the generation, its three sealed values, then the
+    // signing and the KEM key with their suites; and a retirement as the
+    // generation alone.
+    #[test]
+    fn root_generation_payloads_golden_bytes() {
+        let payload = CreateRootGenerationPayload {
+            generation: 1,
+            passphrase_wrap: vec![0x11; 3],
+            carried: vec![0x22; 2],
+            previous_root: vec![0x33; 1],
+            sig_key: PublicKeyBundle::ed25519_v1([0x44; 32]),
+            kem_key: PublicKeyBundle::x25519_v1([0x55; 32]),
+        };
+        let expected = [
+            "01".to_string(),
+            "03111111".to_string(),
+            "022222".to_string(),
+            "0133".to_string(),
+            format!("220001{}", "44".repeat(32)),
+            format!("220000{}", "55".repeat(32)),
+        ];
+        let encode = |bytes: Result<Vec<u8>, _>| hex::encode(bytes.unwrap());
+        let config = bincode::config::standard();
+        assert_eq!(
+            encode(bincode::serde::encode_to_vec(&payload, config)),
+            expected.concat()
+        );
+        let retired = RetireRootGenerationPayload { generation: 3 };
+        assert_eq!(
+            encode(bincode::serde::encode_to_vec(&retired, config)),
+            "03"
+        );
     }
 }

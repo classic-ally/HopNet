@@ -4,24 +4,27 @@
 //! Only a session holds the keys, so the worker lives as long as the user has
 //! one: it is started with the session, takes its keys from the session store
 //! on every pass, and ends when the session is gone. Each pass derives its
-//! work from the database and nothing is remembered between passes, so a
+//! work from the database, and only how long a generation has been empty is
+//! remembered between passes, so a
 //! crash, a rejected transaction, or the same user signed in on another node
 //! costs a repeated batch at most.
 //!
 //! Lanes:
 //! - **Grants** to a key that has a newer generation move to the newest, in
 //!   every [`hopnet_projection::rekey::GrantHolder`].
+//! - **Retirement** of a generation nothing is sealed to any more.
 //! - **Photo library access** follows membership ([`crate::photos::converge`]).
 
 pub mod handlers;
 pub mod holders;
+pub mod passphrase;
 pub mod routes;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hopnet_crypto::{Custody, KeyId, KeyRing, PublicKeyBundle, UserCustody};
 use hopnet_photos_core::dispatch::PhotoDispatch;
@@ -41,11 +44,15 @@ const BATCH: u32 = 500;
 /// Batches before a pass gives the other lanes a turn.
 const MAX_BATCHES: usize = 200;
 const TICK: Duration = Duration::from_secs(30);
+/// How long an older generation stays empty before it retires: work sealed to it
+/// just before the change may still be on its way.
+const RETIRE_AFTER: Duration = Duration::from_secs(60);
 
 /// The running workers, by user, each with its wake-up.
 #[derive(Default)]
 pub struct RekeyHost {
     workers: Mutex<HashMap<i32, Arc<Notify>>>,
+    pending: passphrase::PendingRotations,
 }
 
 impl RekeyHost {
@@ -95,8 +102,9 @@ impl RekeyHost {
 }
 
 async fn worker(app_state: AppState, user_id: i32, wake: Arc<Notify>) {
+    let mut empty = None;
     while let Some(custody) = app_state.rekey.custody_or_leave(&app_state, user_id).await {
-        let more = match pass(&app_state, user_id, custody).await {
+        let more = match pass(&app_state, user_id, custody, &mut empty).await {
             Ok(more) => more,
             Err(e) => {
                 // The state moved under the pass, or the mesh is not taking
@@ -117,6 +125,7 @@ async fn pass(
     app_state: &AppState,
     user_id: i32,
     custody: Arc<UserCustody>,
+    empty: &mut Option<(u32, Instant)>,
 ) -> Result<bool, String> {
     let ring = Arc::new(KeyRing::new(custody));
     let moves = {
@@ -132,7 +141,47 @@ async fn pass(
     };
     let more = move_grants(app_state, user_id, &ring, moves).await?;
     crate::photos::converge::converge(user_id, &*ring, app_state).await;
+    if !more {
+        retire(app_state, user_id, empty).await?;
+    }
     Ok(more)
+}
+
+/// Retire the oldest generation once it has been `empty` for long enough. One
+/// per call; the next pass looks at the one after it.
+async fn retire(
+    app_state: &AppState,
+    user_id: i32,
+    empty: &mut Option<(u32, Instant)>,
+) -> Result<(), String> {
+    let found = blocking(app_state, move |conn| {
+        handlers::retirable_generation(conn, user_id)
+    })
+    .await?;
+    let Some(generation) = found else {
+        *empty = None;
+        return Ok(());
+    };
+    let since = match *empty {
+        Some((seen, since)) if seen == generation => since,
+        _ => {
+            *empty = Some((generation, Instant::now()));
+            return Ok(());
+        }
+    };
+    if since.elapsed() < RETIRE_AFTER {
+        return Ok(());
+    }
+    let payload = handlers::RetireRootGenerationPayload { generation };
+    let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
+        .map_err(|e| format!("encode: {e}"))?;
+    Submitter::new(Arc::new(app_state.clone()), user_id)
+        .submit_transaction("retire_root_generation", bytes)
+        .await
+        .map_err(|e| format!("retiring generation {generation} refused: {e}"))?;
+    tracing::info!(%user_id, generation, "root generation retired");
+    *empty = None;
+    Ok(())
 }
 
 /// A key to empty, and the newer one its grants go to.

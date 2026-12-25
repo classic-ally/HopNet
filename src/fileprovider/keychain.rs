@@ -10,6 +10,8 @@ use security_framework::os::macos::passwords::find_generic_password;
 use std::error::Error;
 use std::fmt;
 use tracing::{error, info, warn};
+#[cfg(any(target_os = "macos", test))]
+use zeroize::Zeroizing;
 
 /// Keychain service names
 const HOPNET_SERVICE: &str = "com.hopnet.desktop.fileprovider";
@@ -300,30 +302,59 @@ fn remove_keychain_item_with_service(service: &str, account: &str) -> Result<(),
     Ok(())
 }
 
-/// Store the node owner's session key in keychain for auto-login on restart
+/// The kept root as one keychain item, so that it and its generation can never
+/// disagree: `root (32) ‖ generation (u32 LE)`. Items from before generations
+/// hold the root alone, of generation 0.
+#[cfg(any(target_os = "macos", test))]
+fn encode_kept_root(generation: u32, secret: &[u8; 32]) -> Zeroizing<Vec<u8>> {
+    let mut item = Zeroizing::new(Vec::with_capacity(36));
+    item.extend_from_slice(secret);
+    item.extend_from_slice(&generation.to_le_bytes());
+    item
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_kept_root(item: &[u8]) -> Option<(u32, Zeroizing<[u8; 32]>)> {
+    let (secret, generation) = item.split_first_chunk::<32>()?;
+    let generation = match generation {
+        [] => 0,
+        bytes => u32::from_le_bytes(bytes.try_into().ok()?),
+    };
+    Some((generation, Zeroizing::new(*secret)))
+}
+
+/// Keep the node owner's root for auto-login on restart
 #[cfg(target_os = "macos")]
 pub fn store_session_key(
     env: KeychainEnvironment,
     user_id: i32,
-    privkey_bytes: &[u8],
+    generation: u32,
+    secret: &[u8; 32],
 ) -> Result<(), KeychainError> {
     let service = env.session_service_name();
-    store_keychain_item_with_service(service, SESSION_PRIVKEY_ACCOUNT, privkey_bytes)?;
+    let item = encode_kept_root(generation, secret);
+    store_keychain_item_with_service(service, SESSION_PRIVKEY_ACCOUNT, &item)?;
     store_keychain_item_with_service(service, SESSION_USERID_ACCOUNT, &user_id.to_le_bytes())?;
     Ok(())
 }
 
-/// Load the node owner's session key from keychain for auto-login
+/// Load the node owner's root from keychain for auto-login: whose it is, its
+/// generation, and the root
 #[cfg(target_os = "macos")]
-pub fn load_session_key(env: KeychainEnvironment) -> Result<(i32, Vec<u8>), KeychainError> {
+pub fn load_session_key(
+    env: KeychainEnvironment,
+) -> Result<(i32, u32, Zeroizing<[u8; 32]>), KeychainError> {
     let service = env.session_service_name();
-    let privkey_bytes = load_keychain_item_bytes_with_service(service, SESSION_PRIVKEY_ACCOUNT)?;
+    let item = Zeroizing::new(load_keychain_item_bytes_with_service(
+        service,
+        SESSION_PRIVKEY_ACCOUNT,
+    )?);
     let userid_bytes = load_keychain_item_bytes_with_service(service, SESSION_USERID_ACCOUNT)?;
-    if userid_bytes.len() != 4 {
-        return Err(KeychainError::InvalidData);
-    }
-    let user_id = i32::from_le_bytes(userid_bytes.try_into().unwrap());
-    Ok((user_id, privkey_bytes))
+    let user_id = <[u8; 4]>::try_from(userid_bytes)
+        .map(i32::from_le_bytes)
+        .map_err(|_| KeychainError::InvalidData)?;
+    let (generation, secret) = decode_kept_root(&item).ok_or(KeychainError::InvalidData)?;
+    Ok((user_id, generation, secret))
 }
 
 /// Remove the node owner's session key from keychain (logout)
@@ -333,4 +364,24 @@ pub fn remove_session_key(env: KeychainEnvironment) -> Result<(), KeychainError>
     let _ = remove_keychain_item_with_service(service, SESSION_PRIVKEY_ACCOUNT);
     let _ = remove_keychain_item_with_service(service, SESSION_USERID_ACCOUNT);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Impact: a root taken for one of another generation opens nothing, and the
+    // app would ask its owner to sign in at every start.
+    // Should: give back the generation with the root, and read an item from
+    // before generations as generation 0.
+    // Should not: read an item of any other shape.
+    #[test]
+    fn a_kept_root_keeps_its_generation() {
+        let item = encode_kept_root(3, &[7; 32]);
+        let decoded = |item: &[u8]| decode_kept_root(item).map(|(g, s)| (g, *s));
+        assert_eq!(decoded(&item), Some((3, [7; 32])));
+        assert_eq!(decoded(&[7; 32]), Some((0, [7; 32])));
+        assert_eq!(decoded(&item[..35]), None);
+        assert_eq!(decoded(&[7; 31]), None);
+    }
 }

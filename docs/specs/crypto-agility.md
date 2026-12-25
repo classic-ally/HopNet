@@ -874,7 +874,9 @@ three consecutive releases.
   - group keys in storage, the mesh key moved in as generation 0 [x]
   - `grant_rewrap` and its worker, over every stored grant; photos' tables
     keyed by `KeyId` [x]
-  - rotating a passphrase, retirement, devices [ ]
+  - rotating a passphrase (`POST /api/rekey/passphrase`, then `/confirm`),
+    `create_root_generation`, `retire_root_generation`; the Mac app replaces
+    its own device tokens, other devices are marked for pairing again [x]
   - library group recipient and removal rotation [ ]
   - compromise rotation: blob lane, path rewrite [ ]
 - **Phase 4: bridge (release N)**

@@ -9,15 +9,25 @@ use super::routes::status;
 use super::*;
 use crate::consensus::tests::{create_test_app_state, insert_test_user};
 use crate::db::roots;
-use crate::db::roots::tests::{IDENTITY, insert_user, rotate, rotated_custody};
+use crate::db::roots::tests::{IDENTITY, ROTATED, insert_user, rotate, rotated_custody};
 use crate::handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 
 const SENDER: i32 = 99;
 
 fn submit(conn: &mut Connection, user_id: i32, payload: &GrantRewrapPayload) -> HandlerResult {
+    process(conn, user_id, &handlers::GrantRewrapHandler, payload)
+}
+
+/// Decide a transaction of `user_id`'s with `payload`.
+fn process(
+    conn: &mut Connection,
+    user_id: i32,
+    handler: &dyn TransactionHandler,
+    payload: &impl serde::Serialize,
+) -> HandlerResult {
     let payload = bincode::serde::encode_to_vec(payload, bincode::config::standard()).unwrap();
     let meta = TxMeta {
-        function: "grant_rewrap",
+        function: handler.name(),
         payload: &payload,
         submitter_node: 1,
         user_id: Some(user_id),
@@ -30,7 +40,7 @@ fn submit(conn: &mut Connection, user_id: i32, payload: &GrantRewrapPayload) -> 
         work: &NullScheduler,
     };
     let tx = conn.transaction().unwrap();
-    handlers::GrantRewrapHandler.process(&meta, true, &ctx, &tx)?;
+    handler.process(&meta, true, &ctx, &tx)?;
     tx.commit().unwrap();
     Ok(())
 }
@@ -477,4 +487,129 @@ fn a_worker_lives_as_long_as_the_session() {
         roots::newest_generation(&state.db_pool.get().unwrap(), user).unwrap(),
         0
     );
+}
+
+// Impact: two nodes may change one user's passphrase at once, and a root minted
+// from one that is no longer the newest would cut off everything after it.
+// Should: start the next generation, once.
+// Should not: skip one, take a key someone already has, or accept keys of the
+// wrong kind.
+#[test]
+fn a_rotation_starts_exactly_the_next_generation() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    let mut create = |payload: &handlers::CreateRootGenerationPayload| {
+        process(
+            &mut conn,
+            user,
+            &handlers::CreateRootGenerationHandler,
+            payload,
+        )
+    };
+    let good = passphrase::payload(&ROTATED).unwrap();
+    let with = |change: fn(&mut handlers::CreateRootGenerationPayload)| {
+        let mut payload = good.clone();
+        change(&mut payload);
+        payload
+    };
+    let conflict = Err(DatabaseError::ConflictError);
+    let invalid = Err(DatabaseError::InvalidPayload);
+
+    assert_eq!(create(&with(|p| p.generation = 2)), conflict);
+    assert_eq!(create(&with(|p| p.passphrase_wrap.clear())), invalid);
+    assert_eq!(create(&with(|p| p.kem_key = p.sig_key.clone())), invalid);
+    let taken = with(|p| p.kem_key = UserCustody::from_keychain(&IDENTITY).kem_key());
+    assert_eq!(create(&taken), conflict);
+    assert_eq!(create(&good), Ok(()));
+    assert_eq!(create(&good), conflict);
+    assert_eq!(create(&with(|p| p.generation = 2)), conflict);
+    assert_eq!(roots::newest_generation(&conn, user).unwrap(), 1);
+}
+
+// Impact: retiring a key that something is still sealed to loses that thing
+// for good.
+// Should: retire a generation once every grant has moved off it, and leave the
+// user's data open to the newest key.
+// Should not: retire one that is still sealed to, one behind it, or the newest;
+// or leave its keys usable or its root within reach afterwards.
+#[test]
+fn a_generation_retires_once_nothing_is_sealed_to_it() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let identity = UserCustody::from_keychain(&IDENTITY);
+    let old = identity.kem_key();
+    let user = insert_user(&mut conn, &identity);
+    let key = SymKey::generate();
+    let blob = add_blob(&mut conn, &key, &old);
+    let retire = |conn: &mut Connection, generation: u32| {
+        let payload = handlers::RetireRootGenerationPayload { generation };
+        process(conn, user, &handlers::RetireRootGenerationHandler, &payload)
+    };
+    let refused = Err(DatabaseError::ValidationError);
+    assert_eq!(retire(&mut conn, 0), refused);
+
+    rotate(&mut conn, user);
+    assert_eq!(handlers::retirable_generation(&conn, user).unwrap(), None);
+    assert_eq!(retire(&mut conn, 0), refused);
+    assert_eq!(retire(&mut conn, 1), refused);
+
+    run_worker(&mut conn, user, rotated_custody());
+    assert_eq!(
+        handlers::retirable_generation(&conn, user).unwrap(),
+        Some(0)
+    );
+    assert_eq!(retire(&mut conn, 1), refused);
+    assert_eq!(retire(&mut conn, 0), Ok(()));
+    assert_eq!(retire(&mut conn, 0), refused);
+
+    let new = rotated_custody().kem_key();
+    assert_eq!(user_keys::kem_key_ids(&conn, user).unwrap(), [new.key_id()]);
+    let root = hopnet_crypto::Root::from_keychain(1, &rotated_custody().keychain_secret());
+    let custody = UserCustody::unlock(root, &roots::records(&conn, user).unwrap()).unwrap();
+    assert_eq!(custody.key_ids(), [new.key_id()]);
+    let grant = blob_grant(&conn, &blob, &new).unwrap();
+    let opened = custody.open(&grant, &WrapDomain::BLOB, blob.as_bytes());
+    assert_eq!(opened.unwrap().expose_bytes(), key.expose_bytes());
+}
+
+// Should: retire the oldest generation first, whatever is empty before it.
+#[test]
+fn generations_retire_in_order() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let identity = UserCustody::from_keychain(&IDENTITY);
+    let user = insert_user(&mut conn, &identity);
+    let blob = add_blob(&mut conn, &SymKey::generate(), &identity.kem_key());
+    rotate(&mut conn, user);
+    let third = UserCustody::from_keychain(&[3; 32]);
+    let tx = conn.transaction().unwrap();
+    let record = hopnet_crypto::RootRecord {
+        generation: 2,
+        carried: vec![1],
+        previous_root: Some(vec![1]),
+    };
+    roots::insert_generation(
+        &tx,
+        user,
+        &[1],
+        &record,
+        &third.sig_key(),
+        &third.kem_key(),
+        9,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let next = |conn: &Connection| handlers::retirable_generation(conn, user).unwrap();
+    assert_eq!(next(&conn), None);
+    conn.execute("DELETE FROM blob_access WHERE blob_id = ?1", [&blob])
+        .unwrap();
+    for generation in [0, 1] {
+        assert_eq!(next(&conn), Some(generation));
+        let payload = handlers::RetireRootGenerationPayload { generation };
+        let handler = &handlers::RetireRootGenerationHandler;
+        process(&mut conn, user, handler, &payload).unwrap();
+    }
+    assert_eq!(next(&conn), None);
 }

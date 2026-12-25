@@ -44,6 +44,30 @@ pub fn insert_generation(
     Ok(())
 }
 
+/// End one generation's keys: nothing new may be sealed to them, or signed
+/// by them, from `height` on.
+pub fn revoke_generation(
+    conn: &Connection,
+    user_id: i32,
+    generation: u32,
+    height: u64,
+) -> Result<(), DatabaseError> {
+    conn.execute(
+        "UPDATE user_keys SET revoked_height = ?3
+         WHERE user_id = ?1 AND generation = ?2 AND revoked_height IS NULL",
+        params![
+            user_id,
+            generation,
+            hopnet_common::height::height_to_db(height)
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        tracing::error!("revoke keys of user {user_id} failed: {e}");
+        DatabaseError::classified(&e, DatabaseError::ProcessingError)
+    })
+}
+
 /// The key to seal new grants to `user_id` with. None = unknown user.
 pub fn kem_key(conn: &Connection, user_id: i32) -> Result<Option<PublicKeyBundle>, DatabaseError> {
     conn.prepare_cached(
@@ -112,6 +136,16 @@ pub fn kem_key_owner(conn: &Connection, key: &KeyId) -> Result<Option<(i32, u32)
         tracing::error!("owner of {key:?} failed: {e}");
         DatabaseError::classified(&e, DatabaseError::RecallError)
     })
+}
+
+/// Whether any user has or had a key with this id: a new one must be new.
+pub fn is_taken(conn: &Connection, key: &KeyId) -> Result<bool, DatabaseError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM user_keys WHERE key_id = ?1)")
+        .and_then(|mut stmt| stmt.query_row([key], |r| r.get(0)))
+        .map_err(|e| {
+            tracing::error!("lookup of {key:?} failed: {e}");
+            DatabaseError::classified(&e, DatabaseError::RecallError)
+        })
 }
 
 /// SQL: the ids of every key a grant `user` (an expression, usually a

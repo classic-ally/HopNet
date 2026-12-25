@@ -1,4 +1,4 @@
-import { API_BASE_URL, authenticatedFetch } from '../stores';
+import { API_BASE_URL, authenticatedFetch, replaceSession } from '../stores';
 import type { UserInfo } from './shares';
 import type { SelfUserInfo, OnboardingFlag } from '../types';
 
@@ -55,4 +55,53 @@ export async function createAccount(username: string): Promise<{ passphrase: str
         throw new Error(errorText || `Failed to create account: ${response.status}`);
     }
     return response.json();
+}
+
+async function postPassphrase(path: string, passphrase: string): Promise<Response> {
+    const response = await authenticatedFetch(`${API_BASE_URL}/rekey/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase }),
+    });
+    if (!response.ok) {
+        const reason = await response.text();
+        throw new Error(reason || `Failed to change passphrase: ${response.status}`);
+    }
+    return response;
+}
+
+/// First half of a passphrase change: prove the current one, get the new one.
+/// Nothing has changed until it is confirmed.
+export async function startPassphraseChange(current: string): Promise<string> {
+    const response = await postPassphrase('passphrase', current);
+    return (await response.json()).passphrase;
+}
+
+/// Second half. Every other session ends, and this one goes on with a new token.
+export async function confirmPassphraseChange(passphrase: string): Promise<void> {
+    await replaceSession(async () => {
+        const response = await postPassphrase('passphrase/confirm', passphrase);
+        return (await response.json()).token;
+    });
+}
+
+export interface RekeyStatus {
+    generation: number;
+    older: { generation: number; remaining: Record<string, number> }[];
+}
+
+export async function fetchRekeyStatus(): Promise<RekeyStatus> {
+    const response = await authenticatedFetch(`${API_BASE_URL}/rekey/status`);
+    if (!response.ok) throw new Error(`Failed to fetch re-key status: ${response.status}`);
+    return response.json();
+}
+
+/// How many keys are still waiting to move to the newest passphrase. Names of
+/// shares from older versions are left out: they wait for the share to be
+/// answered, not for the re-keying.
+export function rekeyRemaining(status: RekeyStatus): number {
+    return status.older
+        .flatMap((older) => Object.entries(older.remaining))
+        .filter(([holder]) => holder !== 'drive_share_name')
+        .reduce((sum, [, count]) => sum + count, 0);
 }

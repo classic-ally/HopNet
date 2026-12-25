@@ -88,6 +88,20 @@ export async function clearAuth() {
   tokenStore.set(null);
 }
 
+// While a passphrase change replaces the token, requests still carrying the old
+// one are refused. That is not the end of the session.
+let replacingSession = false;
+
+/// Run `change`, and continue the session with the token it returns.
+export async function replaceSession(change: () => Promise<string>): Promise<void> {
+  replacingSession = true;
+  try {
+    tokenStore.set(await change());
+  } finally {
+    replacingSession = false;
+  }
+}
+
 // Authenticated fetch wrapper that handles 401 responses
 export async function authenticatedFetch(url: string, options: RequestInit = {}) {
   const token = localStorage.getItem('jwt');
@@ -105,9 +119,10 @@ export async function authenticatedFetch(url: string, options: RequestInit = {})
     headers,
   });
 
-  // If we get a 401, the JWT is invalid - clear it and force re-login
+  // If we get a 401, the JWT is invalid - clear it and force re-login, unless
+  // it has been replaced meanwhile
   if (response.status === 401) {
-    clearAuth();
+    if (!replacingSession && localStorage.getItem('jwt') === token) clearAuth();
     throw new Error('Authentication failed - please log in again');
   }
 

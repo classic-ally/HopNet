@@ -88,6 +88,44 @@ pub fn insert_generation(
     user_keys::insert_generation(tx, user_id, record.generation, sig, kem)
 }
 
+/// Retire a superseded generation: its keys end, and the newer root stops
+/// opening it. Its caller has checked that nothing is sealed to it.
+pub fn retire_generation(
+    tx: &rusqlite::Transaction,
+    user_id: i32,
+    generation: u32,
+    height: u64,
+) -> Result<(), DatabaseError> {
+    user_keys::revoke_generation(tx, user_id, generation, height)?;
+    tx.execute(
+        "UPDATE user_roots SET previous_root = NULL WHERE user_id = ?1 AND generation = ?2",
+        params![user_id, generation + 1],
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        tracing::error!("retiring root {generation} of user {user_id} failed: {e}");
+        DatabaseError::classified(&e, DatabaseError::ProcessingError)
+    })
+}
+
+/// The custody of a root this machine kept (the macOS keychain). None = the
+/// passphrase changed since, and the root opens nothing newer.
+pub fn unlock_kept_root(
+    conn: &Connection,
+    user_id: i32,
+    root: Root,
+) -> Result<Option<UserCustody>, DatabaseError> {
+    if root.generation() != newest_generation(conn, user_id)? {
+        return Ok(None);
+    }
+    UserCustody::unlock(root, &records(conn, user_id)?)
+        .map(Some)
+        .map_err(|e| {
+            tracing::error!("kept root of user {user_id} does not unlock: {e}");
+            DatabaseError::RecallError
+        })
+}
+
 /// Everything a passphrase unlocks a user from.
 pub struct PassphraseUnlock {
     /// Generation 0's wrap: `users.encrypted_privkey` and `users.key_salt`.
@@ -142,7 +180,7 @@ pub(crate) mod tests {
     pub(crate) const IDENTITY: [u8; 32] = [7; 32];
 
     /// One rotation, shared: minting it costs a full Argon2 pass.
-    static ROTATED: LazyLock<NewGeneration> = LazyLock::new(|| {
+    pub(crate) static ROTATED: LazyLock<NewGeneration> = LazyLock::new(|| {
         UserCustody::from_keychain(&IDENTITY)
             .rotate("new words")
             .unwrap()
@@ -255,5 +293,28 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(accepted(&conn), [false, true]);
+    }
+
+    // Impact: the Mac app signs its owner in from the root it kept; with an
+    // outdated one it would run on keys that open nothing new.
+    // Should: unlock from the newest root, with the older keys.
+    // Should not: unlock from one the passphrase change replaced.
+    #[test]
+    fn a_kept_root_unlocks_until_the_passphrase_changes() {
+        let state = create_test_app_state();
+        let mut conn = state.db_pool.get().unwrap();
+        let id = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+        let old = || Root::from_keychain(0, &IDENTITY);
+        let unlocked = |conn: &Connection, root| {
+            unlock_kept_root(conn, id, root)
+                .unwrap()
+                .map(|custody| custody.key_ids().len())
+        };
+        assert_eq!(unlocked(&conn, old()), Some(1));
+
+        rotate(&mut conn, id);
+        assert_eq!(unlocked(&conn, old()), None);
+        let new = Root::from_keychain(1, &ROTATED.custody.keychain_secret());
+        assert_eq!(unlocked(&conn, new), Some(2));
     }
 }

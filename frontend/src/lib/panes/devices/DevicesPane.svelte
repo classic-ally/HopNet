@@ -145,6 +145,14 @@
 
 {#snippet nameCell(row: DeviceInfo)}
     <span class="text-primary">{row.device_name}</span>
+    {#if row.needs_repairing}
+        <span
+            class="ml-2 text-xs text-yellow"
+            title="Your passphrase changed since this device was paired. Revoke it and add it again."
+        >
+            Pair again
+        </span>
+    {/if}
 {/snippet}
 
 {#snippet createdCell(row: DeviceInfo)}

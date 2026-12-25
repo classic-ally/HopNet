@@ -3,7 +3,7 @@ use super::types::{
     RegisterDeviceResponse, RevokeDevicePayload,
 };
 use crate::consensus::dispatch::create_signed_user_transaction;
-use crate::db::{Blake3Hash, CustomUUID, devices::get_devices_for_user};
+use crate::db::{Blake3Hash, CustomUUID, devices::get_devices_for_user, roots::newest_generation};
 use crate::storage_host::functions::{decrypt_part, encrypt_part};
 use crate::{AppState, auth, auth::auth_middleware};
 use axum::{
@@ -76,25 +76,7 @@ pub async fn register_device_internal(
         root_generation: session.custody.generation(),
     };
 
-    let encoded_payload = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Create signed transaction with user authentication
-    let transaction = create_signed_user_transaction(
-        app_state,
-        "register_device".to_string(),
-        encoded_payload,
-        user_id,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Submit to consensus
-    app_state
-        .consensus_queue
-        .submit(transaction)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    submit_as_user(app_state, user_id, "register_device", &payload).await?;
 
     // Build full API key: {device_id}.{secret}
     let api_key = format!("{}.{}", device_id, secret_hex);
@@ -114,77 +96,155 @@ async fn post_register_device(
     Ok(Json(RegisterDeviceResponse { device_id, api_key }))
 }
 
+/// What became of a device token this machine keeps for itself.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeptDevice {
+    /// It still signs in.
+    Current,
+    /// The passphrase changed since it was made: replace it.
+    Outdated(CustomUUID),
+    /// Revoked, or never there.
+    Gone,
+}
+
+/// Whether the device behind a kept `{device_id}.{secret}` token still signs in.
+pub fn kept_device(app_state: &AppState, api_key: &str) -> Result<KeptDevice, StatusCode> {
+    let device_id = api_key
+        .split_once('.')
+        .and_then(|(id, _secret)| CustomUUID::from_str(id).ok());
+    match device_id {
+        Some(device_id) => device_standing(app_state, device_id),
+        None => Ok(KeptDevice::Gone),
+    }
+}
+
+/// Whether the tokens of `device_id` still sign in.
+pub fn device_standing(
+    app_state: &AppState,
+    device_id: CustomUUID,
+) -> Result<KeptDevice, StatusCode> {
+    let internal = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let conn = app_state
+        .db_pool
+        .get()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(device) = crate::db::devices::get_device_by_id(&conn, &device_id).map_err(internal)?
+    else {
+        return Ok(KeptDevice::Gone);
+    };
+    let newest = newest_generation(&conn, device.user_id).map_err(internal)?;
+    if device.root_generation < newest {
+        return Ok(KeptDevice::Outdated(device_id));
+    }
+    Ok(KeptDevice::Current)
+}
+
+/// Finish replacing `old` with `new`: hand over the photo scopes it publishes,
+/// then revoke it.
+pub async fn replace_device(
+    app_state: &AppState,
+    user_id: i32,
+    old: CustomUUID,
+    new: &CustomUUID,
+) -> Result<(), StatusCode> {
+    let pool = app_state.db_pool.clone();
+    let held = tokio::task::spawn_blocking(move || {
+        crate::photos::query::read_ingress_responsibilities(&pool, user_id)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for (library_id, _) in held.into_iter().filter(|(_, device)| *device == old) {
+        let payload = hopnet_photos::envelopes::PhotoIngressClaimPayload {
+            device_id: new.clone(),
+            operation_id: CustomUUID::new(None),
+            library_id,
+        };
+        submit_as_user(app_state, user_id, "photo_ingress_claim", &payload).await?;
+    }
+    revoke_device_internal(app_state, user_id, old).await
+}
+
+/// Sign `payload` as `user_id` and wait for the mesh to decide it.
+async fn submit_as_user(
+    app_state: &AppState,
+    user_id: i32,
+    function: &str,
+    payload: &impl serde::Serialize,
+) -> Result<(), StatusCode> {
+    let encoded = bincode::serde::encode_to_vec(payload, bincode::config::standard())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let transaction =
+        create_signed_user_transaction(app_state, function.to_string(), encoded, user_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    app_state
+        .consensus_queue
+        .submit(transaction)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 /// Ensure a FileProvider device token exists in the macOS Keychain.
-/// If no valid token exists (or a previous one was revoked), registers a new one.
+/// If no valid token exists (a previous one was revoked, or is from before a
+/// passphrase change), registers a new one.
 #[cfg(target_os = "macos")]
 pub async fn ensure_fileprovider_device_token(
     app_state: &AppState,
     user_id: i32,
 ) -> Result<(), StatusCode> {
-    use crate::db::devices::get_device_by_id;
     use crate::fileprovider::keychain::{self, FileProviderConfig, KeychainEnvironment};
 
-    // Check if a valid token already exists in keychain
-    if let Ok(config) = keychain::load_config(KeychainEnvironment::Production)
-        && let Some(dot_pos) = config.api_key.find('.')
-    {
-        let device_id_str = &config.api_key[..dot_pos];
-        if let Ok(device_id) = CustomUUID::from_str(device_id_str) {
-            let db_lock = app_state
-                .db_pool
-                .get()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if let Ok(Some(_)) = get_device_by_id(&db_lock, &device_id) {
-                return Ok(()); // Token still valid
-            }
-        }
+    let kept = match keychain::load_config(KeychainEnvironment::Production) {
+        Ok(config) => kept_device(app_state, &config.api_key)?,
+        Err(_) => KeptDevice::Gone,
+    };
+    if kept == KeptDevice::Current {
+        return Ok(());
     }
 
-    // Register a new device token
-    let (_device_id, api_key) =
-        register_device_internal(app_state, user_id, "FileProvider").await?;
+    let (device_id, api_key) = register_device_internal(app_state, user_id, "FileProvider").await?;
 
     // Store in keychain
     let config = FileProviderConfig::new(api_key, format!("http://localhost:{}", app_state.port));
     keychain::store_config(&config, KeychainEnvironment::Production)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let KeptDevice::Outdated(old) = kept {
+        replace_device(app_state, user_id, old, &device_id).await?;
+    }
     Ok(())
 }
 
 /// Ensure a photo-ingress device token exists in the macOS Keychain
 /// (service `com.hopnet.desktop.photo-ingress`, read by the ingress
-/// daemon's Swift shell). Mirrors `ensure_fileprovider_device_token`:
-/// re-registers when the stored token's device row no longer exists
-/// (revoked), otherwise leaves it untouched.
+/// daemon's Swift shell). Mirrors `ensure_fileprovider_device_token`; a
+/// replacement takes over the scopes the old token published.
 #[cfg(target_os = "macos")]
 pub async fn ensure_photo_ingress_device_token(
     app_state: &AppState,
     user_id: i32,
 ) -> Result<(), StatusCode> {
-    use crate::db::devices::get_device_by_id;
     use crate::fileprovider::keychain;
 
-    if let Ok((api_key, _base_url)) = keychain::load_photo_ingress_config()
-        && let Some(dot_pos) = api_key.find('.')
-        && let Ok(device_id) = CustomUUID::from_str(&api_key[..dot_pos])
-    {
-        let db_lock = app_state
-            .db_pool
-            .get()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if let Ok(Some(_)) = get_device_by_id(&db_lock, &device_id) {
-            return Ok(()); // Token still valid
-        }
+    let kept = match keychain::load_photo_ingress_config() {
+        Ok((api_key, _base_url)) => kept_device(app_state, &api_key)?,
+        Err(_) => KeptDevice::Gone,
+    };
+    if kept == KeptDevice::Current {
+        return Ok(());
     }
 
-    let (_device_id, api_key) =
+    let (device_id, api_key) =
         register_device_internal(app_state, user_id, "Photo Ingress").await?;
     // 127.0.0.1, not localhost — must match the ephemeral-port refresh in
     // main.rs so the daemon's credential-change detection sees ONE form.
     keychain::store_photo_ingress_config(&api_key, &format!("http://127.0.0.1:{}", app_state.port))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let KeptDevice::Outdated(old) = kept {
+        replace_device(app_state, user_id, old, &device_id).await?;
+    }
     Ok(())
 }
 
@@ -201,6 +261,9 @@ async fn get_devices(
 
     let records =
         get_devices_for_user(&db_lock, user_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let newest =
+        newest_generation(&db_lock, user_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Get SIV keys for decryption
     let session = app_state.get_session(user_id).await?;
@@ -223,6 +286,7 @@ async fn get_devices(
             id: record.id,
             device_name,
             created_at,
+            needs_repairing: record.root_generation < newest,
         });
     }
 
@@ -239,24 +303,7 @@ pub async fn revoke_device_internal(
 ) -> Result<(), StatusCode> {
     let payload = RevokeDevicePayload { device_id, user_id };
 
-    let encoded_payload = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let transaction = create_signed_user_transaction(
-        app_state,
-        "revoke_device".to_string(),
-        encoded_payload,
-        user_id,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    app_state
-        .consensus_queue
-        .submit(transaction)
-        .await
-        .map(|_| ())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    submit_as_user(app_state, user_id, "revoke_device", &payload).await
 }
 
 /// DELETE /devices/:id
@@ -273,5 +320,37 @@ async fn delete_device(
     match revoke_device_internal(&app_state, user_id, device_id).await {
         Ok(()) => StatusCode::OK,
         Err(status) => status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::tests::create_test_app_state;
+    use crate::db::roots::tests::{IDENTITY, insert_user, rotate};
+
+    // Impact: the Mac app replaces its own tokens by this; one it wrongly takes
+    // for current leaves FileProvider and photo ingress signed out for good.
+    // Should: tell a token that signs in from one the passphrase change ended,
+    // and from one that is gone.
+    #[test]
+    fn a_kept_token_is_outdated_by_a_passphrase_change() {
+        let state = create_test_app_state();
+        let mut conn = state.db_pool.get().unwrap();
+        let custody = hopnet_crypto::UserCustody::from_keychain(&IDENTITY);
+        let user = insert_user(&mut conn, &custody);
+        let id = CustomUUID::new(None);
+        let tx = conn.transaction().unwrap();
+        let hash = Blake3Hash::new(blake3::hash(b"secret"));
+        crate::db::devices::insert_device_token_tx(&tx, &id, user, &hash, "", &[1], 0).unwrap();
+        tx.commit().unwrap();
+        let kept = |token: &str| kept_device(&state, token).unwrap();
+
+        assert_eq!(kept(&format!("{id}.secret")), KeptDevice::Current);
+        rotate(&mut conn, user);
+        assert_eq!(kept(&format!("{id}.secret")), KeptDevice::Outdated(id));
+        let other = CustomUUID::new(None);
+        assert_eq!(kept(&format!("{other}.secret")), KeptDevice::Gone);
+        assert_eq!(kept("nonsense"), KeptDevice::Gone);
     }
 }

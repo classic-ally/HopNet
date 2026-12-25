@@ -8,7 +8,6 @@
 //! host's devices module; domain signal counters from the macOS glue).
 
 use axum::{Json, extract::State, http::StatusCode};
-use rand::RngExt;
 
 use super::types::{HealthResponse, HealthStatus};
 use crate::AppState;
@@ -120,53 +119,9 @@ pub async fn get_test(State(app_state): State<AppState>) -> Result<Json<TestResp
     }
 
     let user_id = app_state.get_user_id()?;
-    let session = app_state.get_session(user_id).await?;
-
-    // Generate device token (same pattern as post_register_device)
-    let device_id = crate::db::CustomUUID::new(None);
-    let secret: Vec<u8> = (0..32).map(|_| rand::rng().random::<u8>()).collect();
-    let secret_hex = hex::encode(&secret);
-    let api_key_hash = crate::db::Blake3Hash::new(blake3::hash(secret_hex.as_bytes()));
-
-    let encrypted_device_name =
-        crate::storage_host::functions::encrypt_part("test-fileprovider", &session.paths)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let wrapped_user_key = session
-        .custody
-        .wrap_for_device(&secret)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Submit through consensus
-    let payload = crate::devices::types::RegisterDevicePayload {
-        id: device_id.clone(),
-        user_id,
-        api_key_hash,
-        encrypted_device_name,
-        wrapped_user_key,
-        root_generation: session.custody.generation(),
-    };
-
-    let encoded_payload = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let transaction = crate::consensus::dispatch::create_signed_user_transaction(
-        &app_state,
-        "register_device".to_string(),
-        encoded_payload,
-        user_id,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    app_state
-        .consensus_queue
-        .submit(transaction)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let api_key = format!("{}.{}", device_id, secret_hex);
+    let (_device_id, api_key) =
+        crate::devices::routes::register_device_internal(&app_state, user_id, "test-fileprovider")
+            .await?;
     let backend_url = format!("http://localhost:{}", app_state.port);
 
     Ok(Json(TestResponse {

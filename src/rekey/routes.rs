@@ -4,16 +4,23 @@ use std::collections::BTreeMap;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::{Extension, Json, Router, routing::get};
+use axum::{
+    Extension, Json, Router,
+    routing::{get, post},
+};
 use hopnet_projection::{rekey, user_keys};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use super::passphrase;
 use crate::AppState;
 use crate::db::DatabaseError;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/status", get(get_status))
+    Router::new()
+        .route("/status", get(get_status))
+        .route("/passphrase", post(passphrase::post_passphrase))
+        .route("/passphrase/confirm", post(passphrase::post_confirm))
 }
 
 #[derive(Serialize, Debug, PartialEq)]
