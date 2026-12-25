@@ -888,12 +888,7 @@ impl TransactionHandler for CreateSharedLibraryHandler {
             &payload.name_nonce,
         )?;
         libraries::insert_member(db_tx, &payload.library_id, user_id)?;
-        libraries::insert_library_key(
-            db_tx,
-            &payload.library_id,
-            user_id,
-            &payload.creator_key.grant,
-        )?;
+        libraries::insert_library_key(db_tx, &payload.library_id, &payload.creator_key.grant)?;
         Ok(())
     }
 }
@@ -976,7 +971,7 @@ impl TransactionHandler for LibraryInviteAcceptHandler {
 
         libraries::insert_member(db_tx, &payload.library_id, user_id)?;
         // Promote the invite-parked wrap; OR IGNORE tolerates a re-grant.
-        libraries::insert_library_key(db_tx, &payload.library_id, user_id, &grant)?;
+        libraries::insert_library_key(db_tx, &payload.library_id, &grant)?;
         libraries::delete_invite(db_tx, &payload.library_id, user_id)?;
         // Signal the new member's sidecar to backfill the library. No
         // photo_changes writes — the photos did not change; the view did.
@@ -1127,7 +1122,7 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             if !target_keys.contains(&grant.grant.recipient()) {
                 return Err(DatabaseError::InvalidPayload);
             }
-            libraries::insert_metadata_access_grant(db_tx, grant, target)?;
+            libraries::insert_metadata_access_grant(db_tx, grant)?;
         }
         for grant in &payload.blob_wraps {
             if !libraries::block_in_library(db_tx, &grant.data_block_id, &payload.library_id)? {
@@ -1782,7 +1777,7 @@ mod tests {
 
         let count: i32 = conn
             .query_row(
-                "SELECT COUNT(*) FROM photo_metadata_access WHERE user_id = 1",
+                "SELECT COUNT(*) FROM photo_metadata_access JOIN user_keys k ON k.key_id = recipient_key_id WHERE k.user_id = 1",
                 [],
                 |r| r.get(0),
             )
@@ -2145,7 +2140,7 @@ mod tests {
                 "SELECT (SELECT COUNT(*) FROM photo_metadata_access WHERE photo_id = ?1), \
                         a.grant, p.encrypted_metadata \
                  FROM photo_metadata_access a JOIN photos p ON p.id = a.photo_id \
-                 WHERE a.photo_id = ?1 AND a.user_id = 1",
+                 WHERE a.photo_id = ?1 AND a.recipient_key_id = (SELECT key_id FROM user_keys WHERE user_id = 1 AND purpose = 'kem')",
                 rusqlite::params![photo_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -2497,9 +2492,13 @@ mod tests {
         // is what `library_access_grant` mints once they join.
         conn.execute(
             "INSERT INTO photo_metadata_access \
-             (photo_id, user_id, grant) \
-             VALUES (?1, 2, ?2)",
-            rusqlite::params![photo_id, test_grant(2, 0x11, 0x22)],
+             (photo_id, recipient_key_id, grant) \
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                photo_id,
+                test_support::test_kem_key(2).key_id(),
+                test_grant(2, 0x11, 0x22)
+            ],
         )
         .unwrap();
         library_id
@@ -2668,7 +2667,7 @@ mod tests {
         let second: hopnet_crypto::Grant = conn
             .query_row(
                 "SELECT grant FROM photo_metadata_access \
-                 WHERE photo_id = ?1 AND user_id = 2",
+                 WHERE photo_id = ?1 AND recipient_key_id = (SELECT key_id FROM user_keys WHERE user_id = 2 AND purpose = 'kem')",
                 rusqlite::params![photo_id],
                 |r| r.get(0),
             )
@@ -2715,7 +2714,7 @@ mod tests {
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM photo_metadata_access WHERE photo_id = ?1), \
                         grant \
-                 FROM photo_metadata_access WHERE photo_id = ?1 AND user_id = 1",
+                 FROM photo_metadata_access WHERE photo_id = ?1 AND recipient_key_id = (SELECT key_id FROM user_keys WHERE user_id = 1 AND purpose = 'kem')",
                 rusqlite::params![photo_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -3535,7 +3534,7 @@ mod tests {
         assert_eq!(
             count(
                 &conn,
-                "SELECT COUNT(*) FROM shared_library_keys WHERE user_id = 2"
+                "SELECT COUNT(*) FROM shared_library_keys JOIN user_keys k ON k.key_id = recipient_key_id WHERE k.user_id = 2"
             ),
             1,
             "invite wrap promoted"
@@ -3637,7 +3636,7 @@ mod tests {
         assert_eq!(
             count(
                 &conn,
-                "SELECT COUNT(*) FROM shared_library_keys WHERE user_id = 1"
+                "SELECT COUNT(*) FROM shared_library_keys JOIN user_keys k ON k.key_id = recipient_key_id WHERE k.user_id = 1"
             ),
             0,
             "kicked member's key wrap cleared"
@@ -3770,7 +3769,7 @@ mod tests {
         assert_eq!(
             count(
                 &conn,
-                "SELECT COUNT(*) FROM photo_metadata_access WHERE user_id = 2"
+                "SELECT COUNT(*) FROM photo_metadata_access JOIN user_keys k ON k.key_id = recipient_key_id WHERE k.user_id = 2"
             ),
             1
         );
@@ -3884,7 +3883,7 @@ mod tests {
         assert_eq!(
             count(
                 &conn,
-                "SELECT COUNT(*) FROM photo_metadata_access WHERE user_id = 2"
+                "SELECT COUNT(*) FROM photo_metadata_access JOIN user_keys k ON k.key_id = recipient_key_id WHERE k.user_id = 2"
             ),
             0,
             "departed user's wraps removed"

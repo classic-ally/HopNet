@@ -255,8 +255,8 @@ mod tests {
         // signals all hang off shared_libraries + users; dangling parents
         // are rejected.
         conn.execute(
-            "INSERT INTO shared_library_keys (library_id, user_id, grant)
-             VALUES ('lib1', 1, x'00')",
+            "INSERT INTO shared_library_keys (library_id, recipient_key_id, grant)
+             VALUES ('lib1', x'01', x'00')",
             [],
         )
         .unwrap();
@@ -275,8 +275,8 @@ mod tests {
         .unwrap();
         assert!(
             conn.execute(
-                "INSERT INTO shared_library_keys (library_id, user_id, grant)
-                 VALUES ('nope', 1, x'00')",
+                "INSERT INTO shared_library_keys (library_id, recipient_key_id, grant)
+                 VALUES ('nope', x'01', x'00')",
                 [],
             )
             .is_err(),
@@ -571,11 +571,7 @@ mod tests {
             "shared_library_invites",
         ] {
             let grant: Grant = conn
-                .query_row(
-                    &format!("SELECT grant FROM {table} WHERE user_id = 2"),
-                    [],
-                    |r| r.get(0),
-                )
+                .query_row(&format!("SELECT grant FROM {table}"), [], |r| r.get(0))
                 .unwrap();
             assert_eq!(grant.recipient(), bob.kem_key().key_id(), "{table}");
             let opened = bob

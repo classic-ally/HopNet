@@ -581,22 +581,20 @@ CREATE UNIQUE INDEX idx_ingress_resp_personal
 
 CREATE TABLE "photo_metadata_access" (
             photo_id                 TEXT NOT NULL,
-            user_id                  INTEGER NOT NULL,
+            recipient_key_id         BLOB NOT NULL,         -- KeyId of the grant's recipient
             grant                    BLOB NOT NULL,         -- canonical Grant of the metadata key
 
-            PRIMARY KEY (photo_id, user_id),
-            FOREIGN KEY (photo_id) REFERENCES photos(id),
-            FOREIGN KEY (user_id) REFERENCES users(user_id)
+            PRIMARY KEY (photo_id, recipient_key_id),
+            FOREIGN KEY (photo_id) REFERENCES photos(id)
         );
 
 CREATE TABLE "shared_library_keys" (
             library_id               TEXT NOT NULL,
-            user_id                  INTEGER NOT NULL,
+            recipient_key_id         BLOB NOT NULL,         -- KeyId of the grant's recipient
             grant                    BLOB NOT NULL,        -- canonical Grant of the library key
 
-            PRIMARY KEY (library_id, user_id),
-            FOREIGN KEY (library_id) REFERENCES shared_libraries(id),
-            FOREIGN KEY (user_id) REFERENCES users(user_id)
+            PRIMARY KEY (library_id, recipient_key_id),
+            FOREIGN KEY (library_id) REFERENCES shared_libraries(id)
         );
 
 CREATE TABLE "shared_library_invites" (
@@ -611,6 +609,9 @@ CREATE TABLE "shared_library_invites" (
             FOREIGN KEY (user_id) REFERENCES users(user_id),
             FOREIGN KEY (invited_by) REFERENCES users(user_id)
         );
+
+CREATE INDEX idx_photo_metadata_access_recipient
+            ON photo_metadata_access(recipient_key_id);
 
 CREATE TABLE takeouts (
             id TEXT PRIMARY KEY,

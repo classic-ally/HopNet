@@ -552,20 +552,23 @@ pub(crate) mod tests {
             )
             .unwrap();
         for (table, row, eph) in [
-            ("shared_library_keys", "'lib1', 1", 0xE4u8),
+            ("shared_library_keys", "'lib1', {}", 0xE4u8),
             ("shared_library_invites", "'lib1', 1, 1, 'op1'", 0xE5),
-            ("photo_metadata_access", "'ph1', 1", 0xE6),
+            ("photo_metadata_access", "'ph1', {}", 0xE6),
         ] {
             let (eph, wrapped) = ([eph; 32], [0x7A; 48]);
             if has_grants {
                 let grant =
                     hopnet_crypto::Grant::from_x25519_v1(&[0xBB; 32], &eph, &wrapped).unwrap();
+                let recipient = format!("X'{}'", hex::encode(grant.recipient().as_bytes()));
+                let row = row.replace("{}", &recipient);
                 conn.execute(
                     &format!("INSERT INTO {table} VALUES ({row}, ?1)"),
                     rusqlite::params![grant],
                 )
                 .unwrap();
             } else {
+                let row = row.replace("{}", "1");
                 conn.execute(
                     &format!("INSERT INTO {table} VALUES ({row}, ?1, ?2)"),
                     rusqlite::params![eph, wrapped],
@@ -780,7 +783,7 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "19157fce6e652d1b9e6764db6e8984908e45bcffaf6730c716939053d6a8ec61";
+    const EMPTY_TOP_HASH: &str = "82044ff7be6616a1edae2b560b546fe36faba578ca0b29d6b683a149acef37a9";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
@@ -807,7 +810,7 @@ pub(crate) mod tests {
         ),
         (
             "photos",
-            "ec35afd19df53552db950b733aac4f302c38436f6202d5bcb6162bbd390312b8",
+            "36481744989303b89b9134340961baba9b91478914d51c773cb69a8cb1e930e3",
         ),
         (
             "takeout",
@@ -835,9 +838,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "5928ca3f5c545613d8204fd6299dea088e269fb43001843e9bda92b39aa14036";
+        "81f136a28dd2a05e1edfd356836838fe5f08bc52d493c4b943767d615bc7cd8d";
     const SEEDED_ARTIFACT_HASH: &str =
-        "4d694b4f9e034eac8fd170235629b8e262be53fd9e5aa4859fae031b9b6b0375";
+        "19055f30dad5b5fe05eeb29bacdf70cb3546064a2481f5ee8aae39f346bfb585";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -855,8 +858,9 @@ pub(crate) mod tests {
     // + 556 at RFC-028 Phase 3: user_keys (333), user_roots (164), the
     // device's root_generation (28) and user 1's signing key at its real
     // length (31); + 178 as group_keys (245) and group_key_access (282) take
-    // over from mesh_key (125) and mesh_key_access (224).
-    const SEEDED_ARTIFACT_LEN: usize = 7355;
+    // over from mesh_key (125) and mesh_key_access (224); + 82 as two photos
+    // tables name a key id where they named a user (41 each).
+    const SEEDED_ARTIFACT_LEN: usize = 7437;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently

@@ -1412,7 +1412,7 @@ mod tests {
     }
 
     const STEP_FIXTURE_PHOTOS_0002_HASH: &str =
-        "baa5e51eaf94007e5d41d0b17e264b7e82bbfca30d0482736e0cd5fd91494ec6";
+        "daf3e4880443bef7044ee0a691105296c53bdd81beeb3d2feddca951235ea633";
 
     // Should: land the documented backfill values, not just a stable hash.
     #[test]
@@ -1772,11 +1772,7 @@ mod tests {
             "shared_library_invites",
         ] {
             let grant: hopnet_crypto::Grant = built
-                .query_row(
-                    &format!("SELECT grant FROM {table} WHERE user_id = 1"),
-                    [],
-                    |r| r.get(0),
-                )
+                .query_row(&format!("SELECT grant FROM {table}"), [], |r| r.get(0))
                 .unwrap();
             assert_eq!(grant.recipient(), user, "{table}");
         }

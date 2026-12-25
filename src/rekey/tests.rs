@@ -123,6 +123,44 @@ fn add_share(
     id
 }
 
+/// A photo of a library whose key is `key`, `user` a member of it and also
+/// invited to it: every kind of grant photos stores, all to `to`.
+fn add_library_photo(conn: &Connection, key: &SymKey, user: i32, to: &PublicKeyBundle) {
+    let (library, photo) = (CustomUUID::new(None), CustomUUID::new(None));
+    let grant = |domain, id: &CustomUUID| seal(domain, id.as_bytes(), key, to).unwrap();
+    let library_grant = grant(&WrapDomain::PHOTO_LIBRARY, &library);
+    conn.execute(
+        "INSERT INTO shared_libraries VALUES (?1, X'00', X'00')",
+        [&library],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO photos (id, library_id, uploaded_by, encrypted_metadata, metadata_nonce)
+         VALUES (?1, ?2, ?3, X'00', X'00')",
+        params![photo, library, user],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO shared_library_keys VALUES (?1, ?2, ?3)",
+        params![library, to.key_id(), library_grant],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO shared_library_invites VALUES (?1, ?2, ?2, 'op', ?3)",
+        params![library, user, library_grant],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO photo_metadata_access VALUES (?1, ?2, ?3)",
+        params![
+            photo,
+            to.key_id(),
+            grant(&WrapDomain::PHOTO_METADATA, &photo)
+        ],
+    )
+    .unwrap();
+}
+
 // Impact: the older root is destroyed once nothing is counted under it, so
 // whatever this leaves behind uncounted is lost.
 // Should: move every grant of the user's to their newest key, each still
@@ -141,6 +179,7 @@ fn everything_moves_to_the_newest_key() {
     let blob = add_blob(&mut conn, &key, &old);
     let shared = add_blob(&mut conn, &shared_key, &stranger);
     let share = add_share(&mut conn, &shared, &shared_key, user, &old);
+    add_library_photo(&conn, &key, user, &old);
     let mesh = add_group(&conn, 0, &old);
     rotate(&mut conn, user);
     let before = status(&conn, user).unwrap();
@@ -148,7 +187,8 @@ fn everything_moves_to_the_newest_key() {
     assert_eq!(
         left,
         serde_json::json!({"generation": 1, "older": [{"generation": 0, "remaining":
-            {"blob": 1, "drive_share": 1, "drive_share_name": 1, "group_key": 1}}]})
+            {"blob": 1, "drive_share": 1, "drive_share_name": 1, "group_key": 1,
+             "photo_library": 1, "photo_library_invite": 1, "photo_metadata": 1}}]})
     );
 
     run_worker(&mut conn, user, rotated_custody());
@@ -169,6 +209,33 @@ fn everything_moves_to_the_newest_key() {
     assert_eq!(opened.unwrap().expose_bytes(), shared_key.expose_bytes());
     let name = hopnet_drive::display_name::open(&row.display_name, &share, &custody);
     assert_eq!(name.unwrap(), "notes.txt");
+
+    for (table, id, domain) in [
+        (
+            "photo_metadata_access",
+            "photo_id",
+            WrapDomain::PHOTO_METADATA,
+        ),
+        (
+            "shared_library_keys",
+            "library_id",
+            WrapDomain::PHOTO_LIBRARY,
+        ),
+        (
+            "shared_library_invites",
+            "library_id",
+            WrapDomain::PHOTO_LIBRARY,
+        ),
+    ] {
+        let (id, grant): (CustomUUID, Grant) = conn
+            .query_row(&format!("SELECT {id}, grant FROM {table}"), [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(grant.recipient(), new.key_id(), "{table}");
+        let opened = custody.open(&grant, &domain, id.as_bytes()).unwrap();
+        assert_eq!(opened.expose_bytes(), key.expose_bytes(), "{table}");
+    }
 
     let ring = ring(&conn, custody);
     assert!(ring.group(&mesh.public_key().key_id()).is_some());

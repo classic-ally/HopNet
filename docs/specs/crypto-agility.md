@@ -427,8 +427,9 @@ Leans on I1, I2, I4, I6.
   - `blob_access`, `group_key_access`, `photo_metadata_access`,
     `shared_library_keys`, `shared_library_invites`,
     `incoming_shares.file_access`
-  - user-keyed tables (`photo_metadata_access`, `shared_library_*`) move
-    to `KeyId`: a user can hold grants under several generations
+  - `photo_metadata_access` and `shared_library_keys` move from `user_id`
+    to `KeyId`: a user can hold grants under several generations. An
+    invite stays one row per invitee, its grant replaced in place
   - existing rows get their `KeyId` from `(X25519V1, recipient_pubkey)`
     at a snapshot import; each table's `format_version` bumps with a
     frozen predecessor spec and a `resolve_import_plan` arm
@@ -849,7 +850,7 @@ three consecutive releases.
 - **Phase 2: the format boundary** [~] (one regenesis)
   - data formats [x]:
     - `Grant`s in every wrap table and envelope: `blob_access` and
-      the mesh key's grants keyed by `KeyId`, photos' tables by `user_id`
+      the mesh key's grants keyed by `KeyId`
       (storage step 8, drive step 2, photos step 2)
     - `PublicKeyBundle`s and `Grant`s in thin-client DTOs
     - display names sealed under a granted key
@@ -871,8 +872,8 @@ three consecutive releases.
     `device_tokens.root_generation`), reads and signature checks under any
     live key, sessions, tokens and devices tied to a generation [x]
   - group keys in storage, the mesh key moved in as generation 0 [x]
-  - `grant_rewrap` and its worker, over storage's and the drive's grants [x];
-    over photos' [ ]
+  - `grant_rewrap` and its worker, over every stored grant; photos' tables
+    keyed by `KeyId` [x]
   - rotating a passphrase, retirement, devices [ ]
   - library group recipient and removal rotation [ ]
   - compromise rotation: blob lane, path rewrite [ ]

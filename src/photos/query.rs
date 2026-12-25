@@ -185,14 +185,16 @@ pub fn read_user_libraries(
     let mut out = Vec::new();
 
     let mut stmt = conn
-        .prepare(
-            "SELECT l.id, l.encrypted_name, l.name_nonce, k.grant
-             FROM shared_library_members m
-             JOIN shared_libraries l ON l.id = m.library_id
-             JOIN shared_library_keys k
-               ON k.library_id = m.library_id AND k.user_id = m.user_id
-             WHERE m.user_id = ?1 ORDER BY l.id",
-        )
+        .prepare(&format!(
+            "SELECT l.id, l.encrypted_name, l.name_nonce,
+                        (SELECT k.grant FROM shared_library_keys k
+                         WHERE k.library_id = l.id AND k.recipient_key_id IN {}
+                         LIMIT 1) AS library_grant
+                 FROM shared_library_members m
+                 JOIN shared_libraries l ON l.id = m.library_id
+                 WHERE m.user_id = ?1 AND library_grant IS NOT NULL ORDER BY l.id",
+            hopnet_projection::user_keys::openable_by("?1")
+        ))
         .map_err(|e| format!("prepare memberships: {e:?}"))?;
     let rows = stmt
         .query_map(rusqlite::params![user_id], |r| map_library_row(r, None))
@@ -232,8 +234,11 @@ pub fn read_own_library_key(
     use rusqlite::OptionalExtension;
     let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
     conn.query_row(
-        "SELECT grant FROM shared_library_keys
-         WHERE library_id = ?1 AND user_id = ?2",
+        &format!(
+            "SELECT grant FROM shared_library_keys
+             WHERE library_id = ?1 AND recipient_key_id IN {} LIMIT 1",
+            hopnet_projection::user_keys::openable_by("?2")
+        ),
         rusqlite::params![library_id, user_id],
         |r| r.get(0),
     )

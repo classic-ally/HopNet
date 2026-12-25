@@ -13,7 +13,7 @@
 use crate::envelopes::{LibraryBlobGrant, LibraryMetadataGrant};
 use hopnet_common::CustomUUID;
 use hopnet_crypto::{Grant, KeyId, PublicKeyBundle};
-use hopnet_projection::DatabaseError;
+use hopnet_projection::{DatabaseError, user_keys};
 use rusqlite::{OptionalExtension, params};
 
 // --- Mutations (consensus apply) ---
@@ -97,18 +97,17 @@ pub fn is_member(
 pub fn insert_library_key(
     db_tx: &rusqlite::Transaction,
     library_id: &CustomUUID,
-    user_id: i32,
     grant: &Grant,
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
             "INSERT OR IGNORE INTO shared_library_keys
-               (library_id, user_id, grant)
+               (library_id, recipient_key_id, grant)
              VALUES (?1, ?2, ?3)",
-            params![library_id, user_id, grant],
+            params![library_id, grant.recipient(), grant],
         )
         .map_err(|e| {
-            tracing::error!("insert library key ({}, {user_id}) failed: {e}", library_id);
+            tracing::error!("insert library key to {library_id} failed: {e}");
             DatabaseError::classified(&e, DatabaseError::InsertError)
         })?;
     Ok(())
@@ -121,7 +120,8 @@ pub fn delete_library_key(
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
-            "DELETE FROM shared_library_keys WHERE library_id = ?1 AND user_id = ?2",
+            "DELETE FROM shared_library_keys WHERE library_id = ?1 AND recipient_key_id IN
+               (SELECT key_id FROM user_keys WHERE user_id = ?2 AND purpose = 'kem')",
             params![library_id, user_id],
         )
         .map_err(|e| {
@@ -210,20 +210,16 @@ pub fn is_invitee(
 pub fn insert_metadata_access_grant(
     db_tx: &rusqlite::Transaction,
     grant: &LibraryMetadataGrant,
-    user_id: i32,
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
             "INSERT OR IGNORE INTO photo_metadata_access
-               (photo_id, user_id, grant)
+               (photo_id, recipient_key_id, grant)
              VALUES (?1, ?2, ?3)",
-            params![grant.photo_id, user_id, grant.grant],
+            params![grant.photo_id, grant.grant.recipient(), grant.grant],
         )
         .map_err(|e| {
-            tracing::error!(
-                "grant metadata access ({}, {user_id}) failed: {e}",
-                grant.photo_id
-            );
+            tracing::error!("grant metadata access to {} failed: {e}", grant.photo_id);
             DatabaseError::classified(&e, DatabaseError::InsertError)
         })?;
     Ok(())
@@ -257,7 +253,8 @@ pub fn delete_metadata_access(
 ) -> Result<(), DatabaseError> {
     db_tx
         .execute(
-            "DELETE FROM photo_metadata_access WHERE photo_id = ?1 AND user_id = ?2",
+            "DELETE FROM photo_metadata_access WHERE photo_id = ?1 AND recipient_key_id IN
+               (SELECT key_id FROM user_keys WHERE user_id = ?2 AND purpose = 'kem')",
             params![photo_id, user_id],
         )
         .map_err(|e| {
@@ -404,7 +401,9 @@ pub fn missing_metadata_grants(
         "SELECT p.id FROM photos p
          WHERE p.library_id = ?1 AND p.deleted_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM photo_metadata_access a
-                           WHERE a.photo_id = p.id AND a.user_id = ?2)
+                           JOIN user_keys k ON k.key_id = a.recipient_key_id
+                           WHERE a.photo_id = p.id
+                             AND k.user_id = ?2 AND k.purpose = 'kem')
          ORDER BY p.id LIMIT ?3",
         params![library_id, target_user, limit],
         |r| r.get(0),
@@ -442,14 +441,15 @@ pub fn stale_access_users(
 ) -> Result<Vec<i32>, DatabaseError> {
     collect_query(
         conn,
-        "SELECT DISTINCT a.user_id FROM photo_metadata_access a
+        "SELECT DISTINCT k.user_id FROM photo_metadata_access a
+         JOIN user_keys k ON k.key_id = a.recipient_key_id AND k.purpose = 'kem'
          JOIN photos p ON p.id = a.photo_id
          WHERE p.library_id = ?1
-           AND a.user_id NOT IN
+           AND k.user_id NOT IN
                (SELECT user_id FROM shared_library_members WHERE library_id = ?1)
-           AND a.user_id NOT IN
+           AND k.user_id NOT IN
                (SELECT user_id FROM shared_library_invites WHERE library_id = ?1)
-         ORDER BY a.user_id",
+         ORDER BY k.user_id",
         params![library_id],
         |r| r.get(0),
     )
@@ -466,8 +466,10 @@ pub fn stale_access_rows(
 ) -> Result<(Vec<CustomUUID>, Vec<CustomUUID>), DatabaseError> {
     let photos = collect_query(
         conn,
-        "SELECT p.id FROM photos p
-         JOIN photo_metadata_access a ON a.photo_id = p.id AND a.user_id = ?2
+        "SELECT DISTINCT p.id FROM photos p
+         JOIN photo_metadata_access a ON a.photo_id = p.id
+         JOIN user_keys k ON k.key_id = a.recipient_key_id
+                         AND k.user_id = ?2 AND k.purpose = 'kem'
          WHERE p.library_id = ?1
          ORDER BY p.id LIMIT ?3",
         params![library_id, user_id, limit],
@@ -501,10 +503,11 @@ pub fn own_metadata_wraps(
 ) -> Result<Vec<PhotoMetadataGrant>, DatabaseError> {
     let mut out = Vec::with_capacity(photo_ids.len());
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT grant FROM photo_metadata_access
-             WHERE photo_id = ?1 AND user_id = ?2",
-        )
+                 WHERE photo_id = ?1 AND recipient_key_id IN {} LIMIT 1",
+            user_keys::openable_by("?2")
+        ))
         .map_err(|e| {
             tracing::error!("own_metadata_wraps prepare: {e}");
             DatabaseError::classified(&e, DatabaseError::RecallError)
@@ -556,17 +559,19 @@ pub fn library_photos_for_member(
 ) -> Result<Vec<super::photos::ChangeRow>, DatabaseError> {
     let after = after_photo_id.map(|id| id.to_string()).unwrap_or_default();
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT p.id, 0,
                     p.id, p.library_id, p.uploaded_by, p.encrypted_metadata,
                     p.metadata_nonce, p.deleted_at, p.deleted_by,
-                    pma.grant
+                    (SELECT a.grant FROM photo_metadata_access a
+                     WHERE a.photo_id = p.id AND a.recipient_key_id IN {}
+                     LIMIT 1) AS metadata_grant
              FROM photos p
-             JOIN photo_metadata_access pma
-                 ON pma.photo_id = p.id AND pma.user_id = ?2
              WHERE p.library_id = ?1 AND p.id > ?3
+               AND metadata_grant IS NOT NULL
              ORDER BY p.id ASC LIMIT ?4",
-        )
+            user_keys::openable_by("?2")
+        ))
         .map_err(|e| {
             tracing::error!("library_photos_for_member prepare: {e}");
             DatabaseError::classified(&e, DatabaseError::RecallError)
@@ -701,9 +706,13 @@ mod tests {
 
     fn add_meta_access(conn: &rusqlite::Connection, photo: &str, user: i32) {
         conn.execute(
-            "INSERT INTO photo_metadata_access (photo_id, user_id, grant)
+            "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
              VALUES (?1, ?2, ?3)",
-            params![photo, user, test_grant(user, 0, 0)],
+            params![
+                photo,
+                test_support::test_kem_key(user).key_id(),
+                test_grant(user, 0, 0)
+            ],
         )
         .unwrap();
     }

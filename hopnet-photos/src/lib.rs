@@ -26,6 +26,8 @@ pub mod handlers;
 pub mod jobs;
 #[cfg(feature = "projection")]
 pub mod reference_provider;
+#[cfg(feature = "projection")]
+pub mod rekey;
 
 #[cfg(feature = "projection")]
 use hopnet_projection::Projection;
@@ -43,6 +45,10 @@ impl Projection for PhotosProjection {
 
     fn tx_functions(&self) -> &'static [&'static str] {
         handlers::TX_FUNCTIONS
+    }
+
+    fn grant_holders(&self) -> &'static [&'static str] {
+        rekey::GRANT_HOLDERS
     }
 
     fn snapshot_section(&self) -> Option<&'static hopnet_common::SectionSpec> {

@@ -336,11 +336,11 @@ mod tests {
         for uid in [1, 3] {
             // uid 3 = stale wrap holder (neither member nor invitee).
             conn.execute(
-                "INSERT INTO photo_metadata_access (photo_id, user_id, grant)
+                "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
                  VALUES (?1, ?2, ?3)",
                 rusqlite::params![
                     live,
-                    uid,
+                    test_support::test_kem_key(uid).key_id(),
                     hopnet_crypto::Grant::from_x25519_v1(&[uid as u8; 32], &[0xEE; 32], &[0; 48])
                         .unwrap()
                 ],

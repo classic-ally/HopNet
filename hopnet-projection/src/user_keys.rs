@@ -114,6 +114,19 @@ pub fn kem_key_owner(conn: &Connection, key: &KeyId) -> Result<Option<(i32, u32)
     })
 }
 
+/// SQL: the ids of every key a grant `user` (an expression, usually a
+/// parameter) can open may be sealed to. Their own, and those of the groups
+/// that granted them a key.
+pub fn openable_by(user: &str) -> String {
+    format!(
+        "(SELECT key_id FROM user_keys WHERE user_id = {user} AND purpose = 'kem'
+          UNION ALL
+          SELECT g.group_key_id FROM group_key_access g
+          JOIN user_keys k ON k.key_id = g.recipient_key_id
+          WHERE k.user_id = {user} AND k.purpose = 'kem')"
+    )
+}
+
 /// A user's grant of a blob's key, under whichever of their keys it was
 /// sealed to, newest first. None = the user cannot read the blob.
 pub fn blob_access(

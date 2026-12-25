@@ -88,9 +88,7 @@ pub fn insert_photo_entry(
     }
 
     // photo_metadata_access — per-user metadata key wraps.
-    for access in &entry.metadata_access {
-        upsert_metadata_access_row(db_tx, &entry.photo_id, access)?;
-    }
+    replace_metadata_access(db_tx, &entry.photo_id, &entry.metadata_access)?;
 
     // photo_operations — add entry (operation_type = 0).
     insert_operation_row(
@@ -471,11 +469,9 @@ pub fn device_belongs_to_user(
 /// one, and are NOT covered by `supplied` — the set a re-key would strand.
 ///
 /// An edit that replaces `encrypted_metadata` under a fresh key must
-/// re-wrap that key for everyone: [`upsert_metadata_access_row`] overwrites
-/// only the rows a payload names, so anyone omitted keeps a row that
-/// unwraps to the SUPERSEDED key. Their metadata then fails to decrypt,
-/// silently and permanently, and the convergence worker cannot see it —
-/// `missing_metadata_grants` looks for an absent row, not a stale one.
+/// re-wrap that key for everyone: [`replace_metadata_access`] drops every
+/// earlier wrap, so anyone omitted could read nothing until the convergence
+/// worker of another member grants them the new key.
 ///
 /// The comparison is against current HOLDERS, not against membership:
 ///
@@ -497,7 +493,11 @@ pub fn uncovered_wrap_holders(
     supplied: &[MetadataAccessEntry],
 ) -> Result<Vec<i32>, DatabaseError> {
     let mut stmt = db_tx
-        .prepare("SELECT user_id FROM photo_metadata_access WHERE photo_id = ?1")
+        .prepare(
+            "SELECT DISTINCT k.user_id FROM photo_metadata_access a
+             JOIN user_keys k ON k.key_id = a.recipient_key_id AND k.purpose = 'kem'
+             WHERE a.photo_id = ?1",
+        )
         .map_err(|e| {
             tracing::error!("uncovered_wrap_holders: prepare for {photo_id} failed: {e}");
             DatabaseError::classified(&e, DatabaseError::RecallError)
@@ -528,30 +528,37 @@ pub fn uncovered_wrap_holders(
 
 // --- Private helpers ---
 
-/// Upsert one member's metadata key wrap. An edit re-mints the metadata
-/// key and re-wraps, so the `(photo_id, user_id)` row written by
-/// `photo_add` is overwritten rather than conflicting; on the add path
-/// there is nothing to conflict with and the clause never fires.
-fn upsert_metadata_access_row(
+/// Install a photo's metadata key wraps. An edit re-mints the metadata key
+/// and re-wraps, so the wraps of the one before go first, all of them: a
+/// reader may have one under an older key of theirs. No wraps at all means
+/// the key did not change.
+fn replace_metadata_access(
     db_tx: &rusqlite::Transaction,
     photo_id: &CustomUUID,
-    entry: &MetadataAccessEntry,
+    entries: &[MetadataAccessEntry],
 ) -> Result<(), DatabaseError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let failed = |e: rusqlite::Error| {
+        tracing::error!("photo_metadata_access of {photo_id} failed: {e}");
+        DatabaseError::classified(&e, DatabaseError::InsertError)
+    };
     db_tx
         .execute(
-            "INSERT INTO photo_metadata_access (photo_id, user_id, grant)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(photo_id, user_id) DO UPDATE SET grant = ?3",
-            params![photo_id, entry.user_id, entry.grant],
+            "DELETE FROM photo_metadata_access WHERE photo_id = ?1",
+            [photo_id],
         )
-        .map_err(|e| {
-            tracing::error!(
-                "upsert photo_metadata_access ({}, user {}) failed: {e}",
-                photo_id,
-                entry.user_id,
-            );
-            DatabaseError::classified(&e, DatabaseError::InsertError)
-        })?;
+        .map_err(failed)?;
+    for entry in entries {
+        db_tx
+            .execute(
+                "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
+                 VALUES (?1, ?2, ?3)",
+                params![photo_id, entry.grant.recipient(), entry.grant],
+            )
+            .map_err(failed)?;
+    }
     Ok(())
 }
 
@@ -811,9 +818,7 @@ pub fn edit_photo_content(
                 );
                 DatabaseError::classified(&e, DatabaseError::InsertError)
             })?;
-        for access in &entry.metadata_access {
-            upsert_metadata_access_row(db_tx, &entry.photo_id, access)?;
-        }
+        replace_metadata_access(db_tx, &entry.photo_id, &entry.metadata_access)?;
     }
 
     upsert_photo_changes(db_tx, &entry.photo_id)?;
@@ -870,9 +875,7 @@ pub fn edit_photo_metadata(
         })?;
 
     // Same transaction as the ciphertext — see edit_photo_content.
-    for access in &entry.metadata_access {
-        upsert_metadata_access_row(db_tx, &entry.photo_id, access)?;
-    }
+    replace_metadata_access(db_tx, &entry.photo_id, &entry.metadata_access)?;
 
     upsert_photo_changes(db_tx, &entry.photo_id)?;
 
@@ -1064,16 +1067,17 @@ pub fn query_changes(
     since_height: u64,
     limit: u64,
 ) -> Result<Vec<ChangeRow>, DatabaseError> {
+    let held = hopnet_projection::user_keys::openable_by("?1");
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT pc.photo_id, pc.changed_at_height,
                     p.id, p.library_id, p.uploaded_by, p.encrypted_metadata,
                     p.metadata_nonce, p.deleted_at, p.deleted_by,
-                    pma.grant
+                    (SELECT a.grant FROM photo_metadata_access a
+                     WHERE a.photo_id = pc.photo_id AND a.recipient_key_id IN {held}
+                     LIMIT 1) AS metadata_grant
              FROM photo_changes pc
              LEFT JOIN photos p ON p.id = pc.photo_id
-             LEFT JOIN photo_metadata_access pma
-                 ON pma.photo_id = pc.photo_id AND pma.user_id = ?1
              WHERE pc.changed_at_height > ?2
                -- Active photos: scoped to users with a metadata_access row.
                -- Hard-deleted photos (p.id IS NULL): the photo + access rows
@@ -1082,7 +1086,7 @@ pub fn query_changes(
                -- tombstone expiry. photo_id alone (a UUIDv7 handle) carries
                -- no content — the encrypted metadata and resources were
                -- deleted.
-               AND (pma.photo_id IS NOT NULL OR p.id IS NULL)
+               AND (metadata_grant IS NOT NULL OR p.id IS NULL)
                -- Shared photos additionally require MEMBERSHIP: access-row
                -- existence alone is not the read grant for library photos
                -- (pre-staged invitee wraps must stay inert until accept,
@@ -1095,7 +1099,7 @@ pub fn query_changes(
                                  AND m.user_id = ?1))
              ORDER BY pc.changed_at_height ASC, pc.photo_id ASC
              LIMIT ?3",
-        )
+        ))
         .map_err(|e| {
             tracing::error!("query_changes prepare: {e}");
             DatabaseError::classified(&e, DatabaseError::RecallError)
@@ -1126,18 +1130,18 @@ pub fn query_changes(
         let boundary_height = boundary.changed_at_height;
         let boundary_photo_id = boundary.photo_id.clone();
         let mut boundary_stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT pc.photo_id, pc.changed_at_height,
                         p.id, p.library_id, p.uploaded_by, p.encrypted_metadata,
                         p.metadata_nonce, p.deleted_at, p.deleted_by,
-                        pma.grant
+                        (SELECT a.grant FROM photo_metadata_access a
+                         WHERE a.photo_id = pc.photo_id AND a.recipient_key_id IN {held}
+                         LIMIT 1) AS metadata_grant
                  FROM photo_changes pc
                  LEFT JOIN photos p ON p.id = pc.photo_id
-                 LEFT JOIN photo_metadata_access pma
-                     ON pma.photo_id = pc.photo_id AND pma.user_id = ?1
                  WHERE pc.changed_at_height = ?2
                    AND pc.photo_id > ?3
-                   AND (pma.photo_id IS NOT NULL OR p.id IS NULL)
+                   AND (metadata_grant IS NOT NULL OR p.id IS NULL)
                    -- Same membership gate as the main statement — a capped
                    -- batch must not leak shared rows at the boundary.
                    AND (p.id IS NULL OR p.library_id IS NULL
@@ -1145,7 +1149,7 @@ pub fn query_changes(
                                    WHERE m.library_id = p.library_id
                                      AND m.user_id = ?1))
                  ORDER BY pc.photo_id ASC",
-            )
+            ))
             .map_err(|e| {
                 tracing::error!("query_changes boundary prepare: {e}");
                 DatabaseError::classified(&e, DatabaseError::RecallError)
@@ -1229,6 +1233,7 @@ mod tests {
     use crate::envelopes::{PhotoAddEntry, PhotoResourceOp};
     use hopnet_common::Blake3Hash;
     use hopnet_crypto::Custody;
+    use hopnet_projection::user_keys::test_support::{add_kem_key, create_table, test_kem_key};
     use rusqlite::Connection;
 
     /// The substrate apply context every blob-writing test hands down
@@ -1248,7 +1253,8 @@ mod tests {
              CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);",
         )
         .unwrap();
-        hopnet_projection::user_keys::test_support::create_table(&conn);
+        create_table(&conn);
+        add_kem_key(&conn, 1, 0, &test_kem_key(1));
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         crate::db::CHAIN.install(&conn).unwrap();
         conn.execute(
@@ -1691,6 +1697,7 @@ mod tests {
     #[test]
     fn query_changes_gates_shared_photos_on_membership() {
         let conn = fixture();
+        add_kem_key(&conn, 2, 0, &test_kem_key(2));
         conn.execute(
             "INSERT INTO users (user_id, x25519_pubkey) VALUES (2, x'02')",
             [],
@@ -1719,9 +1726,9 @@ mod tests {
         for uid in [1, 2] {
             conn.execute(
                 "INSERT INTO photo_metadata_access
-                   (photo_id, user_id, grant)
+                   (photo_id, recipient_key_id, grant)
                  VALUES (?1, ?2, ?3)",
-                rusqlite::params![photo_id, uid, test_grant(uid, 0, 0)],
+                rusqlite::params![photo_id, test_kem_key(uid).key_id(), test_grant(uid, 0, 0)],
             )
             .unwrap();
         }
@@ -1750,9 +1757,9 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO photo_metadata_access
-               (photo_id, user_id, grant)
-             VALUES (?1, 2, ?2)",
-            rusqlite::params![filler, test_grant(2, 0, 0)],
+               (photo_id, recipient_key_id, grant)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![filler, test_kem_key(2).key_id(), test_grant(2, 0, 0)],
         )
         .unwrap();
         conn.execute(
@@ -1769,6 +1776,56 @@ mod tests {
         assert_eq!(capped[0].photo_id, filler);
     }
 
+    // Impact: an edit gives the metadata a new key. A wrap left under an older
+    // key of the reader would then open to the wrong one, and might be picked.
+    // Should: find a photo under whichever key of the user it is wrapped to,
+    // and keep only the new wrap when an edit re-keys it.
+    #[test]
+    fn photos_are_read_across_a_rotation_and_edits_leave_no_old_wrap() {
+        let conn = fixture();
+        let photo_id = CustomUUID::new(None);
+        conn.execute(
+            "INSERT INTO photos (id, uploaded_by, encrypted_metadata, metadata_nonce)
+             VALUES (?1, 1, x'00', x'00')",
+            [&photo_id],
+        )
+        .unwrap();
+        let wrap = |key: i32, marker| MetadataAccessEntry {
+            user_id: 1,
+            grant: test_grant(key, marker, 0),
+        };
+        let edit = |entry, operation| {
+            let tx = conn.unchecked_transaction().unwrap();
+            let payload = crate::envelopes::PhotoEditMetadataEntry {
+                photo_id: photo_id.clone(),
+                encrypted_metadata: b"meta".to_vec(),
+                metadata_nonce: [0; 12],
+                operation_id: CustomUUID::retention_cutoff(operation),
+                metadata_access: vec![entry],
+            };
+            edit_photo_metadata(&tx, &payload, 1).unwrap();
+            tx.commit().unwrap();
+        };
+        let grants = || -> Vec<Option<hopnet_crypto::Grant>> {
+            let rows = query_changes(&conn, 1, 0, 500).unwrap();
+            rows.into_iter().map(|row| row.metadata_grant).collect()
+        };
+
+        edit(wrap(1, 0xA0), 3);
+        // User 1 rotates: their new key is `[9; 32]`.
+        add_kem_key(&conn, 1, 1, &test_kem_key(9));
+        assert_eq!(grants(), [Some(test_grant(1, 0xA0, 0))]);
+
+        edit(wrap(9, 0xA1), 2);
+        assert_eq!(grants(), [Some(test_grant(9, 0xA1, 0))]);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photo_metadata_access", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     #[test]
     fn query_changes_extends_through_boundary_height() {
         let conn = fixture();
@@ -1783,9 +1840,9 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO photo_metadata_access
-                    (photo_id, user_id, grant)
-                 VALUES (?1, 1, ?2)",
-                rusqlite::params![photo_id, test_grant(1, 1, 2)],
+                    (photo_id, recipient_key_id, grant)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![photo_id, test_kem_key(1).key_id(), test_grant(1, 1, 2)],
             )
             .unwrap();
             conn.execute(
