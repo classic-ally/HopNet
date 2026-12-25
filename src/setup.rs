@@ -298,6 +298,10 @@ pub async fn process_join_info(
         return Err(format!("Failed to initialize joining node database: {e:?}"));
     }
 
+    // Before setup reads as complete, or the page would offer a login that
+    // can't work yet.
+    app_state.first_join.start();
+
     // Mark setup complete — the peer directory switches to strict mode
     app_state
         .setup_complete
@@ -309,6 +313,12 @@ pub async fn process_join_info(
     tracing::info!("Node {node_id} setup initiated, catch-up running in background");
 
     Ok(())
+}
+
+fn is_member(app_state: &AppState, node_id: i32) -> bool {
+    app_state.db_pool.get().is_ok_and(|conn| {
+        crate::db::consensus::get_node_owner(&conn, node_id).is_ok_and(|owner| owner.is_some())
+    })
 }
 
 /// Run the malachite join bootstrap in the background: trusted height-0
@@ -324,6 +334,8 @@ pub fn spawn_join_bootstrap(app_state: &AppState, join_info: crate::types::JoinI
     const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
     use crate::consensus::malachite::engine::{JoinError, bootstrap_join};
 
+    // Here too for a join resumed at boot, before its page is served.
+    app_state.first_join.start();
     let app_state = app_state.clone();
     tokio::spawn(async move {
         let db_path = crate::db::shared::get_database_path();
@@ -343,7 +355,8 @@ pub fn spawn_join_bootstrap(app_state: &AppState, join_info: crate::types::JoinI
                 // node to fresh (the OnceCells and the adopted magic wedge
                 // THIS process; the DB row and the pending file are the only
                 // persistent writes).
-                Err(JoinError::AnchorMismatch { installed, entered }) => {
+                Err(e @ JoinError::AnchorMismatch { installed, entered }) => {
+                    app_state.first_join.attempt_failed(&e);
                     if let Err(e) = setup::rollback_joining_node(app_state.db_pool.get()) {
                         tracing::error!("join rollback failed: {e:?} — wipe the data dir manually");
                     }
@@ -363,12 +376,19 @@ pub fn spawn_join_bootstrap(app_state: &AppState, join_info: crate::types::JoinI
                     );
                     return;
                 }
-                Err(JoinError::Other(e)) => {
+                Err(e) => {
                     tracing::warn!(
                         retry_s = retry.as_secs(),
                         "Join bootstrap attempt failed for node {node_id} (retrying): {e}"
                     );
-                    crate::regenesis::join::record_join_failure(&e);
+                    crate::regenesis::join::record_join_failure(&e.to_string());
+                    app_state.first_join.attempt_failed(&e);
+                    // Its own row is what says a join is over
+                    // (`startup_identity`): the accounts are there too, and
+                    // the final sync must not keep people out.
+                    if is_member(&app_state, node_id) {
+                        app_state.first_join.finish();
+                    }
                     tokio::time::sleep(retry).await;
                     retry = (retry * 2).min(RETRY_MAX);
                 }
@@ -386,6 +406,7 @@ pub fn spawn_join_bootstrap(app_state: &AppState, join_info: crate::types::JoinI
             crate::version::effective_running_code(),
         );
         clear_pending_join(&db_path);
+        app_state.first_join.finish();
 
         // Mesh-initiated seating (RFC-CONSENSUS-002 S5): the joining node
         // never requests a seat — it registers, syncs, answers probes, and

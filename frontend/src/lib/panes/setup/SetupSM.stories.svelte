@@ -15,6 +15,7 @@
           'create-network',
           'confirm',
           'join-qr',
+          'joining',
           'passphrase-display',
           'passphrase-verify'
         ],
@@ -29,8 +30,8 @@
         description: {
           component:
             'The full setup flow, driven end to end against a mock API — no backend required. ' +
-            'Both branches are walkable: create runs through the passphrase ceremony, join ends ' +
-            'at the pairing QR. The mock adds latency so the spinners and disabled states are visible.'
+            'Both branches are walkable: create runs through the passphrase ceremony, join goes ' +
+            'from the pairing QR to the join itself. The mock adds latency so the spinners and disabled states are visible.'
         }
       }
     }
@@ -76,6 +77,21 @@
 />
 
 <Story name="Join — Pairing QR" {template} args={{ step: 'join-qr', computername: 'laptop' }} />
+
+<!-- The pairing screen notices that the node was added, and hands over. -->
+{#snippet pairing(args)}
+  <div class="min-h-screen bg-base p-6 flex items-center justify-center">
+    <div class="w-full max-w-md">
+      <SetupSM
+        api={mockSetupApi({ setUpAfter: 1, joining: [{ stage: 'downloading', percent: 12 }] })}
+        onComplete={() => console.log('Joined — the real app reloads here')}
+        step="join-qr"
+      />
+    </div>
+  </div>
+{/snippet}
+
+<Story name="Join — Added By A Peer" template={pairing} args={{}} />
 
 <!-- Failure paths: the two the flow actually distinguishes. -->
 {#snippet failing(args)}

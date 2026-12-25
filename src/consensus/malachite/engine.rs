@@ -514,6 +514,13 @@ pub enum JoinError {
         installed: [u8; 32],
         entered: [u8; 4],
     },
+    /// The mesh runs another version than this binary. Retried like any
+    /// other failure, typed so that the node's page can say so.
+    VersionMismatch {
+        epoch: u64,
+        required: u32,
+        running: u32,
+    },
     Other(String),
 }
 
@@ -535,6 +542,16 @@ impl std::fmt::Display for JoinError {
             JoinError::AnchorMismatch { .. } => {
                 write!(f, "fetched mesh identity does not match the entered code")
             }
+            JoinError::VersionMismatch {
+                epoch,
+                required,
+                running,
+            } => write!(
+                f,
+                "epoch {epoch} requires version {} (running {})",
+                crate::version::format_code(*required),
+                crate::version::format_code(*running),
+            ),
             JoinError::Other(s) => write!(f, "{s}"),
         }
     }
@@ -560,7 +577,7 @@ async fn epoch_join(
     )
     .await
     .map_err(|e| match e {
-        JoinError::AnchorMismatch { .. } => e,
+        JoinError::AnchorMismatch { .. } | JoinError::VersionMismatch { .. } => e,
         JoinError::Other(s) => JoinError::Other(format!("epoch join: {s}")),
     })
 }
@@ -613,12 +630,13 @@ pub async fn bootstrap_join(
                 Err(JoinError::Other(j)) => {
                     return Err(JoinError::Other(format!("genesis fetch: {e}; {j}")));
                 }
-                Err(mismatch) => return Err(mismatch),
+                Err(typed) => return Err(typed),
             },
         }
     };
 
     if let Some((block, cert)) = genesis {
+        app_state.first_join.importing();
         let profile = QuorumProfile::parse(&join_info.quorum_profile)
             .ok_or_else(|| format!("unknown quorum profile {:?}", join_info.quorum_profile))?;
 

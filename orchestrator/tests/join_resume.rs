@@ -76,9 +76,13 @@ async fn registered(node: &NodeInfo) -> Result<Vec<(i64, String)>> {
     Ok(rows)
 }
 
-/// `GET /api/setup` on a node nobody can log in to yet: the status (404
-/// while it can still be set up) and its key.
-async fn setup_state(docker: &Docker, mesh_id: u32, node_id: u32) -> Result<(StatusCode, String)> {
+/// GET a public route of a node nobody can log in to yet.
+async fn public_get(
+    docker: &Docker,
+    mesh_id: u32,
+    node_id: u32,
+    path: &str,
+) -> Result<reqwest::Response> {
     let runtime = crate::sys::detect_runtime(docker).await?;
     let start = Instant::now();
     loop {
@@ -88,19 +92,44 @@ async fn setup_state(docker: &Docker, mesh_id: u32, node_id: u32) -> Result<(Sta
             .find(|(id, _, _)| *id == node_id);
         if let Some((_, host, port)) = address
             && let Ok(resp) = crate::insecure_client()
-                .get(format!("https://{host}:{port}/api/setup"))
+                .get(format!("https://{host}:{port}{path}"))
                 .timeout(Duration::from_secs(3))
                 .send()
                 .await
         {
-            return Ok((resp.status(), resp.text().await?.trim().to_string()));
+            return Ok(resp);
         }
         anyhow::ensure!(
             start.elapsed() < Duration::from_secs(60),
-            "node {node_id} never answered /api/setup"
+            "node {node_id} never answered {path}"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// `GET /api/setup`: the status (404 while the node can still be set up)
+/// and its key.
+async fn setup_state(docker: &Docker, mesh_id: u32, node_id: u32) -> Result<(StatusCode, String)> {
+    let resp = public_get(docker, mesh_id, node_id, "/api/setup").await?;
+    Ok((resp.status(), resp.text().await?.trim().to_string()))
+}
+
+/// What the node's page shows of its first join; null when there is none.
+async fn joining(docker: &Docker, mesh_id: u32, node_id: u32) -> Result<serde_json::Value> {
+    let resp = public_get(docker, mesh_id, node_id, "/api/health").await?;
+    Ok(resp.json::<serde_json::Value>().await?["joining"].take())
+}
+
+/// Wait for the page of a node whose attempts fail to say so.
+async fn shows_retrying(docker: &Docker, mesh_id: u32, node_id: u32) -> Result<bool> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        if joining(docker, mesh_id, node_id).await?["stage"] == "retrying" {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(false)
 }
 
 fn joiner(node_id: u32) -> NodeInfo {
@@ -221,10 +250,12 @@ impl TestScenario for JoinResume {
         let first = nodes.len() as u32;
         crate::add_nodes_to_mesh(&docker, mesh_id, 1, runtime).await?;
         let retrying = wait_for_log(&docker, mesh_id, first, "attempt failed").await?;
+        let shown = shows_retrying(&docker, mesh_id, first).await?;
         let (_, key) = setup_state(&docker, mesh_id, first).await?;
         stop_node(&docker, mesh_id, first).await?;
         start_node(&docker, mesh_id, first).await?;
         let resumed = wait_for_log(&docker, mesh_id, first, "has not finished joining").await?;
+        let shown_again = shows_retrying(&docker, mesh_id, first).await?;
         let (status, key_after) = setup_state(&docker, mesh_id, first).await?;
         print_and_add_check(
             &mut result,
@@ -239,6 +270,15 @@ impl TestScenario for JoinResume {
             },
         );
 
+        print_and_add_check(
+            &mut result,
+            Check {
+                name: "Its page says it is still trying, before and after the restart".to_string(),
+                passed: shown && shown_again,
+                detail: Some(format!("before: {shown}, after: {shown_again}")),
+            },
+        );
+
         serve_snapshot(&docker, mesh_id, &mesh, true).await?;
         let node = reauth_node(&docker, mesh_id, &joiner(first)).await?;
         let joined = wait_for_epoch(&node, "2", Duration::from_secs(120)).await?;
@@ -248,6 +288,16 @@ impl TestScenario for JoinResume {
                 name: "It joins by itself once the snapshot is served".to_string(),
                 passed: joined,
                 detail: None,
+            },
+        );
+        // Logged in by `reauth_node` above, so the join has let people in.
+        let left = joining(&docker, mesh_id, first).await?;
+        print_and_add_check(
+            &mut result,
+            Check {
+                name: "Its page is back to an ordinary login".to_string(),
+                passed: left.is_null(),
+                detail: Some(left.to_string()),
             },
         );
         mesh.push(node);

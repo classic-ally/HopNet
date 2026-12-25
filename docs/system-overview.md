@@ -740,7 +740,7 @@ Cross-platform desktop application providing file management and network adminis
 
 - [x] Tauri-based desktop application (Windows, macOS, Linux)
 - [x] Svelte frontend with reactive file browser
-- [x] QR code-based network joining workflow
+- [x] QR code-based network joining workflow; a joining node's page shows its progress until people can log in, and the pairing screen notices the node being added (#66)
 - [x] File upload/download with progress tracking
 - [x] Node management and network status monitoring
 - [x] User authentication and session management

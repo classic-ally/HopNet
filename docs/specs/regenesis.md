@@ -769,6 +769,13 @@ protocol it checks.
     code and adding it from the mesh redelivers `JoinInfo` with the node
     id it already has: `POST /nodes` answers 200, commits nothing, and
     refuses (409) another user's node or one that is already a member.
+  - **Its page shows how far it is, since nobody can log in yet**: the
+    accounts arrive with the snapshot. `GET /api/health` carries `joining`
+    (`src/first_join.rs`), a stage and the download's percentage, until the
+    join lands or the node's own `nodes` row is there; the SPA shows it in
+    place of login, and `POST /login` answers 503. The route is public, so
+    peers, sizes, versions and errors stay in the logs. A straggler's
+    rejoin is not shown: its people can log in.
   - A joiner on the wrong version keeps retrying and names the version it
     needs; it can't stage one itself before it has joined.
   - **Overlap rule, and its floor.** `count_trusted_signers` (new,

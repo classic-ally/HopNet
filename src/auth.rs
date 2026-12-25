@@ -156,6 +156,15 @@ pub async fn sign_in(
         status_code: StatusCode::SERVICE_UNAVAILABLE,
     })?;
 
+    // The accounts arrive with the mesh's state: until then every passphrase
+    // would read as wrong.
+    if app_state.first_join.progress().is_some() {
+        return Err(AuthError {
+            message: "Still joining the network".into(),
+            status_code: StatusCode::SERVICE_UNAVAILABLE,
+        });
+    }
+
     // Look up user
     let db_user = db::users::get_user_by_username(app_state.db_pool.get(), user_data.username)
         .map_err(|_| AuthError {
@@ -548,6 +557,35 @@ pub fn decrypt_wrapped_file_key(
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    // Impact: the accounts arrive with the mesh's state, so a right
+    // passphrase used to be answered "invalid" for as long as that took.
+    // Should: say the node isn't ready while its first join runs.
+    // Should: judge the credentials once the join is over.
+    #[test]
+    fn login_waits_for_the_first_join() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let node = crate::consensus::tests::MockNode::new(4);
+        node.app_state.node_id.set(4).ok();
+        let login = || {
+            rt.block_on(sign_in(
+                State(node.app_state.clone()),
+                Json(SignInData {
+                    username: "nobody".into(),
+                    passphrase: "wrong".into(),
+                    remember_me: None,
+                }),
+            ))
+            .err()
+            .map(|e| e.status_code)
+        };
+        node.app_state.first_join.start();
+        assert_eq!(login(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        node.app_state.first_join.finish();
+        assert_eq!(login(), Some(StatusCode::UNAUTHORIZED));
+    }
 
     #[test]
     fn test_wrap_unwrap_round_trip() {

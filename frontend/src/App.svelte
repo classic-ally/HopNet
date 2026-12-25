@@ -3,6 +3,8 @@
   import { fade } from 'svelte/transition';
   import Setup from './lib/panes/setup/SetupSM.svelte';
   import LoginPane from './lib/panes/setup/LoginPane.svelte';
+  import JoinProgress from './lib/panes/setup/JoinProgress.svelte';
+  import { liveSetupApi, type JoinProgress as Progress } from './lib/api/setup';
   import BackendError from './lib/BackendError.svelte';
   import StatusSpinner from './lib/primitives/StatusSpinner.svelte';
   import { mergeStatusWords } from './lib/primitives/statusWords';
@@ -15,7 +17,8 @@
   // user doesn't see a flash of the Welcome page on fast backends. A
   // separate splash is shown only if the probe takes longer than
   // SPLASH_AFTER_MS — keeps fast-path renders silent.
-  let currentComponent: 'loading' | 'setup' | 'operation' | 'error' = 'loading';
+  let currentComponent: 'loading' | 'setup' | 'joining' | 'operation' | 'error' = 'loading';
+  let joining: Progress | undefined;
   let showSplash = false;
   let username = '';
   let passphrase = '';
@@ -31,17 +34,28 @@
   const PROBE_TIMEOUT_MS = 8000;
   const SPLASH_WORDS = mergeStatusWords();
 
-  // are we set up?
-  onMount(async () => {
-    router.init();
+  /**
+   * Which screen this node calls for. Again after a join: its end may be a
+   * login, or a fresh setup if the node was restarted out of a failed one.
+   */
+  async function probe() {
     const splashTimer = setTimeout(() => { showSplash = true; }, SPLASH_AFTER_MS);
     const controller = new AbortController();
     const probeTimer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/setup`, { signal: controller.signal });
+      const [response, status] = await Promise.all([
+        fetch(`${API_BASE_URL}/setup`, { signal: controller.signal }),
+        liveSetupApi.fetchJoinStatus(),
+      ]);
 
-      if (response.status === 404) {
+      // Before the /setup answer: a join that failed for good reads there as a
+      // node to set up, which it only is after a restart. A status that can't
+      // be had falls through to what /setup says.
+      if (status.ok && status.joining) {
+        joining = status.joining;
+        currentComponent = 'joining';
+      } else if (response.status === 404) {
         currentComponent = 'setup';
         router.replace('/setup');
       } else if (response.status === 200) {
@@ -72,6 +86,11 @@
       clearTimeout(probeTimer);
       showSplash = false;
     }
+  }
+
+  onMount(() => {
+    router.init();
+    void probe();
   });
 </script>
 
@@ -86,6 +105,8 @@
       {/if}
     {:else if currentComponent === 'setup'}
       <div in:fade={ANIM_ROUTE}><Setup/></div>
+    {:else if currentComponent === 'joining'}
+      <div in:fade={ANIM_ROUTE}><JoinProgress initial={joining} onDone={probe}/></div>
     {:else if currentComponent === 'operation'}
       {#if token}
         <div in:fade={ANIM_ROUTE}><Interface /></div>

@@ -368,8 +368,9 @@ binary is the unit of truth, and its envelope is its certificate.
   - connects to the node's own TLS port on loopback, pinning the SPKI
     stored in its `tls/` directory, and asks `GET /api/health`:
     unauthenticated (the JWT key is minted per boot, so no outside
-    process could hold a token), so it says only the version and
-    whether the node is parked, never why; exit 0 when the node
+    process could hold a token), so it says only the version,
+    whether the node is parked, never why, and how far a first join has
+    got (`joining`: a stage and a percentage); exit 0 when the node
     answers (a 503 from the load-shed gate counts), 1 otherwise
   - a parked node answers, so it is healthy: parking is a state for a
     human, and an auto-heal tool restarting it would only lose the park's

@@ -616,6 +616,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 restart_signal: Arc::new(tokio::sync::Notify::new()),
                 epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 epoch_join_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                first_join: Arc::default(),
                 runtime: tokio::runtime::Handle::current(),
                 change_tx: tokio::sync::broadcast::channel(16).0,
                 photos_host: Arc::new(photos::PhotosHost::new()),

@@ -3,14 +3,17 @@
 //! The image's healthcheck: is the node answering on its own TLS port?
 //! Unauthenticated on purpose (a JWT key is minted per boot, so no
 //! outside process could hold one), and therefore says only the version
-//! and whether the node is parked, never why: the reason stays behind
-//! auth in `regenesis-status`. A parked node is healthy: parking is a
+//! and whether the node is parked, never why (the reason stays behind
+//! auth in `regenesis-status`), and how far a first join has got, for the
+//! page of a node nobody can log in to yet. A parked node is healthy: parking is a
 //! state for a human, and an auto-heal restart would only lose its logs.
 
 use std::time::Duration;
 
-use axum::Json;
+use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
+
+use crate::first_join::JoinProgress;
 
 /// The node's own TLS port unless `HOPNET_HTTPS_PORT` moves it (as in
 /// `main.rs`).
@@ -21,13 +24,17 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub struct HealthView {
     pub version: String,
     pub parked: bool,
+    /// A node still on its first join, which nobody can log in to yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joining: Option<JoinProgress>,
 }
 
 /// `GET /api/health`.
-pub async fn get_health() -> Json<HealthView> {
+pub async fn get_health(State(app_state): State<crate::AppState>) -> Json<HealthView> {
     Json(HealthView {
         version: crate::version::running_version_str().to_string(),
         parked: crate::regenesis::boot::boundary_error().is_some(),
+        joining: app_state.first_join.progress(),
     })
 }
 
@@ -77,5 +84,41 @@ async fn check() -> Result<String, String> {
         // The load-shed gate: busy, but answering.
         reqwest::StatusCode::SERVICE_UNAVAILABLE => Ok("answering, shedding load".into()),
         status => Err(format!("answered {status}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::tests::MockNode;
+
+    // Impact: anyone who can reach the node reads this, logged in or not.
+    // Should: give a joining node's stage and percentage.
+    // Should not: say anything else about the join, nor mention one when
+    // there is none.
+    #[test]
+    fn health_says_only_how_far_a_first_join_is() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let node = MockNode::new(4);
+        let joining = || {
+            let Json(view) = rt.block_on(get_health(State(node.app_state.clone())));
+            serde_json::to_value(view).unwrap().get("joining").cloned()
+        };
+        assert_eq!(joining(), None);
+
+        node.app_state.first_join.start();
+        assert_eq!(
+            joining(),
+            Some(serde_json::json!({ "stage": "connecting" }))
+        );
+        node.app_state.first_join.downloading(62, 100);
+        assert_eq!(
+            joining(),
+            Some(serde_json::json!({ "stage": "downloading", "percent": 62 }))
+        );
+        node.app_state.first_join.finish();
+        assert_eq!(joining(), None);
     }
 }

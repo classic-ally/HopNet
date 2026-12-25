@@ -1,4 +1,4 @@
-import { TRANSPORT_FAILURE, type SetupApi } from './setup';
+import { TRANSPORT_FAILURE, type JoinProgress, type SetupApi } from './setup';
 
 /**
  * An in-memory `SetupApi` for stories and component tests. Nothing in the app
@@ -33,6 +33,13 @@ export interface MockSetupOptions {
      * messages.
      */
     failWith?: number;
+    /**
+     * What successive `fetchJoinStatus` calls answer; the last one repeats.
+     * `null` is a node that isn't joining.
+     */
+    joining?: (JoinProgress | null)[];
+    /** `fetchPubkey` reports a network from this call on (0 = the first). */
+    setUpAfter?: number;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -43,6 +50,8 @@ export function mockSetupApi(options: MockSetupOptions = {}): SetupApi {
         passphrase = MOCK_PASSPHRASE,
         pubkey = MOCK_PUBKEY,
         failWith,
+        joining = [null],
+        setUpAfter = Infinity,
     } = options;
 
     async function gate(): Promise<{ ok: false; status: number; detail?: string } | null> {
@@ -53,15 +62,24 @@ export function mockSetupApi(options: MockSetupOptions = {}): SetupApi {
             : { ok: false, status: failWith };
     }
 
+    let statusCalls = 0;
+    let pubkeyCalls = 0;
+
     return {
         async createNetwork() {
             return (await gate()) ?? { ok: true, passphrase };
         },
         async fetchPubkey() {
-            return (await gate()) ?? { ok: true, pubkey };
+            return (await gate()) ?? { ok: true, pubkey, setUp: pubkeyCalls++ >= setUpAfter };
         },
         async submitJoinCode() {
             return (await gate()) ?? { ok: true };
+        },
+        async fetchJoinStatus() {
+            const failure = await gate();
+            if (failure) return failure;
+            const at = Math.min(statusCalls++, joining.length - 1);
+            return { ok: true, joining: joining[at] };
         },
         async login() {
             return (await gate()) ?? { ok: true, token: MOCK_TOKEN };
