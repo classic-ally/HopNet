@@ -204,9 +204,20 @@ impl AppState {
         Ok(entry)
     }
 
-    /// Give a user a session, and start the re-key worker it feeds.
+    /// Give a user a session.
     pub async fn open_session(&self, user_id: i32, session: auth::SessionEntry) {
+        let custody = session.custody.clone();
         self.session_store.write().await.insert(user_id, session);
+        self.session_opened(user_id, custody).await;
+    }
+
+    /// After a session is stored: start the re-key worker it feeds, and hand its
+    /// keys to a photo sync still running on those of an older one.
+    pub(crate) async fn session_opened(&self, user_id: i32, custody: Arc<hopnet_crypto::KeyRing>) {
+        let photos = &self.photos_host;
+        if let Err(e) = photos.renew(user_id, custody, self.clone()).await {
+            tracing::warn!(%user_id, "photos did not restart: {e}");
+        }
         self.rekey.start(self, user_id).await;
     }
 
@@ -220,7 +231,7 @@ impl AppState {
         if stale {
             store.remove(&user_id);
             drop(store);
-            self.photos_host.shutdown(user_id).await;
+            self.photos_host.shutdown_older(user_id, newest).await;
             self.rekey.poke(user_id).await;
         }
     }

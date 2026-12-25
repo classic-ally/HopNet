@@ -498,6 +498,43 @@ fn a_worker_lives_as_long_as_the_session() {
     );
 }
 
+// Impact: a passphrase is changed on one node. On the others nobody may ask
+// for anything for hours, while their workers hold keys that open nothing new.
+// Should: end a session once the passphrase was changed elsewhere.
+// Should not: end one opened since.
+#[test]
+fn a_worker_ends_a_session_older_than_the_passphrase() {
+    let state = create_test_app_state();
+    let user = insert_user(
+        &mut state.db_pool.get().unwrap(),
+        &UserCustody::from_keychain(&IDENTITY),
+    );
+    let open = async |custody| {
+        let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let session = crate::auth::SessionEntry::new(custody, expires_at).unwrap();
+        state.open_session(user, session).await;
+    };
+    let is_open = async || state.session_store.read().await.contains_key(&user);
+    state.runtime.block_on(async {
+        open(UserCustody::from_keychain(&IDENTITY)).await;
+        rotate(&mut state.db_pool.get().unwrap(), user);
+        state.rekey.poke(user).await;
+        let ended = async {
+            while is_open().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), ended)
+            .await
+            .expect("the outdated session ends");
+
+        open(rotated_custody()).await;
+        state.rekey.poke(user).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(is_open().await);
+    });
+}
+
 // Impact: two nodes may change one user's passphrase at once, and a root minted
 // from one that is no longer the newest would cut off everything after it.
 // Should: start the next generation, once.

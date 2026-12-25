@@ -16,6 +16,8 @@ pub struct UserSidecarState {
     pub db: Arc<tokio::sync::Mutex<SidecarDb>>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     handle: tokio::task::JoinHandle<()>,
+    /// Of the root its keys come from.
+    generation: u32,
 }
 
 pub struct PhotosHost {
@@ -82,22 +84,43 @@ impl PhotosHost {
         }
     }
 
-    /// Give a running sync worker new keys. The sidecar carries on from its
-    /// cursor; a user without one still has none.
-    pub async fn restart(
+    /// Give a running sync worker the keys of a session opened since. The
+    /// sidecar carries on from its cursor; a user without one still has none.
+    pub async fn renew(
         &self,
         user_id: i32,
         ring: Arc<hopnet_crypto::KeyRing>,
         app_state: crate::AppState,
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
-        let Some(state) = self.states.write().await.remove(&user_id) else {
-            return Ok(());
+        let newest = ring.user().generation();
+        if self.stop_older(user_id, newest).await {
+            let state = open_sidecar_state(user_id, ring, app_state)?;
+            self.states.write().await.insert(user_id, state);
+        }
+        Ok(())
+    }
+
+    /// Stop the sync worker if its keys are from before generation `newest`.
+    pub async fn shutdown_older(&self, user_id: i32, newest: u32) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_older(user_id, newest).await;
+    }
+
+    /// Under the lifecycle lock. Whether there was one to stop.
+    async fn stop_older(&self, user_id: i32, newest: u32) -> bool {
+        let older = {
+            let mut states = self.states.write().await;
+            match states.get(&user_id) {
+                Some(state) if state.generation < newest => states.remove(&user_id),
+                _ => None,
+            }
+        };
+        let Some(state) = older else {
+            return false;
         };
         stop_sidecar_state(state).await;
-        let state = open_sidecar_state(user_id, ring, app_state)?;
-        self.states.write().await.insert(user_id, state);
-        Ok(())
+        true
     }
 
     pub async fn get_db(&self, user_id: i32) -> Option<Arc<tokio::sync::Mutex<SidecarDb>>> {
@@ -147,21 +170,31 @@ fn open_sidecar_state(
     let db_pool = app_state.db_pool.clone();
     let db = Arc::new(tokio::sync::Mutex::new(db));
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let generation = ring.user().generation();
     let handle = tokio::spawn(sync_worker(user_id, ring, db.clone(), db_pool, shutdown_rx));
     Ok(UserSidecarState {
         db,
         shutdown,
         handle,
+        generation,
     })
 }
 
-/// Hold the group keys the rows just read may be sealed to. After reading them:
-/// a photo that does not open is not tried again until it changes.
+/// Hold the group keys the rows just read may be sealed to, or refuse if the
+/// user has changed their passphrase since: rows may be sealed to keys only a
+/// new session has. After reading them: a photo that does not open is not tried
+/// again until it changes.
 fn refresh_ring(
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    user_id: i32,
     ring: &hopnet_crypto::KeyRing,
 ) -> Result<(), String> {
     let conn = db_pool.get().map_err(|e| format!("pool: {e}"))?;
+    let newest = crate::db::roots::newest_generation(&conn, user_id)
+        .map_err(|e| format!("root generation: {e:?}"))?;
+    if ring.user().generation() < newest {
+        return Err("the passphrase was changed; waiting for a new session".to_string());
+    }
     crate::rekey::refresh_groups(&conn, ring).map_err(|e| format!("group keys: {e:?}"))
 }
 
@@ -170,6 +203,7 @@ async fn stop_sidecar_state(state: UserSidecarState) {
         db: _,
         shutdown,
         handle,
+        generation: _,
     } = state;
     let _ = shutdown.send(());
     let _ = handle.await;
@@ -293,7 +327,7 @@ async fn membership_sync(
                 move || {
                     let page =
                         query::read_library_backfill(&db_pool, user_id, &lib, after.as_ref())?;
-                    refresh_ring(&db_pool, &ring)?;
+                    refresh_ring(&db_pool, user_id, &ring)?;
                     Ok::<_, String>(page)
                 }
             })
@@ -415,7 +449,7 @@ async fn run_one_sync(
         let ring = ring.clone();
         move || {
             let batch = query::read_photo_changes(&db_pool, user_id, cursor)?;
-            refresh_ring(&db_pool, &ring)?;
+            refresh_ring(&db_pool, user_id, &ring)?;
             Ok::<_, String>(batch)
         }
     })
@@ -451,5 +485,117 @@ async fn run_one_sync(
             Err(())
         }
         Ok(Ok(())) => Ok(truncated),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hopnet_common::CustomUUID;
+    use hopnet_crypto::{Custody, KeyRing, SymKey, UserCustody, WrapDomain, seal};
+    use rusqlite::params;
+
+    use super::*;
+    use crate::consensus::tests::create_test_app_state;
+    use crate::db::roots::tests::{IDENTITY, insert_user, rotate, rotated_custody};
+
+    fn ring(custody: UserCustody) -> Arc<KeyRing> {
+        Arc::new(KeyRing::new(Arc::new(custody)))
+    }
+
+    // Impact: signing in again on another node after a passphrase change used
+    // to leave that node's sidecar on the old keys, so it showed no photo added
+    // since until the next sign-out (found by `key-rotation`, 2026-12-25).
+    // Should: hand a running sidecar the keys of a newer session.
+    // Should not: start one for a user who has none, or stop one for an outdated
+    // session that ends after the newer one began.
+    #[test]
+    fn a_new_session_renews_the_sidecar_it_finds() {
+        let state = create_test_app_state();
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_env::lock_env();
+        crate::test_env::set(&guard, "HOPNET_DATA_DIR", dir.path());
+        let user = insert_user(
+            &mut state.db_pool.get().unwrap(),
+            &UserCustody::from_keychain(&IDENTITY),
+        );
+        let open = async |custody| {
+            let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
+            let session = crate::auth::SessionEntry::new(custody, expires_at).unwrap();
+            state.open_session(user, session).await;
+        };
+        let photos = &state.photos_host;
+        let generation = async || photos.states.read().await.get(&user).map(|s| s.generation);
+        state.runtime.block_on(async {
+            open(UserCustody::from_keychain(&IDENTITY)).await;
+            assert_eq!(generation().await, None);
+            let old = ring(UserCustody::from_keychain(&IDENTITY));
+            photos.enable(user, old, state.clone()).await.unwrap();
+            assert_eq!(generation().await, Some(0));
+
+            rotate(&mut state.db_pool.get().unwrap(), user);
+            open(rotated_custody()).await;
+            assert_eq!(generation().await, Some(1));
+            photos.shutdown_older(user, 1).await;
+            assert_eq!(generation().await, Some(1));
+            photos.shutdown(user).await;
+        });
+    }
+
+    // Impact: a sidecar tries each change once. One still running on another
+    // node when its user changed their passphrase met a photo sealed to the new
+    // key, wrote it off, and that node's gallery never showed it again (found
+    // by `release-crossing`, 2026-12-25).
+    // Should: leave changes for the next session once the passphrase changed.
+    // Should not: record a photo as unreadable, or move past it, with old keys.
+    #[test]
+    fn a_sidecar_with_outdated_keys_leaves_photos_for_the_next_session() {
+        let state = create_test_app_state();
+        let mut conn = state.db_pool.get().unwrap();
+        let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+        let stale = ring(UserCustody::from_keychain(&IDENTITY));
+        rotate(&mut conn, user);
+        let fresh = ring(rotated_custody());
+
+        let (id, key) = (CustomUUID::new(None), SymKey::generate());
+        let json = br#"{"date_taken":"2026-12-25T00:00:00Z","media_type":0}"#;
+        let (nonce, metadata) = key.encrypt(json).unwrap();
+        let grant = seal(
+            &WrapDomain::PHOTO_METADATA,
+            id.as_bytes(),
+            &key,
+            &fresh.kem_key(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photos (id, uploaded_by, encrypted_metadata, metadata_nonce)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, user, metadata, nonce],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
+             VALUES (?1, ?2, ?3)",
+            params![id, grant.recipient(), grant],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photo_changes (photo_id, changed_at_height) VALUES (?1, 1)",
+            [&id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let file = tempfile::tempdir().unwrap();
+        let sync = |ring: &Arc<KeyRing>| {
+            let db = SidecarDb::open(file.path().join("s.sqlite"), ring.clone()).unwrap();
+            let db = Arc::new(tokio::sync::Mutex::new(db));
+            let synced = state
+                .runtime
+                .block_on(run_one_sync(user, ring, &db, &state.db_pool, 0));
+            let photo = db.blocking_lock().get_photo(&id).unwrap();
+            (synced, photo.map(|p| p.undecryptable))
+        };
+        assert_eq!(sync(&stale), (Err(()), None));
+        assert_eq!(sync(&fresh), (Ok(false), Some(false)));
     }
 }

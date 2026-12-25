@@ -150,6 +150,7 @@ pub async fn device_token_auth_middleware(
         let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
         let session = auth::SessionEntry::new(custody, expires_at).map_err(unwrap_failed)?;
 
+        let custody = session.custody.clone();
         let inserted = {
             let mut store = app_state.session_store.write().await;
             // Re-check under write lock to avoid overwriting a longer-lived session
@@ -162,7 +163,7 @@ pub async fn device_token_auth_middleware(
             }
         };
         if inserted {
-            app_state.rekey.start(&app_state, device.user_id).await;
+            app_state.session_opened(device.user_id, custody).await;
             tokio::spawn(hopnet_takeout::jobs::maybe_resume_for_user(
                 crate::takeout_host::takeout_state(&app_state),
                 device.user_id,

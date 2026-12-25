@@ -102,6 +102,18 @@ impl RekeyHost {
 async fn worker(app_state: AppState, user_id: i32, wake: Arc<Notify>) {
     let mut empty = None;
     while let Some(custody) = app_state.rekey.custody_or_leave(&app_state, user_id).await {
+        let newest = blocking(&app_state, move |conn| {
+            crate::db::roots::newest_generation(conn, user_id)
+        })
+        .await;
+        if let Ok(newest) = newest
+            && custody.user().generation() < newest
+        {
+            // The passphrase was changed on another node. Only a new session
+            // has the keys from here on.
+            app_state.drop_stale_session(user_id, newest).await;
+            continue;
+        }
         let more = match pass(&app_state, user_id, custody, &mut empty).await {
             Ok(more) => more,
             Err(e) => {

@@ -247,30 +247,46 @@ async fn submit(state: &AppState, user_id: i32, minted: &NewGeneration) -> Resul
     }
 }
 
+/// What the caller has open on this node. Read before the change is decided:
+/// from then on any other request of theirs ends the old session.
+struct Open {
+    until: chrono::DateTime<chrono::Utc>,
+    photos: bool,
+}
+
+impl Open {
+    async fn of(state: &AppState, user_id: i32) -> Self {
+        let session = state.session_store.read().await;
+        Open {
+            until: session
+                .get(&user_id)
+                .map_or_else(chrono::Utc::now, |s| s.expires_at),
+            photos: state.photos_host.is_enabled(user_id).await,
+        }
+    }
+}
+
 /// Continue the caller's session under the new root, and hand their new keys
 /// to what held the old ones. Returns how long the new token lasts, in hours.
 async fn renew_session(
     state: &AppState,
     user_id: i32,
     custody: UserCustody,
+    open: Open,
 ) -> Result<i64, Refusal> {
     let now = chrono::Utc::now();
-    let previous = {
-        let store = state.session_store.read().await;
-        store.get(&user_id).map_or(now, |s| s.expires_at)
-    };
     // The keychain session of the Mac app lasts for years; a token does not.
-    let hours = ((previous - now).num_minutes() / 60 + 1).clamp(1, 24);
-    let expires_at = previous.max(now + chrono::Duration::hours(hours));
+    let hours = ((open.until - now).num_minutes() / 60 + 1).clamp(1, 24);
+    let expires_at = open.until.max(now + chrono::Duration::hours(hours));
     let session = SessionEntry::new(custody, expires_at).map_err(|_| INTERNAL)?;
     let custody = session.custody.clone();
     state.open_session(user_id, session).await;
-    if let Err(e) = state
-        .photos_host
-        .restart(user_id, custody.clone(), state.clone())
-        .await
-    {
-        tracing::warn!("photos of user {user_id} did not restart: {e}");
+    if open.photos {
+        // Another request may have ended it with the old session.
+        let photos = &state.photos_host;
+        if let Err(e) = photos.enable(user_id, custody.clone(), state.clone()).await {
+            tracing::warn!("photos of user {user_id} did not restart: {e}");
+        }
     }
     #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
     crate::auth::keep_owner_signed_in(state, user_id, custody.user()).await;
@@ -287,6 +303,7 @@ pub async fn post_confirm(
     let node_id = state.get_node_id().map_err(|_| INTERNAL)?;
     let passphrase = normalize_passphrase(&body.passphrase);
     let minted = state.rekey.pending.take(user_id, &passphrase).await?;
+    let open = Open::of(&state, user_id).await;
     if let Err(refusal) = submit(&state, user_id, &minted).await {
         if refusal.0 != StatusCode::CONFLICT {
             state.rekey.pending.put(user_id, passphrase, minted).await;
@@ -296,7 +313,7 @@ pub async fn post_confirm(
 
     let generation = minted.custody.generation();
     tracing::info!(%user_id, generation, "passphrase changed");
-    let hours = renew_session(&state, user_id, minted.custody).await?;
+    let hours = renew_session(&state, user_id, minted.custody, open).await?;
     let token = crate::auth::encode_jwt_with_duration(
         node_id.to_string(),
         user_id.to_string(),
