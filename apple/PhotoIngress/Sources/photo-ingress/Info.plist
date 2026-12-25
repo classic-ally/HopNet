@@ -14,9 +14,9 @@
     <key>CFBundleName</key>
     <string>photo-ingress</string>
     <key>CFBundleShortVersionString</key>
-    <string>2026.12.2</string>
+    <string>2026.12.3</string>
     <key>CFBundleVersion</key>
-    <string>20261202</string>
+    <string>20261203</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>HopNet photo ingress: archives your Photos library to storage you control.</string>
 </dict>

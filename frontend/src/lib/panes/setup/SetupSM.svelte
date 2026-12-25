@@ -3,15 +3,15 @@
      * The steps of the setup flow. Two branches lead off `initial`:
      *
      *   create: create-network → confirm → passphrase-display → passphrase-verify
-     *   join:   join-code → join-qr
+     *   join:   join-code → join-qr → joining
      *
      * The join branch starts with the mesh code (RFC-025 S5): entering it
      * is what makes this node reachable over the mesh transport at all,
      * so it must precede the QR step — the other side's Add Node cannot
      * even ping a code-less device. join-qr then waits for a peer on the
-     * other side to accept the pairing; it has no terminal state of its
-     * own. (A page reload re-shows code entry; re-submitting the same
-     * code is idempotent.)
+     * other side to accept the pairing, and joining for the node to have the
+     * network's data. (A page reload during join-qr re-shows code entry;
+     * re-submitting the same code is idempotent.)
      */
     export type SetupStep =
         | 'initial'
@@ -19,6 +19,7 @@
         | 'confirm'
         | 'join-code'
         | 'join-qr'
+        | 'joining'
         | 'passphrase-display'
         | 'passphrase-verify';
 </script>
@@ -29,6 +30,7 @@
     import CreateNetwork from "./CreateNetwork.svelte";
     import InitialSetup from "./InitialSetup.svelte";
     import JoinCodeEntry from "./JoinCodeEntry.svelte";
+    import JoinProgress from "./JoinProgress.svelte";
     import JoinQr from "./JoinQR.svelte";
     import PassphraseDisplay from "./PassphraseDisplay.svelte";
     import PassphraseVerify from "./PassphraseVerify.svelte";
@@ -47,7 +49,8 @@
         /** Injectable network seam; see api/setup.ts. */
         api?: SetupApi;
         /**
-         * Called once the user holds a session. The default full reload is what
+         * Called once the user holds a session, or the node has joined and they
+         * can log in. The default full reload is what
          * routes the real app out of setup and into the interface. Stories
          * override it, since reloading would take the Storybook iframe with it.
          */
@@ -115,7 +118,12 @@
         <JoinQr
           {api}
           onBackButton={() => { step = 'join-code'; }}
+          onPaired={() => { step = 'joining'; }}
         />
+      </div>
+    {:else if step === 'joining'}
+      <div in:fade={ANIM_PANE}>
+        <JoinProgress {api} onDone={onComplete} />
       </div>
     {:else if step === 'confirm'}
       <div in:fade={ANIM_PANE}>

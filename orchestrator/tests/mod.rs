@@ -30,6 +30,7 @@ pub(crate) mod graceful_leave;
 mod import;
 mod iroh_ping;
 mod iroh_reject_unknown;
+mod join_resume;
 mod key_rotation;
 mod launcher;
 mod lifecycle_cutover;
@@ -151,7 +152,15 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
     // `scripts/build-release-image.sh v<PREVIOUS_RELEASE>`), staged claim
     // = this build's crossing target. `enforcement-crossing` crosses the same
     // boundary with a live straggler.
-    if test_name == "release-crossing" || test_name == "enforcement-crossing" {
+    let born_on = if test_name == "join-rescue" {
+        join_resume::JOIN_FAILS_FOR_GOOD_ON
+    } else {
+        regenesis::PREVIOUS_RELEASE
+    };
+    if matches!(
+        test_name,
+        "release-crossing" | "enforcement-crossing" | "join-rescue"
+    ) {
         return vec![
             (
                 "HOPNET_GENESIS_CONSENSUS_POLICY",
@@ -163,11 +172,7 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
             ),
             (
                 "HOPNET_ORCH_IMAGE",
-                format!(
-                    "hopnet:{}-{}",
-                    crate::naming::checkout_hash(),
-                    regenesis::PREVIOUS_RELEASE
-                ),
+                format!("hopnet:{}-{}", crate::naming::checkout_hash(), born_on),
             ),
         ];
     }
@@ -235,10 +240,12 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
         // seal by the exit code, never by racing HTTP against the exit.
         // Same seeding for the S7 rejoin scenarios: they drive the same
         // boundary, with one node absent across it.
-        "regenesis-restart" | "straggler-rejoin" | "diverged-node-rebuild" => vec![(
-            "HOPNET_GENESIS_CONSENSUS_POLICY",
-            "probe_base=2;grace=1;s_full=6;p_prove=6",
-        )],
+        "regenesis-restart" | "straggler-rejoin" | "diverged-node-rebuild" | "join-resume" => {
+            vec![(
+                "HOPNET_GENESIS_CONSENSUS_POLICY",
+                "probe_base=2;grace=1;s_full=6;p_prove=6",
+            )]
+        }
         // Upgrade-target boundary: the staged override lets the mesh claim
         // 2026.8.1 staged (the start precondition) without a second image;
         // nodes then park awaiting-upgrade and are recreated one by one
@@ -395,6 +402,8 @@ pub fn preferred_auto_nodes(test_name: &str) -> Option<u32> {
         | "regenesis-nix-activation"
         | "regenesis-cutover"
         | "straggler-rejoin"
+        | "join-resume"
+        | "join-rescue"
         | "diverged-node-rebuild"
         | "regenesis-rollback"
         | "enforcement-crossing"
@@ -557,6 +566,8 @@ pub async fn run_test_by_name(
                 .await
         }
         "straggler-rejoin" => regenesis::StragglerRejoin.run(mesh_id, nodes, flags).await,
+        "join-resume" => join_resume::JoinResume.run(mesh_id, nodes, flags).await,
+        "join-rescue" => join_resume::JoinRescue.run(mesh_id, nodes, flags).await,
         "diverged-node-rebuild" => {
             regenesis::DivergedNodeRebuild
                 .run(mesh_id, nodes, flags)
@@ -792,6 +803,8 @@ pub fn list_test_names() -> Vec<&'static str> {
         "regenesis-awaiting-upgrade",
         "regenesis-nix-activation",
         "straggler-rejoin",
+        "join-resume",
+        "join-rescue",
         "diverged-node-rebuild",
         "regenesis-rollback",
         "regenesis-cutover",

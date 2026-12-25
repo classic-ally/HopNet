@@ -23,6 +23,7 @@ use hopnet_comms::{BoxFuture, PeerRef, Rpc};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::first_join::FirstJoin;
 use crate::net::{decode_payload, encode_payload};
 use crate::regenesis::genesis::{self, ChainAnchor, LineageRecord};
 use crate::regenesis::rpc::{RegenesisNetRequest, RegenesisNetResponse, SNAPSHOT_CHUNK_MAX};
@@ -34,12 +35,18 @@ pub const JOIN_STAGING_DIR: &str = "join-staging";
 /// and verified. Anything else on disk is a resumable partial.
 const MANIFEST_FILENAME: &str = "manifest.bin";
 const SNAPSHOT_FILENAME: &str = "snapshot.bin";
-const SNAPSHOT_PARTIAL_FILENAME: &str = "snapshot.bin.partial";
+const SNAPSHOT_PARTIAL_SUFFIX: &str = ".bin.partial";
 
-/// Per-request timeouts. Lineage records are small; a snapshot chunk is
-/// up to 4MiB and may cross a slow link.
+/// Lineage records are small, but the first snapshot request makes the
+/// server hash its whole artifact.
 const INFO_TIMEOUT: Duration = Duration::from_secs(10);
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const SNAPSHOT_INFO_TIMEOUT: Duration = Duration::from_secs(60);
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+/// What one request asks for, below the 4 MiB a server allows: a chunk that
+/// times out is lost whole, so this over CHUNK_TIMEOUT is the slowest link
+/// that can still join (17 KiB/s).
+const CHUNK_LEN: u64 = 1024 * 1024;
+const _: () = assert!(CHUNK_LEN <= SNAPSHOT_CHUNK_MAX);
 
 /// What the boot path needs to know about a completed staging, and the
 /// completion marker itself.
@@ -145,6 +152,13 @@ fn set_state(s: impl Into<String>) {
     }
 }
 
+/// Keep a failed attempt's reason on the status surface until the next one.
+pub(crate) fn record_join_failure(reason: &str) {
+    if let Ok(mut slot) = JOIN_STATE.lock() {
+        *slot = Some(format!("failed: {reason}"));
+    }
+}
+
 pub fn staging_path(db_path: &str) -> PathBuf {
     Path::new(db_path)
         .parent()
@@ -160,8 +174,28 @@ pub fn staged_snapshot_path(staging: &Path) -> PathBuf {
     staging.join(SNAPSHOT_FILENAME)
 }
 
-fn staged_partial_path(staging: &Path) -> PathBuf {
-    staging.join(SNAPSHOT_PARTIAL_FILENAME)
+/// Named by the snapshot it holds a prefix of: the mesh may move to
+/// another epoch between attempts, and its bytes must not be appended to
+/// this one's.
+fn staged_partial_path(staging: &Path, snapshot_hash: &[u8; 32]) -> PathBuf {
+    let id = hex::encode(&snapshot_hash[..8]);
+    staging.join(format!("snapshot-{id}{SNAPSHOT_PARTIAL_SUFFIX}"))
+}
+
+/// Up to a GiB each, and no use to anyone once the mesh has moved on.
+fn remove_other_partials(staging: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(staging) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let is_partial = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(SNAPSHOT_PARTIAL_SUFFIX));
+        if is_partial && path != keep {
+            tracing::info!(path = %path.display(), "removing another snapshot's partial download");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn staged_lineage_path(staging: &Path, epoch: u64) -> PathBuf {
@@ -326,6 +360,7 @@ pub async fn run_epoch_join_with(
             target_record.epoch,
             &target_record.snapshot_hash,
             &staging,
+            &app_state.first_join,
         )
         .await?;
         stage_manifest(
@@ -351,6 +386,7 @@ pub async fn run_epoch_join_with(
             target_record.epoch,
             &target_record.snapshot_hash,
             &staging,
+            &app_state.first_join,
         )
         .await?;
         stage_manifest(
@@ -470,8 +506,17 @@ async fn fetch_snapshot(
     epoch: u64,
     expected: &[u8; 32],
     staging: &Path,
+    first_join: &FirstJoin,
 ) -> Result<u64, String> {
-    let partial = staged_partial_path(staging);
+    let staged = staged_snapshot_path(staging);
+    if let Ok(bytes) = std::fs::read(&staged)
+        && blake3::hash(&bytes).as_bytes() == expected
+    {
+        // Downloaded by an attempt that was cut short after it.
+        return Ok(bytes.len() as u64);
+    }
+    let partial = staged_partial_path(staging, expected);
+    remove_other_partials(staging, &partial);
     let mut last_err = "no peer served the snapshot".to_string();
 
     for peer in peers {
@@ -479,7 +524,7 @@ async fn fetch_snapshot(
             transport,
             *peer,
             RegenesisNetRequest::SnapshotInfo { epoch },
-            INFO_TIMEOUT,
+            SNAPSHOT_INFO_TIMEOUT,
         )
         .await
         {
@@ -511,7 +556,7 @@ async fn fetch_snapshot(
             }
         };
 
-        match download_from(transport, peer, epoch, total, &partial).await {
+        match download_from(transport, peer, epoch, total, &partial, first_join).await {
             Ok(()) => {}
             Err(e) => {
                 last_err = format!("node {}: {e}", peer.node_id);
@@ -540,6 +585,7 @@ async fn download_from(
     epoch: u64,
     total: u64,
     partial: &Path,
+    first_join: &FirstJoin,
 ) -> Result<(), String> {
     use std::io::Write as _;
 
@@ -556,8 +602,9 @@ async fn download_from(
         .open(partial)
         .map_err(|e| format!("open partial: {e}"))?;
 
+    first_join.downloading(have, total);
     while have < total {
-        let len = SNAPSHOT_CHUNK_MAX.min(total - have);
+        let len = CHUNK_LEN.min(total - have);
         let resp = request(
             transport,
             *peer,
@@ -577,6 +624,7 @@ async fn download_from(
         }
         file.write_all(&data).map_err(|e| format!("append: {e}"))?;
         have += data.len() as u64;
+        first_join.downloading(have, total);
         set_state(format!(
             "snapshot {}/{} KiB from node {}",
             have / 1024,
@@ -709,7 +757,9 @@ pub async fn epoch_join_bootstrap_with(
 
     let target = genesis::verify_lineage_chain(&records, ChainAnchor::tofu(&records[0]))?;
     let record = &target.record;
-    if record.epoch != target_epoch {
+    // Newer is the mesh having moved on since it sent the JoinInfo: the
+    // chain verifies the same. Older is a peer that is behind.
+    if record.epoch < target_epoch {
         return Err(format!(
             "mesh offered epoch {} but the coordinator said {target_epoch}",
             record.epoch
@@ -717,13 +767,13 @@ pub async fn epoch_join_bootstrap_with(
         .into());
     }
     if running_code != record.required_version_code {
-        return Err(format!(
-            "epoch {} requires version {} (running {})",
-            record.epoch,
-            crate::version::format_code(record.required_version_code),
-            crate::version::format_code(running_code),
-        )
-        .into());
+        return Err(
+            crate::consensus::malachite::engine::JoinError::VersionMismatch {
+                epoch: record.epoch,
+                required: record.required_version_code,
+                running: running_code,
+            },
+        );
     }
 
     // Reuse the straggler's staging for the download: resumable, and
@@ -736,8 +786,10 @@ pub async fn epoch_join_bootstrap_with(
         record.epoch,
         &record.snapshot_hash,
         &staging,
+        &app_state.first_join,
     )
     .await?;
+    app_state.first_join.importing();
     let artifact = std::fs::read(staged_snapshot_path(&staging))
         .map_err(|e| format!("staged snapshot: {e}"))?;
 
@@ -762,6 +814,15 @@ pub async fn epoch_join_bootstrap_with(
                 .get(c.module)
                 .is_none_or(|target| *target == c.head())
         });
+
+    // Keep every verified record — a joiner becomes a server. BEFORE the
+    // import commits: a database past epoch 1 without them can't derive
+    // its mesh code, and would refuse every boot.
+    for lr in &records {
+        let bytes = bincode::serde::encode_to_vec(lr, bincode::config::standard())
+            .map_err(|e| format!("lineage encode: {e}"))?;
+        genesis::write_lineage_bytes(data_dir, lr.record.epoch, &bytes)?;
+    }
 
     // The imported inventory's flags are unreconciled until the pass
     // below completes; an interruption is walked on the next boot.
@@ -839,12 +900,6 @@ pub async fn epoch_join_bootstrap_with(
         }
     }
 
-    // Keep every verified record — a joiner becomes a server.
-    for lr in &records {
-        let bytes = bincode::serde::encode_to_vec(lr, bincode::config::standard())
-            .map_err(|e| format!("lineage encode: {e}"))?;
-        genesis::write_lineage_bytes(data_dir, lr.record.epoch, &bytes)?;
-    }
     app_state.epoch.store(record.epoch, Ordering::Relaxed);
     // The joined epoch's consensus-agreed version becomes this node's
     // agreement (the join version gate already proved we run it).
@@ -1263,6 +1318,7 @@ pub fn spawn_parked_epoch_join(app_state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::first_join::{JoinProgress, JoinStage};
     use crate::regenesis::boot::tests::{TARGET, sealed_db};
     use crate::regenesis::rpc::serve_request;
 
@@ -1323,7 +1379,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join(JOIN_STAGING_DIR);
         std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staged_partial_path(&staging), b"half a snapshot").unwrap();
+        std::fs::write(staged_partial_path(&staging, &[0; 32]), b"half a snapshot").unwrap();
         assert!(read_manifest(&staging).is_none());
 
         let manifest = StagedJoinManifest {
@@ -1823,7 +1879,12 @@ mod tests {
         chunk_cap: Option<u64>,
         /// Peers that corrupt every chunk they serve.
         liars: Vec<i32>,
+        /// The link drops for good once this many chunks were served.
+        drop_after_chunks: Option<usize>,
         calls: std::sync::Mutex<Vec<(i32, String)>>,
+        /// What the node's page would show at each request.
+        watched: Option<std::sync::Arc<FirstJoin>>,
+        seen: std::sync::Mutex<Vec<Option<JoinProgress>>>,
     }
 
     impl LocalTransport {
@@ -1832,7 +1893,10 @@ mod tests {
                 peers,
                 chunk_cap: None,
                 liars: Vec::new(),
+                drop_after_chunks: None,
                 calls: std::sync::Mutex::new(Vec::new()),
+                watched: None,
+                seen: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -1860,6 +1924,9 @@ mod tests {
             req: RegenesisNetRequest,
             _timeout: Duration,
         ) -> BoxFuture<'_, Result<RegenesisNetResponse, String>> {
+            if let Some(first_join) = &self.watched {
+                self.seen.lock().unwrap().push(first_join.progress());
+            }
             let kind = match &req {
                 RegenesisNetRequest::EpochInfo => "epoch",
                 RegenesisNetRequest::LineageFetch { .. } => "lineage",
@@ -1871,6 +1938,13 @@ mod tests {
                 .unwrap()
                 .push((peer.node_id, kind.to_string()));
 
+            if kind == "chunk"
+                && self
+                    .drop_after_chunks
+                    .is_some_and(|n| self.chunk_calls() > n)
+            {
+                return Box::pin(async { Err("timeout".to_string()) });
+            }
             let Some(db) = self.db_of(peer.node_id) else {
                 return Box::pin(async { Err("unreachable peer".to_string()) });
             };
@@ -2013,7 +2087,11 @@ mod tests {
             )
             .unwrap()
         };
-        std::fs::write(staged_partial_path(&staging), &full[..512]).unwrap();
+        std::fs::write(
+            staged_partial_path(&staging, blake3::hash(&full).as_bytes()),
+            &full[..512],
+        )
+        .unwrap();
 
         let mut transport = LocalTransport::new(vec![(2, server.clone())]);
         transport.chunk_cap = Some(256);
@@ -2257,6 +2335,210 @@ mod tests {
         assert_eq!(genesis::current_epoch(&conn), 1);
     }
 
+    /// A node registered but not joined, over a file-backed database.
+    fn joiner(dir: &Path, seed: u8) -> AppState {
+        let signing = crate::db::PrivKey(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]));
+        let verifying = crate::db::PubKey(signing.0.verifying_key());
+        crate::consensus::tests::create_test_app_state_file_backed(
+            signing,
+            verifying,
+            &dir.join("database.db").to_string_lossy(),
+        )
+    }
+
+    // Impact: the first join of a node over a slow link used to end at its
+    // first timeout, for good.
+    // Should: fail when the link drops midway, keeping what arrived.
+    // Should: finish on the next attempt, fetching only the rest.
+    // Should: drop a partial of another snapshot instead of extending it.
+    #[test]
+    fn a_fresh_join_cut_short_finishes_on_the_next_attempt() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        let dir = tempfile::tempdir().unwrap();
+        let app_state = joiner(dir.path(), 45);
+        let staging = dir.path().join(JOIN_STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let foreign = staged_partial_path(&staging, &[0xAB; 32]);
+        std::fs::write(&foreign, b"another epoch's bytes").unwrap();
+
+        let attempt = |transport: &LocalTransport| {
+            rt().block_on(epoch_join_bootstrap_with(
+                &app_state,
+                dir.path(),
+                2,
+                &[peer(2)],
+                TARGET,
+                transport,
+            ))
+        };
+
+        let mut dropping = LocalTransport::new(vec![(2, server.clone())]);
+        dropping.chunk_cap = Some(256);
+        dropping.drop_after_chunks = Some(2);
+        let err = attempt(&dropping).expect_err("the link dropped");
+        assert!(err.to_string().contains("snapshot fetch"), "{err}");
+        assert!(!foreign.exists());
+
+        let mut healthy = LocalTransport::new(vec![(2, server.clone())]);
+        healthy.chunk_cap = Some(256);
+        attempt(&healthy).expect("the second attempt joins");
+        let total = std::fs::metadata(
+            server_dir
+                .path()
+                .join(crate::regenesis::seal::SEAL_ARTIFACT_FILENAME),
+        )
+        .unwrap()
+        .len() as usize;
+        assert_eq!(healthy.chunk_calls(), (total - 512).div_ceil(256));
+        assert_eq!(genesis::current_epoch(&app_state.db_pool.get().unwrap()), 2);
+    }
+
+    // Impact: this is all a person sees of a join that can take an hour,
+    // and they can't log in to ask for more.
+    // Should: go from connecting, through a percentage that only rises, to
+    // importing.
+    // Should: carry on from the percentage a cut download had reached.
+    #[test]
+    fn a_first_join_reports_its_stages() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        let dir = tempfile::tempdir().unwrap();
+        let app_state = joiner(dir.path(), 48);
+        let first_join = &app_state.first_join;
+        first_join.start();
+
+        let attempt = |drop_after_chunks: Option<usize>| {
+            let mut transport = LocalTransport::new(vec![(2, server.clone())]);
+            transport.chunk_cap = Some(256);
+            transport.drop_after_chunks = drop_after_chunks;
+            transport.watched = Some(first_join.clone());
+            let result = rt().block_on(epoch_join_bootstrap_with(
+                &app_state,
+                dir.path(),
+                2,
+                &[peer(2)],
+                TARGET,
+                &transport,
+            ));
+            let seen: Vec<JoinProgress> = transport
+                .seen
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .collect();
+            (result, seen)
+        };
+        let percents =
+            |seen: &[JoinProgress]| -> Vec<u8> { seen.iter().filter_map(|p| p.percent).collect() };
+
+        let (result, seen) = attempt(Some(2));
+        let error = result.expect_err("the link dropped");
+        assert_eq!(seen[0].stage, JoinStage::Connecting);
+        let first = percents(&seen);
+        assert_eq!(first[0], 0);
+        assert!(first.is_sorted(), "{first:?}");
+        first_join.attempt_failed(&error);
+        let cut = first_join.progress().unwrap();
+        assert_eq!(cut.stage, JoinStage::Retrying);
+        assert!(cut.percent.unwrap() > 0, "{cut:?}");
+
+        let (result, seen) = attempt(None);
+        result.expect("the second attempt joins");
+        assert_eq!(seen[0], cut, "retrying until something arrives");
+        let second = percents(&seen);
+        assert!(second.is_sorted(), "{second:?}");
+        assert_eq!(second[0], cut.percent.unwrap());
+        assert_eq!(first_join.progress().unwrap().stage, JoinStage::Importing);
+    }
+
+    // Impact: people can log in to a member that fell behind, and the login
+    // answers 503 for as long as a first join is reported.
+    // Should not: report a straggler's rejoin as a first join.
+    #[test]
+    fn a_rejoin_is_not_a_first_join() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        let client_dir = tempfile::tempdir().unwrap();
+        let (app_state, db_path) = straggler(client_dir.path());
+        let mut transport = LocalTransport::new(vec![(2, server)]);
+        transport.watched = Some(app_state.first_join.clone());
+        rt().block_on(run_epoch_join_with(
+            &app_state,
+            &db_path,
+            JoinAnchor::OwnDb,
+            vec![peer(2)],
+            &transport,
+            TARGET,
+        ))
+        .expect("join stages");
+        let seen = transport.seen.into_inner().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(Option::is_none));
+        assert_eq!(app_state.first_join.progress(), None);
+    }
+
+    // Should: import a snapshot an earlier attempt finished downloading.
+    // Should not: ask for any of it again.
+    #[test]
+    fn a_finished_download_is_not_repeated() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        served(&server, RegenesisNetRequest::SnapshotInfo { epoch: 2 });
+        let dir = tempfile::tempdir().unwrap();
+        let app_state = joiner(dir.path(), 46);
+        let staging = dir.path().join(JOIN_STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::copy(
+            server_dir
+                .path()
+                .join(crate::regenesis::seal::SEAL_ARTIFACT_FILENAME),
+            staged_snapshot_path(&staging),
+        )
+        .unwrap();
+
+        let transport = LocalTransport::new(vec![(2, server.clone())]);
+        rt().block_on(epoch_join_bootstrap_with(
+            &app_state,
+            dir.path(),
+            2,
+            &[peer(2)],
+            TARGET,
+            &transport,
+        ))
+        .expect("joins from the staged file");
+        assert_eq!(transport.chunk_calls(), 0);
+    }
+
+    // Impact: a join can outlast the epoch it was offered, since every
+    // release is a new one.
+    // Should: join the newer epoch the mesh has moved on to.
+    // Should: refuse peers still behind the epoch it was offered.
+    #[test]
+    fn a_fresh_join_follows_the_mesh_forward_only() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        let transport = LocalTransport::new(vec![(2, server.clone())]);
+        let attempt = |app_state: &AppState, dir: &Path, offered: u64| {
+            rt().block_on(epoch_join_bootstrap_with(
+                app_state,
+                dir,
+                offered,
+                &[peer(2)],
+                TARGET,
+                &transport,
+            ))
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_state = joiner(dir.path(), 47);
+        let err = attempt(&app_state, dir.path(), 3).expect_err("peers are behind");
+        assert!(err.to_string().contains("mesh offered epoch 2"), "{err}");
+
+        attempt(&app_state, dir.path(), 1).expect("joins the newer epoch");
+        assert_eq!(app_state.epoch.load(Ordering::Relaxed), 2);
+    }
+
     // Should: refuse to join an epoch that requires another binary.
     #[test]
     fn fresh_join_refuses_a_version_it_cannot_run() {
@@ -2286,6 +2568,10 @@ mod tests {
             ))
             .expect_err("version mismatch must refuse");
         assert!(err.to_string().contains("requires version"), "{err}");
+        assert!(matches!(
+            err,
+            crate::consensus::malachite::engine::JoinError::VersionMismatch { .. }
+        ));
         // Nothing was imported.
         let conn = app_state.db_pool.get().unwrap();
         assert_eq!(genesis::current_epoch(&conn), 1);

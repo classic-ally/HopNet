@@ -129,7 +129,10 @@ an audit found a view-change safety hole. See RFC-013 for the full design
       units, staged-boot gate battery, an in-process straggler rejoin
       over real comms
       ending in byte-identical state, and the orchestrator
-      straggler-rejoin / diverged-node-rebuild scenarios.
+      straggler-rejoin / diverged-node-rebuild scenarios. A first
+      join retries until it lands, carries on after a restart
+      (`join-pending.bin`), and can be started over as the same node
+      by adding it again (orchestrator: join-resume).
   - S8 — upgrade epoch end-to-end: the version-bump flow was already
       covered by S6's awaiting-upgrade scenario, and a second real
       image was rejected as theatre for a no-op bump (identical
@@ -741,7 +744,7 @@ Cross-platform desktop application providing file management and network adminis
 
 - [x] Tauri-based desktop application (Windows, macOS, Linux)
 - [x] Svelte frontend with reactive file browser
-- [x] QR code-based network joining workflow
+- [x] QR code-based network joining workflow; a joining node's page shows its progress until people can log in, and the pairing screen notices the node being added (#66)
 - [x] File upload/download with progress tracking
 - [x] Node management and network status monitoring
 - [x] User authentication and session management
@@ -947,7 +950,7 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       `bans` + clippy `disallowed-methods`) [x]; Phase 2 format boundary
       [~]: grants in every wrap table, envelope and client DTO [x],
       transaction v2 (bound to chain, nonce and key), tagged signatures,
-      `node_keys` and compat generation 2 [x], in 2026.12.2 with the photos
+      `node_keys` and compat generation 2 [x], in 2026.12.3 with the photos
       client floor raised to it [x]; Phase 3 classical rotation [~]:
       passphrase change with background re-wrapping, group keys for shared
       libraries replaced on removal [x], compromise rotation [ ];

@@ -22,6 +22,7 @@ pub mod capabilities;
 pub mod client_compat;
 pub mod dev_seed;
 pub mod fileprovider;
+pub mod first_join;
 pub mod handlers;
 pub mod launch;
 pub mod metrics;
@@ -131,6 +132,8 @@ pub struct AppState {
     /// static: several in-process nodes share one process in tests, and
     /// each must be able to rejoin independently.
     pub epoch_join_inflight: Arc<std::sync::atomic::AtomicBool>,
+    /// How far this node's first join has got; empty when it has none.
+    pub first_join: Arc<first_join::FirstJoin>,
     pub photos_host: Arc<photos::PhotosHost>,
     /// The per-user re-key workers (RFC-028 Phase 3).
     pub rekey: Arc<rekey::RekeyHost>,

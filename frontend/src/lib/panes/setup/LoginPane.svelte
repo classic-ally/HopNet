@@ -38,7 +38,7 @@
         } else if (result.status === 401) {
             errorMessage = 'Invalid username or passphrase';
         } else if (result.status === 503) {
-            errorMessage = 'Node not initialized';
+            errorMessage = "This device isn't ready yet. Try again in a moment.";
         } else {
             errorMessage = 'Login failed. Please try again.';
         }

@@ -211,6 +211,31 @@ pub fn node_by_endpoint(
         .optional()
 }
 
+/// The node a transport endpoint belongs to, as it is registered.
+pub fn get_node_by_endpoint(
+    conn: &rusqlite::Connection,
+    endpoint: &[u8; 32],
+) -> Result<Option<Node>, DatabaseError> {
+    let recall = |e| DatabaseError::classified(&e, DatabaseError::RecallError);
+    let Some(node_id) = node_by_endpoint(conn, endpoint).map_err(recall)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT node_id, name, owner, pubkey FROM nodes WHERE node_id = ?",
+        [node_id],
+        |row| {
+            Ok(Node {
+                node_id: row.get(0)?,
+                name: row.get(1)?,
+                owner: row.get(2)?,
+                pubkey: row.get::<_, crate::types::PubKey>(3)?.bundle(),
+            })
+        },
+    )
+    .optional()
+    .map_err(recall)
+}
+
 /// Core node insertion logic - operates within provided transaction for atomicity
 /// Returns the assigned node_id
 /// Node is registered but not yet active (no validators table entry)

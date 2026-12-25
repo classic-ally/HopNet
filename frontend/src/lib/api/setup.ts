@@ -15,12 +15,15 @@ import { API_BASE_URL } from '../stores';
 /** No HTTP response — DNS failure, closed port, abort. */
 export const TRANSPORT_FAILURE = 0;
 
+const JOIN_STATUS_TIMEOUT_MS = 8000;
+
 export type CreateNetworkResult =
     | { ok: true; passphrase: string }
     | { ok: false; status: number; detail?: string };
 
 export type PubkeyResult =
-    | { ok: true; pubkey: string }
+    /** `setUp`: the node has a network, created here or joined. */
+    | { ok: true; pubkey: string; setUp: boolean }
     | { ok: false; status: number; detail?: string };
 
 export type LoginResult =
@@ -29,6 +32,29 @@ export type LoginResult =
 
 export type SubmitJoinCodeResult =
     | { ok: true }
+    | { ok: false; status: number; detail?: string };
+
+/**
+ * How far this node's first join has got (GET /health, `joining`). The page is
+ * open to anyone who can reach the node, so this is all the node says.
+ */
+export type JoinStage =
+    | 'connecting'
+    | 'downloading'
+    | 'importing'
+    | 'retrying'
+    | 'needs_update'
+    | 'failed';
+
+export interface JoinProgress {
+    stage: JoinStage;
+    /** Of the download: while it runs, and while a cut one is retried. */
+    percent?: number;
+}
+
+export type JoinStatusResult =
+    /** `joining` is null when no first join is under way. */
+    | { ok: true; joining: JoinProgress | null }
     | { ok: false; status: number; detail?: string };
 
 export interface SetupApi {
@@ -50,6 +76,9 @@ export interface SetupApi {
      * already entered (restart the device to re-enter).
      */
     submitJoinCode(code: string): Promise<SubmitJoinCodeResult>;
+
+    /** GET /health — whether this node is still joining, and how far it is. */
+    fetchJoinStatus(): Promise<JoinStatusResult>;
 
     /** POST /login — exchanges credentials for a session token. */
     login(username: string, passphrase: string, rememberMe: boolean): Promise<LoginResult>;
@@ -81,7 +110,7 @@ export const liveSetupApi: SetupApi = {
             if (response.status !== 404 && !response.ok) {
                 return { ok: false, status: response.status };
             }
-            return { ok: true, pubkey: await response.json() };
+            return { ok: true, pubkey: await response.json(), setUp: response.ok };
         } catch (error) {
             return { ok: false, status: TRANSPORT_FAILURE, detail: detailOf(error) };
         }
@@ -102,6 +131,19 @@ export const liveSetupApi: SetupApi = {
                 };
             }
             return { ok: true };
+        } catch (error) {
+            return { ok: false, status: TRANSPORT_FAILURE, detail: detailOf(error) };
+        }
+    },
+
+    async fetchJoinStatus() {
+        try {
+            const response = await fetch(`${API_BASE_URL}/health`, {
+                signal: AbortSignal.timeout(JOIN_STATUS_TIMEOUT_MS),
+            });
+            if (!response.ok) return { ok: false, status: response.status };
+            const data = await response.json();
+            return { ok: true, joining: data.joining ?? null };
         } catch (error) {
             return { ok: false, status: TRANSPORT_FAILURE, detail: detailOf(error) };
         }

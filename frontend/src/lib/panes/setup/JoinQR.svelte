@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte';
+    import { JOIN_POLL_MS, poll } from './poll';
     import SetupPane from "../../SetupPane.svelte";
     import QrCode from "svelte-qrcode";
     import { liveSetupApi, TRANSPORT_FAILURE, type SetupApi } from '../../api/setup';
@@ -7,6 +8,9 @@
     export let api: SetupApi = liveSetupApi;
     /// Returns to the create-or-join choice, for a misclick.
     export let onBackButton: () => void;
+    /// The other side added this node: its join has started.
+    export let onPaired: () => void = () => {};
+    export let pollMs = JOIN_POLL_MS;
 
     let pubkey: string = '';
     let loading = true;
@@ -22,21 +26,29 @@
      */
     $: qrValue = pubkey;
 
-    async function fetchPubkey() {
+    // The join arrives over the mesh, not as an answer to anything this page
+    // sent, so asking again is the only way to notice it.
+    async function checkPaired(): Promise<boolean> {
         const result = await api.fetchPubkey();
         if (result.ok) {
             pubkey = result.pubkey;
+            error = '';
+        } else if (pubkey) {
+            // The key on screen is still right; one missed poll isn't news.
         } else if (result.status === TRANSPORT_FAILURE) {
             error = `Network error: ${result.detail ?? 'Unknown error'}`;
         } else {
             error = 'Failed to fetch public key';
         }
         loading = false;
+        if (result.ok && result.setUp) {
+            onPaired();
+            return true;
+        }
+        return false;
     }
 
-    onMount(() => {
-        fetchPubkey();
-    });
+    onMount(() => poll(checkPaired, pollMs));
 </script>
 
 <SetupPane
