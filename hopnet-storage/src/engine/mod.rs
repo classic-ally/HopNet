@@ -13,9 +13,12 @@
 //! (`on_decided` → `notify_blob_committed`) wakes the worker for a decided
 //! blob, declare-apply wakes it for a moved goal, and the policy tick
 //! re-kicks the in-flight set — the level-triggered check discovers
-//! anything a hint missed. One serial worker per node bounds memory and
-//! bandwidth (the model's ladder as queue order: urgent re-encode > pulls >
-//! lazy re-encode).
+//! anything a hint missed. Two lanes per node: pulls run in a bounded
+//! window, repair (urgent re-encode, then lazy) runs beside it one chunk
+//! at a time, each with transfer slots of its own (`fetch::Lane`). The
+//! model's ladder orders one chunk's duties; ACROSS chunks neither lane may
+//! wait on the other's queue (FETCH-PROGRESS and REPAIR-PROGRESS,
+//! `spec/engine_lanes.qnt`).
 //!
 //! After a pull check that changed this node's disk — or for a
 //! never-confirmed blob it holds (the origin at birth) — the node attests
@@ -35,12 +38,12 @@ pub mod fetch;
 pub mod policy;
 pub mod reencode;
 
-use crate::admission::{self, SpaceGuard, WriteClass};
+use crate::admission::{self, WriteClass};
 use crate::error::StorageError;
 use crate::fragstore;
 use crate::traits::{LocalStateSink, StateReader, Transport, TxSubmitter};
 use crate::types::BlobId;
-use fetch::{FetchMiss, FetchScheduler, PullLimits};
+use fetch::{FetchMiss, FetchScheduler, Lane, PullLimits};
 use hopnet_common::Blake3Hash;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -149,7 +152,7 @@ pub struct PullStats {
     pub evidence_queued: usize,
 }
 
-/// One re-encode work item for the serial worker (RFC-STORAGE-001 Repair:
+/// One re-encode work item for the repair lane (RFC-STORAGE-001 Repair:
 /// this node was elected repairer of the chunk).
 #[derive(Debug)]
 pub struct ReencodeCmd {
@@ -357,16 +360,15 @@ impl EngineHandle {
         stats
     }
 
-    /// Enqueue one chunk re-encode on the serial worker. Urgent (live
-    /// classes below the watermark) preempts pulls and lazy work; lazy
-    /// items drain one at a time behind everything else. Returns whether
-    /// it was queued:
+    /// Enqueue one chunk re-encode on the repair lane, which runs beside
+    /// the pulls one chunk at a time. Urgent (live classes below the
+    /// watermark) goes before lazy work. Returns whether it was queued:
     ///
     /// - an urgent chunk already queued or running is not queued again
     ///   (`urgent_pending`; at dequeue it runs the classes the latest tick
     ///   owes, see [`EngineHandle::set_urgent_reencodes`]);
     /// - a lazy command is not queued while the node is held back for space:
-    ///   the paused loop does not drain the lazy channel, and the policy
+    ///   the paused lane does not drain the lazy channel, and the policy
     ///   tick re-derives the work every tick, so queuing would only pile up
     ///   duplicates. Urgent repair is never held back here — it may write
     ///   down to the ingest floor (`WriteClass::Repair`).
@@ -409,13 +411,13 @@ impl EngineHandle {
         *self.urgent_latest.lock().unwrap() = Some(owed);
     }
 
-    /// Spawn the engine on `data_rt`: one dispatch loop running the duty
-    /// ladder as priority order — urgent re-encode > pull admission > lazy
-    /// re-encode. Pulls run in a bounded window of blobs whose fetches
-    /// share the scheduler's global and per-peer caps (`fetch`), so memory
-    /// and bandwidth stay bounded per node; re-encodes run on the loop
-    /// itself (one chunk of shards at a time) while admitted pulls proceed,
-    /// and an urgent one stops admission until it is done.
+    /// Spawn the engine on `data_rt`: the pull lane, admitting blobs into a
+    /// bounded window whose fetches share the scheduler's global and
+    /// per-peer caps (`fetch`), and the repair lane (`repair_lane`), one
+    /// chunk of shards at a time under caps of its own. Memory and bandwidth
+    /// stay bounded per node, and neither lane waits on the other's queue:
+    /// on 2026-12-25 the Synology stopped fetching for good behind ~85k
+    /// repair candidates, because one loop ran both and took repairs first.
     pub fn spawn<T, S, X, L>(
         seams: Seams<T, S, X, L>,
         config: EngineConfig,
@@ -428,16 +430,14 @@ impl EngineHandle {
         L: LocalStateSink + 'static,
     {
         let (pull_tx, mut pull_rx) = mpsc::unbounded_channel::<PullRequest>();
-        let (reencode_urgent_tx, mut reencode_urgent_rx) = mpsc::unbounded_channel::<ReencodeCmd>();
-        let (reencode_lazy_tx, mut reencode_lazy_rx) = mpsc::unbounded_channel::<ReencodeCmd>();
+        let (reencode_urgent_tx, reencode_urgent_rx) = mpsc::unbounded_channel::<ReencodeCmd>();
+        let (reencode_lazy_tx, reencode_lazy_rx) = mpsc::unbounded_channel::<ReencodeCmd>();
 
         let fragments_dir = config.fragments_dir;
         let queued: PullQueue = Default::default();
         let worker_queued = queued.clone();
         let urgent_pending: UrgentPending = Default::default();
-        let worker_urgent = urgent_pending.clone();
         let urgent_latest: UrgentLatest = Default::default();
-        let worker_latest = urgent_latest.clone();
         let sched = match config.space {
             Some(space) => FetchScheduler::with_space(config.limits, space),
             None => FetchScheduler::new(config.limits),
@@ -447,35 +447,35 @@ impl EngineHandle {
         let retry_tx = pull_tx.downgrade();
         let lane =
             evidence::EvidenceLane::spawn(seams.state.clone(), seams.submitter.clone(), &data_rt);
+        data_rt.spawn(repair_lane(
+            seams.clone(),
+            fragments_dir.clone(),
+            sched.clone(),
+            reencode_urgent_rx,
+            reencode_lazy_rx,
+            urgent_pending.clone(),
+            urgent_latest.clone(),
+        ));
         data_rt.spawn(async move {
             let _drain = DrainOnExit(worker_queued.clone());
             let mut running: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             let mut reprobe = tokio::time::interval(SPACE_REPROBE);
             reprobe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                // Below the pull floor nothing is taken off the pull queue
-                // and lazy re-encode waits: owed blobs stay queued in the
-                // planner's order (no failing, no parking) until free
-                // space is back at the resume mark. Serving never stops.
+                // Below the pull floor nothing is taken off the pull queue:
+                // owed blobs stay queued in the planner's order (no
+                // failing, no parking) until free space is back at the
+                // resume mark. Serving never stops.
                 let held_back = worker_sched.space.paused();
                 tokio::select! {
                     biased;
-                    cmd = reencode_urgent_rx.recv() => {
-                        let Some(cmd) = cmd else { break };
-                        let key = (cmd.blob_id.clone(), cmd.chunk_number);
-                        if let Some(cmd) = still_owed(&worker_latest, cmd) {
-                            run_reencode_guarded(&seams, &fragments_dir, cmd, WriteClass::Repair, &worker_sched.space).await;
-                        } else {
-                            tracing::debug!(
-                                "re-encode: blob {} chunk {} no longer owed — dropped",
-                                key.0,
-                                key.1
-                            );
-                        }
-                        worker_urgent.lock().unwrap().remove(&key);
-                    }
                     Some(_) = running.join_next(), if !running.is_empty() => {}
                     _ = reprobe.tick(), if held_back => {
+                        // Every handle dropped: a held-back loop reads no
+                        // channel, so it has to look.
+                        if pull_rx.is_closed() {
+                            break;
+                        }
                         worker_sched.space.reprobe(&fragments_dir);
                     }
                     admitted = async {
@@ -525,10 +525,6 @@ impl EngineHandle {
                             }
                         });
                     }
-                    cmd = reencode_lazy_rx.recv(), if !held_back => {
-                        let Some(cmd) = cmd else { break };
-                        run_reencode_guarded(&seams, &fragments_dir, cmd, WriteClass::Pull, &worker_sched.space).await;
-                    }
                 }
             }
         });
@@ -542,6 +538,106 @@ impl EngineHandle {
             urgent_latest,
             sched,
         }
+    }
+}
+
+/// The repair lane: urgent re-encodes, then lazy ones, one chunk of shards
+/// at a time, until every engine handle is dropped. Lazy ones wait while the
+/// node is held back for space; the pull lane re-probes, this one looks
+/// again.
+async fn repair_lane<T, S, X, L>(
+    seams: Seams<T, S, X, L>,
+    fragments_dir: String,
+    sched: Arc<FetchScheduler>,
+    mut urgent_rx: mpsc::UnboundedReceiver<ReencodeCmd>,
+    mut lazy_rx: mpsc::UnboundedReceiver<ReencodeCmd>,
+    urgent_pending: UrgentPending,
+    urgent_latest: UrgentLatest,
+) where
+    T: Transport + 'static,
+    S: StateReader + 'static,
+    X: TxSubmitter + 'static,
+    L: LocalStateSink + 'static,
+{
+    let mut recheck = tokio::time::interval(SPACE_REPROBE);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let held_back = sched.space.paused();
+        tokio::select! {
+            biased;
+            cmd = urgent_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                let key = (cmd.blob_id.clone(), cmd.chunk_number);
+                if let Some(cmd) = still_owed(&urgent_latest, cmd) {
+                    run_reencode_guarded(&seams, &fragments_dir, cmd, WriteClass::Repair, &sched).await;
+                } else {
+                    tracing::debug!(
+                        "re-encode: blob {} chunk {} no longer owed — dropped",
+                        key.0,
+                        key.1
+                    );
+                }
+                urgent_pending.lock().unwrap().remove(&key);
+            }
+            cmd = lazy_rx.recv(), if !held_back => {
+                let Some(cmd) = cmd else { break };
+                run_reencode_guarded(&seams, &fragments_dir, cmd, WriteClass::Pull, &sched).await;
+            }
+            _ = recheck.tick(), if held_back => {}
+        }
+    }
+}
+
+/// The peers the host's liveness evidence calls dark.
+fn dark_peers<S: StateReader>(state: &S, peers: &[crate::traits::PeerRef]) -> HashSet<i32> {
+    peers
+        .iter()
+        .map(|p| p.node_id)
+        .filter(|n| !state.peer_reachable(*n))
+        .collect()
+}
+
+/// Who may be asked for a rebuild's shards: not the peers the host's
+/// liveness evidence calls dark, nor the ones that left the storage view.
+struct ShardSources {
+    dark: HashSet<i32>,
+    /// `None` = no view to filter by (fail open).
+    members: Option<Arc<HashSet<i32>>>,
+}
+
+impl ShardSources {
+    fn is_member(&self, node: i32) -> bool {
+        self.members.as_ref().is_none_or(|m| m.contains(&node))
+    }
+
+    fn usable(&self, peers: Vec<crate::traits::PeerRef>) -> Vec<crate::traits::PeerRef> {
+        peers
+            .into_iter()
+            .filter(|p| !self.dark.contains(&p.node_id) && self.is_member(p.node_id))
+            .collect()
+    }
+
+    /// One shard through the scheduler, under the lane's caps and deadline.
+    async fn fetch<T: Transport + 'static>(
+        &self,
+        transport: &Arc<T>,
+        sched: &FetchScheduler,
+        lane: Lane,
+        hash: &Blake3Hash,
+        attested: Vec<crate::traits::PeerRef>,
+        peers: Vec<crate::traits::PeerRef>,
+    ) -> Option<Vec<u8>> {
+        let known_to_members = attested.iter().any(|p| self.is_member(p.node_id));
+        let (attested, others) = (self.usable(attested), self.usable(peers));
+        // Every known holder is dark: a repair goes on to the next shard at
+        // once rather than sweep the peers for a copy nobody recorded.
+        if lane == Lane::Repair && known_to_members && attested.is_empty() {
+            return None;
+        }
+        fetch::fetch_class(transport, sched, lane, hash, &attested, &others)
+            .await
+            .ok()
+            .map(|fetched| fetched.data)
     }
 }
 
@@ -563,24 +659,23 @@ fn still_owed(latest: &UrgentLatest, mut cmd: ReencodeCmd) -> Option<ReencodeCmd
 }
 
 /// Run one re-encode command as its own task and wait for it: still one
-/// at a time on the dispatch loop, but a panic in it ends that task, not
-/// the loop that every pull depends on.
+/// at a time, but a panic in it ends that task, not the lane.
 async fn run_reencode_guarded<T, S, X, L>(
     seams: &Seams<T, S, X, L>,
     fragments_dir: &str,
     cmd: ReencodeCmd,
     class: WriteClass,
-    space: &Arc<SpaceGuard>,
+    sched: &Arc<FetchScheduler>,
 ) where
     T: Transport + 'static,
     S: StateReader + 'static,
     X: TxSubmitter + 'static,
     L: LocalStateSink + 'static,
 {
-    let (seams, dir, space) = (seams.clone(), fragments_dir.to_string(), space.clone());
+    let (seams, dir, sched) = (seams.clone(), fragments_dir.to_string(), sched.clone());
     let (blob_id, chunk) = (cmd.blob_id.clone(), cmd.chunk_number);
     if let Err(e) =
-        tokio::spawn(async move { run_reencode_cmd(&seams, &dir, cmd, class, &space).await }).await
+        tokio::spawn(async move { run_reencode_cmd(&seams, &dir, cmd, class, &sched).await }).await
     {
         tracing::error!("re-encode: blob {blob_id} chunk {chunk} task failed: {e}");
     }
@@ -594,25 +689,42 @@ async fn run_reencode_cmd<T, S, X, L>(
     fragments_dir: &str,
     cmd: ReencodeCmd,
     class: WriteClass,
-    space: &SpaceGuard,
+    sched: &Arc<FetchScheduler>,
 ) where
     T: Transport + 'static,
-    S: StateReader,
+    S: StateReader + 'static,
     X: TxSubmitter,
     L: LocalStateSink,
 {
-    match reencode::reencode_chunk(
-        &seams.transport,
-        seams.state.as_ref(),
-        seams.local_state.as_ref(),
-        fragments_dir,
-        &cmd.blob_id,
-        cmd.chunk_number,
-        &cmd.missing_classes,
-        (space, class),
-    )
-    .await
-    {
+    let result = async {
+        let from = &ShardSources {
+            dark: dark_peers(seams.state.as_ref(), &seams.state.all_peers()?),
+            members: sched.members(&seams.state, std::time::Instant::now()).await,
+        };
+        reencode::reencode_chunk_via(
+            seams.state.as_ref(),
+            seams.local_state.as_ref(),
+            fragments_dir,
+            &cmd.blob_id,
+            cmd.chunk_number,
+            &cmd.missing_classes,
+            (&sched.space, class),
+            |hash, attested, peers| async move {
+                from.fetch(
+                    &seams.transport,
+                    sched,
+                    Lane::Repair,
+                    &hash,
+                    attested,
+                    peers,
+                )
+                .await
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
         Ok(_) => {}
         Err(EngineError::NoSpace) => tracing::debug!(
             "re-encode: blob {} chunk {} held for space",
@@ -692,11 +804,7 @@ where
         let all_peers = seams.state.all_peers()?;
         // Sources the host's liveness evidence calls dark are skipped like
         // parked ones: the blob parks instead of holding window slots.
-        let dark: HashSet<i32> = all_peers
-            .iter()
-            .map(|p| p.node_id)
-            .filter(|n| !seams.state.peer_reachable(*n))
-            .collect();
+        let dark = dark_peers(seams.state.as_ref(), &all_peers);
         let others: Arc<Vec<crate::traits::PeerRef>> = Arc::new(
             all_peers
                 .into_iter()
@@ -708,11 +816,7 @@ where
         // class held only by non-members is unserved, so it rebuilds; a
         // live non-member is still reached through discovery.
         let members = sched.members(&seams.state, std::time::Instant::now()).await;
-        let is_member = |node: i32| {
-            members
-                .as_ref()
-                .is_none_or(|m: &Arc<HashSet<i32>>| m.contains(&node))
-        };
+        let from = &ShardSources { dark, members };
 
         // Every owed class at once, at most `per_blob` in flight, each under
         // the scheduler's global and per-peer caps.
@@ -725,12 +829,12 @@ where
                     .remove(hash)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|p| is_member(p.node_id))
+                    .filter(|p| from.is_member(p.node_id))
                     .collect();
                 let attested: Vec<crate::traits::PeerRef> = known
                     .iter()
                     .copied()
-                    .filter(|p| !dark.contains(&p.node_id))
+                    .filter(|p| !from.dark.contains(&p.node_id))
                     .collect();
                 let all_dark = !known.is_empty() && attested.is_empty();
                 let (chunk, class, hash) = (*chunk, *class, *hash);
@@ -754,13 +858,19 @@ where
                     if sched.space.paused() {
                         return (chunk, class, Err(FetchMiss::NoSpace));
                     }
-                    let fetch::Fetched { data, slot } =
-                        match fetch::fetch_class(&transport, &sched, &hash, &attested, &others)
-                            .await
-                        {
-                            Ok(fetched) => fetched,
-                            Err(miss) => return (chunk, class, Err(miss)),
-                        };
+                    let fetch::Fetched { data, slot } = match fetch::fetch_class(
+                        &transport,
+                        &sched,
+                        Lane::Pull,
+                        &hash,
+                        &attested,
+                        &others,
+                    )
+                    .await
+                    {
+                        Ok(fetched) => fetched,
+                        Err(miss) => return (chunk, class, Err(miss)),
+                    };
                     // The bytes are reserved against the pull floor before
                     // they land (a refusal pauses the guard), and the
                     // reservation and the global slot are held until they
@@ -866,7 +976,6 @@ where
                 wait_for_rebuild_slot = true;
                 continue;
             };
-            let (transport, dark, view) = (&seams.transport, &dark, &members);
             let rebuilt = reencode::reencode_chunk_via(
                 seams.state.as_ref(),
                 seams.local_state.as_ref(),
@@ -875,17 +984,9 @@ where
                 chunk,
                 &unserved,
                 (&sched.space, WriteClass::Pull),
-                |hash, hint, view_members| async move {
-                    let usable = |p: &crate::traits::PeerRef| {
-                        !dark.contains(&p.node_id)
-                            && view.as_ref().is_none_or(|m| m.contains(&p.node_id))
-                    };
-                    let attested: Vec<_> = hint.into_iter().filter(usable).collect();
-                    let others: Vec<_> = view_members.into_iter().filter(usable).collect();
-                    fetch::fetch_class(transport, sched, &hash, &attested, &others)
+                |hash, attested, peers| async move {
+                    from.fetch(&seams.transport, sched, Lane::Pull, &hash, attested, peers)
                         .await
-                        .ok()
-                        .map(|fetched| fetched.data)
                 },
             )
             .await;
@@ -1025,6 +1126,8 @@ mod tests {
         inventoried: Mutex<std::collections::HashSet<Blake3Hash>>,
         /// Every submitted (function, payload), for decoding in asserts.
         payloads: Mutex<Vec<(&'static str, Vec<u8>)>>,
+        /// Blobs with a manifest of their own; the rest share `manifest`.
+        own_manifests: HashMap<BlobId, crate::store::BlobManifest>,
     }
 
     fn peers(ids: &[i32]) -> Vec<PeerRef> {
@@ -1141,8 +1244,11 @@ mod tests {
         }
         fn blob_manifest(
             &self,
-            _blob_id: &BlobId,
+            blob_id: &BlobId,
         ) -> Result<Option<crate::store::BlobManifest>, StorageError> {
+            if let Some(own) = self.own_manifests.get(blob_id) {
+                return Ok(Some(own.clone()));
+            }
             Ok(self.manifest.lock().unwrap().clone())
         }
         fn local_node_id(&self) -> Option<i32> {
@@ -1881,6 +1987,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         })
     }
 
@@ -1959,7 +2066,7 @@ mod tests {
 
     // Impact: re-review of #96 — a panic in a re-encode ran on the
     // dispatch loop itself and would have ended it, stranding every pull.
-    // Should: keep serving pulls after a re-encode panics.
+    // Should: keep serving pulls and running repairs after one panics.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_panicking_reencode_does_not_stop_the_engine() {
         let net = idle_net();
@@ -1996,15 +2103,18 @@ mod tests {
             },
             true,
         );
+        // Should: release the chunk's pending mark even when its re-encode
+        // panics, so a later tick can queue it again.
+        repairs_drained(&engine).await;
+        // The repair lane outlived the panic: it runs the next one too.
+        assert!(engine.enqueue_reencode(reencode_cmd(&a, 0), true));
+        repairs_drained(&engine).await;
         // No goal on record (target None): the pull returns before any
         // manifest read, so only the re-encode panics.
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), engine.pull_blob(a))
             .await
             .expect("the engine still answers");
         assert_eq!(outcome, Some(PullOutcome::default()));
-        // Should: release the chunk's pending mark even when its re-encode
-        // panics, so a later tick can queue it again.
-        assert_eq!(engine.urgent_reencodes_pending(), 0);
     }
 
     /// A handle with no dispatch loop: whatever is enqueued stays in the
@@ -2027,6 +2137,425 @@ mod tests {
             sched: FetchScheduler::new(PullLimits::default()),
         };
         (handle, urgent_rx, lazy_rx)
+    }
+
+    /// Wait until every urgent re-encode queued so far has run or been
+    /// dropped.
+    async fn repairs_drained(engine: &EngineHandle) {
+        wait_until("the repair lane to drain", || {
+            engine.urgent_reencodes_pending() == 0
+        })
+        .await;
+    }
+
+    fn blob_id(n: u32) -> BlobId {
+        BlobId::from_str(&format!("01890a5d-ac96-774b-b9aa-{n:012x}")).unwrap()
+    }
+
+    /// `PullNet`'s fragments at a pace: each fetch takes `delay`, or
+    /// `slow_delay` for the fragments in `slow`. Counts what each peer
+    /// serves at once, and the fetches of `slow` ones, with peaks.
+    struct Paced {
+        net: Arc<PullNet>,
+        delay: std::time::Duration,
+        slow: HashSet<Blake3Hash>,
+        slow_delay: std::time::Duration,
+        /// Peer -> (requests now, peak, total); -1 = all peers.
+        load: Mutex<HashMap<i32, (usize, usize, usize)>>,
+        /// Fetches of `slow` fragments (now, peak).
+        slow_load: Mutex<(usize, usize)>,
+    }
+
+    impl Paced {
+        fn new(net: Arc<PullNet>, delay_ms: u64) -> Self {
+            Paced {
+                net,
+                delay: std::time::Duration::from_millis(delay_ms),
+                slow: HashSet::new(),
+                slow_delay: std::time::Duration::ZERO,
+                load: Mutex::default(),
+                slow_load: Mutex::default(),
+            }
+        }
+        fn enter(&self, node: i32) {
+            let mut load = self.load.lock().unwrap();
+            for id in [node, -1] {
+                let e = load.entry(id).or_default();
+                e.0 += 1;
+                e.1 = e.1.max(e.0);
+                e.2 += 1;
+            }
+        }
+        fn leave(&self, node: i32) {
+            let mut load = self.load.lock().unwrap();
+            for id in [node, -1] {
+                load.get_mut(&id).unwrap().0 -= 1;
+            }
+        }
+        /// (peak, total) requests to one peer, or to all with -1.
+        fn asked(&self, node: i32) -> (usize, usize) {
+            let load = self.load.lock().unwrap();
+            load.get(&node).map_or((0, 0), |l| (l.1, l.2))
+        }
+    }
+
+    impl Transport for Paced {
+        async fn store_fragment(
+            &self,
+            peer: &PeerRef,
+            fragment_hash: &Blake3Hash,
+            data: Vec<u8>,
+        ) -> Result<StoreResult, TransportError> {
+            self.net.store_fragment(peer, fragment_hash, data).await
+        }
+        async fn fetch_fragment(
+            &self,
+            peer: &PeerRef,
+            fragment_hash: &Blake3Hash,
+        ) -> Result<Vec<u8>, TransportError> {
+            let slow = self.slow.contains(fragment_hash);
+            self.enter(peer.node_id);
+            if slow {
+                let mut load = self.slow_load.lock().unwrap();
+                load.0 += 1;
+                load.1 = load.1.max(load.0);
+            }
+            tokio::time::sleep(if slow { self.slow_delay } else { self.delay }).await;
+            if slow {
+                self.slow_load.lock().unwrap().0 -= 1;
+            }
+            self.leave(peer.node_id);
+            self.net.fetch_fragment(peer, fragment_hash).await
+        }
+        async fn fragment_health(
+            &self,
+            peer: &PeerRef,
+            fragment_hash: &Blake3Hash,
+        ) -> Result<bool, TransportError> {
+            self.enter(peer.node_id);
+            self.leave(peer.node_id);
+            self.net.fragment_health(peer, fragment_hash).await
+        }
+    }
+
+    /// Two manifests over one net: blobs 1 to 4 are the ones the test pulls,
+    /// with fragments of their own (one blob alone may not fill the pull
+    /// slots); every other blob id is a chunk to repair. All
+    /// of it stays "not on disk" for the reader, so both kinds of work can
+    /// be asked for again and again.
+    struct TwoJobs {
+        base: std::path::PathBuf,
+        dst: String,
+        net: Arc<PullNet>,
+        /// The fragments only the pull asks for.
+        pulled: HashSet<Blake3Hash>,
+        /// The repair blobs' fragments, by class.
+        repaired: Vec<Blake3Hash>,
+    }
+
+    impl Drop for TwoJobs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    async fn two_jobs(name: &str) -> TwoJobs {
+        let base = std::env::temp_dir().join(format!("hopnet-{name}-{}", std::process::id()));
+        let src = base.join("src").to_str().unwrap().to_string();
+        let dst = base.join("dst").to_str().unwrap().to_string();
+        std::fs::create_dir_all(&dst).unwrap();
+        let (_, outcome, manifest) = encoded_blob(&src).await;
+        let mut served = HashMap::new();
+        let mut repaired = vec![Blake3Hash::new(blake3::hash(b"")); outcome.fragments.len()];
+        for f in &outcome.fragments {
+            let data = fragstore::read_fragment(&src, &f.fragment_hash).unwrap();
+            served.insert(f.fragment_hash, data);
+            repaired[f.local_index as usize] = f.fragment_hash;
+        }
+        let mut pull = manifest.clone();
+        let mut pulled = HashSet::new();
+        let chunk = pull.chunks.get_mut(&0).unwrap();
+        for (idx, entry) in chunk.0.iter_mut().chain(chunk.1.iter_mut()) {
+            let data = format!("only the pull asks for class {idx}").into_bytes();
+            entry.0 = Blake3Hash::new(blake3::hash(&data));
+            pulled.insert(entry.0);
+            served.insert(entry.0, data);
+        }
+        let net = Arc::new(PullNet {
+            served: Mutex::new(served),
+            manifest: Mutex::new(Some(manifest)),
+            target: Some(all_mine(9)),
+            own_manifests: (1..=4).map(|n| (blob_id(n), pull.clone())).collect(),
+            ..Arc::try_unwrap(idle_net()).ok().unwrap()
+        });
+        TwoJobs {
+            base,
+            dst,
+            net,
+            pulled,
+            repaired,
+        }
+    }
+
+    impl TwoJobs {
+        fn engine(
+            &self,
+            transport: Arc<Paced>,
+            two_reachable: bool,
+            held_on_three: HashSet<Blake3Hash>,
+            limits: PullLimits,
+        ) -> EngineHandle {
+            EngineHandle::spawn(
+                Seams {
+                    transport,
+                    state: Arc::new(HeldOnTwo {
+                        net: self.net.clone(),
+                        two_reachable,
+                        two_member: true,
+                        panic_manifest: false,
+                        view_delay: std::time::Duration::ZERO,
+                        held_on_three,
+                        view_fails: false.into(),
+                        view_calls: 0.into(),
+                    }),
+                    submitter: self.net.clone(),
+                    local_state: self.net.clone(),
+                },
+                EngineConfig {
+                    space: None,
+                    fragments_dir: self.dst.clone(),
+                    limits,
+                },
+                tokio::runtime::Handle::current(),
+            )
+        }
+
+        /// How often a repair has stored `class`.
+        fn repairs_of(&self, class: usize) -> usize {
+            let marked = self.net.marked_local.lock().unwrap();
+            marked
+                .iter()
+                .filter(|h| **h == self.repaired[class])
+                .count()
+        }
+    }
+
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waited 10 s for {what}"));
+    }
+
+    /// Keep at least eight urgent repairs queued until aborted.
+    fn refill_repairs(engine: &EngineHandle) -> tokio::task::JoinHandle<()> {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut next = 100;
+            loop {
+                while engine.urgent_reencodes_pending() < 8 {
+                    engine.enqueue_reencode(reencode_cmd(&blob_id(next), 0), true);
+                    next += 1;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+    }
+
+    /// Keep pulling blobs 1 to 4 until aborted, never leaving the queue
+    /// empty.
+    fn refill_pulls(engine: &EngineHandle) -> tokio::task::JoinHandle<()> {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                for n in 1..=4 {
+                    engine.offer(blob_id(n));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+    }
+
+    // Impact: FETCH-PROGRESS (`spec/engine_lanes.qnt`). On 2026-12-25 the
+    // Synology, new and nearly empty, fetched for six minutes, then found
+    // ~85k chunks to repair and never fetched again: one loop ran both and
+    // took repairs first.
+    // Should: keep finishing pulls while repairs are always waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetches_progress_while_the_repair_queue_never_empties() {
+        let jobs = two_jobs("fetch-progress").await;
+        let transport = Arc::new(Paced::new(jobs.net.clone(), 10));
+        let engine = jobs.engine(transport, true, HashSet::new(), PullLimits::default());
+        let refill = refill_repairs(&engine);
+        wait_until("a first repair", || jobs.repairs_of(1) > 0).await;
+        for round in 0..3 {
+            let pull = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                engine.pull_blob(blob_id(1)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("pull {round} never got its turn"))
+            .unwrap();
+            assert_eq!((pull.owed, pull.pulled), (30, 30));
+            assert!(engine.urgent_reencodes_pending() > 0, "repairs still wait");
+        }
+        refill.abort();
+    }
+
+    // Impact: REPAIR-PROGRESS (`spec/engine_lanes.qnt`), the converse: a
+    // node filling up fetches for days, and a chunk below the watermark
+    // cannot wait for that.
+    // Should: keep finishing repairs while every pull slot, and every slot
+    // of the only source, is taken by slow pulls that never run out, also
+    // once that source is marked slow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repairs_progress_while_the_fetch_queue_never_empties() {
+        let jobs = two_jobs("repair-progress").await;
+        let mut transport = Paced::new(jobs.net.clone(), 1);
+        transport.slow = jobs.pulled.clone();
+        transport.slow_delay = std::time::Duration::from_secs(2);
+        let transport = Arc::new(transport);
+        let limits = PullLimits {
+            fetch_global: 3,
+            fetch_per_peer: 2,
+            urgent_reserve: 1,
+            ..PullLimits::default()
+        };
+        let engine = jobs.engine(transport.clone(), true, HashSet::new(), limits);
+        let refill = refill_pulls(&engine);
+        wait_until("busy pull slots", || {
+            transport.slow_load.lock().unwrap().0 == 2
+        })
+        .await;
+        for n in 0..6 {
+            if n == 3 {
+                let now = std::time::Instant::now();
+                engine.sched.record_peer_success(2, now);
+                engine
+                    .sched
+                    .record_peer_failure(2, fetch::PeerFailure::Timeout, now);
+                assert!(engine.sched.peer_slow(2, now));
+            }
+            let before = jobs.repairs_of(1);
+            assert!(engine.enqueue_reencode(reencode_cmd(&blob_id(100 + n), 0), true));
+            // Shorter than one pull's fetch: it did not wait for a slot.
+            tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+                while jobs.repairs_of(1) == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("repair {n} never got its turn"));
+            assert!(engine.queued_len() > 0, "pulls still wait");
+        }
+        refill.abort();
+    }
+
+    // Impact: one Synology repair took ~80 s, most of it spent asking three
+    // offline nodes for shards.
+    // Should: rebuild from the holders that are up.
+    // Should not: contact a holder the liveness evidence calls dark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_never_asks_a_dark_holder() {
+        let jobs = two_jobs("repair-dark").await;
+        // Node 3 (up) holds exactly K classes, none of them the lost one;
+        // node 2 (dark) holds the rest.
+        let on_three: HashSet<Blake3Hash> = jobs.repaired[15..25].iter().copied().collect();
+        let transport = Arc::new(Paced::new(jobs.net.clone(), 1));
+        let engine = jobs.engine(transport.clone(), false, on_three, PullLimits::default());
+        assert!(engine.enqueue_reencode(reencode_cmd(&blob_id(100), 0), true));
+        repairs_drained(&engine).await;
+        assert_eq!(jobs.repairs_of(1), 1);
+        assert_eq!(transport.asked(3), (1, 10), "K shards, one at a time");
+        assert_eq!(transport.asked(2), (0, 0), "the dark node is left alone");
+    }
+
+    // Should: keep pulls and repairs together inside the global cap, and
+    // give one source at most its pull share plus one repair fetch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_lanes_together_stay_inside_the_limits() {
+        let jobs = two_jobs("lane-limits").await;
+        let mut transport = Paced::new(jobs.net.clone(), 5);
+        transport.slow = jobs.pulled.clone();
+        transport.slow_delay = std::time::Duration::from_millis(5);
+        let transport = Arc::new(transport);
+        let limits = PullLimits {
+            fetch_global: 4,
+            fetch_per_peer: 3,
+            urgent_reserve: 1,
+            ..PullLimits::default()
+        };
+        let engine = jobs.engine(transport.clone(), true, HashSet::new(), limits);
+        let refills = [refill_repairs(&engine), refill_pulls(&engine)];
+        wait_until("ten repairs", || jobs.repairs_of(1) >= 10).await;
+        for refill in refills {
+            refill.abort();
+        }
+        assert!(transport.slow_load.lock().unwrap().1 <= 3, "pull slots");
+        assert_eq!(transport.asked(2).0, 4, "both lanes ran at once, in caps");
+        assert_eq!(transport.asked(-1).0, 4);
+    }
+
+    // Impact: the repair lane has no probe of its own; without a wake-up a
+    // lazy repair queued during a space pause waited for the next urgent one.
+    // Should: hold a lazy repair while the node is held back for space, and
+    // run it by itself once space is back.
+    // Should: end both lanes when the last handle goes, even while held back.
+    #[tokio::test(start_paused = true)]
+    async fn lazy_repairs_resume_by_themselves_after_a_space_pause() {
+        let base = std::env::temp_dir().join(format!("hopnet-lazy-pause-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.to_str().unwrap().to_string();
+        let extra = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let space = space_over(10, 100, 50, extra.clone());
+        let net = idle_net();
+        let state = Arc::new(HeldOnTwo {
+            net: net.clone(),
+            two_reachable: true,
+            two_member: true,
+            panic_manifest: false,
+            view_delay: std::time::Duration::ZERO,
+            held_on_three: HashSet::new(),
+            view_fails: false.into(),
+            view_calls: 0.into(),
+        });
+        let engine = EngineHandle::spawn(
+            Seams {
+                transport: net.clone(),
+                state: state.clone(),
+                submitter: net.clone(),
+                local_state: net.clone(),
+            },
+            EngineConfig {
+                space: Some(space.clone()),
+                fragments_dir: dir.clone(),
+                limits: PullLimits::default(),
+            },
+            tokio::runtime::Handle::current(),
+        );
+        // Running one derives the storage view.
+        let ran = || state.view_calls.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        // Queued just before the pause: the current-thread runtime runs no
+        // lane until we await (and a paused engine takes no lazy work).
+        assert!(engine.enqueue_reencode(reencode_cmd(&blob_id(100), 0), false));
+        assert!(space.reserve(&dir, 1, WriteClass::Pull).is_err());
+        tokio::time::sleep(SPACE_REPROBE * 3).await;
+        assert!(!ran(), "held while paused");
+
+        extra.store(1000, std::sync::atomic::Ordering::Release);
+        tokio::time::sleep(SPACE_REPROBE * 2 + std::time::Duration::from_secs(1)).await;
+        assert!(!space.paused());
+        assert!(ran(), "taken after the resume");
+
+        extra.store(0, std::sync::atomic::Ordering::Release);
+        assert!(space.reserve(&dir, 1, WriteClass::Pull).is_err());
+        drop(engine);
+        tokio::time::sleep(SPACE_REPROBE * 2).await;
+        assert_eq!(Arc::strong_count(&state), 1, "both lanes ended");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn reencode_cmd(blob: &BlobId, chunk_number: u32) -> ReencodeCmd {
@@ -2105,22 +2634,17 @@ mod tests {
             },
             tokio::runtime::Handle::current(),
         );
-        // A blob with no goal: its pull check answers without reading
-        // anything, after the urgent branch has had its turn.
-        let other = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c902").unwrap();
-
         engine.set_urgent_reencodes(HashMap::new());
         assert!(engine.enqueue_reencode(reencode_cmd(&blob_id, 0), true));
-        engine.pull_blob(other.clone()).await.unwrap();
+        repairs_drained(&engine).await;
         assert_eq!(
             state.view_calls.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
-        assert_eq!(engine.urgent_reencodes_pending(), 0);
 
         engine.set_urgent_reencodes(HashMap::from([((blob_id.clone(), 0), vec![1])]));
         assert!(engine.enqueue_reencode(reencode_cmd(&blob_id, 0), true));
-        engine.pull_blob(other).await.unwrap();
+        repairs_drained(&engine).await;
         assert!(state.view_calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2214,6 +2738,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         for f in &outcome.fragments {
             let data = fragstore::read_fragment(&dir_src, &f.fragment_hash).unwrap();
@@ -2268,6 +2793,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         let (result, items) = pull_with_lane(&seams(net2.clone()), &dir_dst2, &blob_id).await;
         assert_eq!(result.pulled, 30);
@@ -2292,6 +2818,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         let (result, items) = pull_with_lane(&seams(net3), &dir_dst2, &blob_id).await;
         assert_eq!(result, PullOutcome::default());
@@ -2337,6 +2864,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         let (result, items) = pull_with_lane(&seams(regoal.clone()), &dir, &blob_id).await;
         assert_eq!(result, PullOutcome::default(), "nothing owed, nothing done");
@@ -2362,6 +2890,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         let (result, items) = pull_with_lane(&seams(birth.clone()), &dir, &blob_id).await;
         assert_eq!(result.owed, 0);
@@ -2389,6 +2918,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(all_hashes),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         let (result, items) = pull_with_lane(&seams(believed.clone()), &dir, &blob_id).await;
         assert!(result.evidence_queued);
@@ -2425,6 +2955,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         for f in outcome.fragments.iter().filter(|f| !f.recovery) {
             let data = fragstore::read_fragment(&dir_src, &f.fragment_hash).unwrap();
@@ -2454,6 +2985,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         let (result, items) = pull_with_lane(&seams(dead.clone()), &dir_dst2, &blob_id).await;
         assert_eq!(result.failed, 30);
@@ -2483,6 +3015,7 @@ mod tests {
             submitted: Mutex::new(Vec::new()),
             inventoried: Mutex::new(Default::default()),
             payloads: Mutex::new(Vec::new()),
+            own_manifests: HashMap::new(),
         });
         for f in &outcome.fragments {
             let data = fragstore::read_fragment(&dir_src, &f.fragment_hash).unwrap();

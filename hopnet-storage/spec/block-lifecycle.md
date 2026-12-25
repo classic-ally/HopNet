@@ -415,9 +415,12 @@ surface per-urgency-tier time-to-conformance in the resilience pane.
     by construction. Fairness is structural instead: the staleness
     drain consumes its own work-list, and fulfillment samples
     randomly over a draining set — pinned by tests, not by the
-    checker.
+    checker. Between a node's two kinds of transfer work, fetches
+    and repairs, it IS checked: `engine_lanes.qnt` proves that
+    neither waits on the other's queue (FETCH-PROGRESS,
+    REPAIR-PROGRESS), and two engine tests pin the code to it.
   - **Substrate liveness.** Tokio channels deliver, apalis crons
-    fire, the serial worker eventually runs: trusted, not modeled.
+    fire, the engine's lanes eventually run: trusted, not modeled.
     The model's tick abstracts all of it; a wedged runtime stalls
     convergence but cannot break safety, since deletion is guarded
     by the predicate, not by timing.
@@ -728,8 +731,10 @@ optimization and carries no proof obligation.
     are adjacent rungs with the same actor and guard shape.
   - The urgency ladder survives as queue order: duties sort by
     liveness deficit first (below-watermark chunks rebuild before
-    routine handoffs), then age — same serial worker, same bounded
-    memory. Below W with a down responsible, the lowest-live-class
+    routine handoffs), then age. That order is one chunk's; across
+    chunks, repair has a lane of its own beside the pulls, one
+    chunk at a time (since 2026-12: a single worker taking repairs
+    first stopped a new node from ever filling). Below W with a down responsible, the lowest-live-class
     responsible rebuilds as a deputy: a surplus, belief-protected
     copy, matching today's urgent semantics so degraded chunks do
     not wait out the decay gate.
@@ -1324,8 +1329,9 @@ optimization and carries no proof obligation.
       the same type and age (one constant); one lane for both is a
       later merge.
     - Serial fetch. Pulls run in a window of 64 blobs whose class
-      fetches share a global cap (24, less 4 held for urgent
-      re-encode), a per-peer cap (8) and a per-blob share (6), each
+      fetches share a global cap (24, less the 4 of the repair
+      lane, which also has one slot per source of its own and is
+      never held up by the pulls'), a per-peer cap (8) and a per-blob share (6), each
       with a 30 s deadline. A source failing at the transport three
       times running parks (30 s doubling to 10 min); one the host's
       liveness evidence calls dark is skipped; a blob a class of which

@@ -1999,7 +1999,8 @@ pub struct PolicyTickReport {
     pub repair_grace_online: usize,
     pub watermark: usize,
     /// Chunks below the watermark with a class this node owes a rebuild
-    /// of (all enqueued, urgently, unless already queued).
+    /// of (all enqueued, urgently, unless already queued). The last scan's
+    /// count when this tick skipped its own.
     pub urgent_chunks_owed: usize,
     /// Chunks at or above the watermark with a class this node owes a
     /// rebuild of — one is picked per tick.
@@ -2020,8 +2021,51 @@ pub struct PolicyTickReport {
     /// Wall time of the repair scan (plus its goal lookups), so a tick that
     /// overruns its 5-minute cron is visible without a profiler.
     pub scan_ms: u64,
+    /// The tick left the repair scan out (`scan_can_wait`).
+    pub scan_skipped: bool,
+    /// The scan the counts above come from; None with re-encode off.
+    #[serde(skip)]
+    pub repair_scan: Option<RepairScan>,
     /// The pull planner's last pass and its feed (RFC-STORAGE-003 S3).
     pub planner: crate::storage_host::pull_planner::PlannerReport,
+}
+
+/// What a repair scan was taken against, and what it found.
+#[derive(Debug, Clone)]
+pub struct RepairScan {
+    /// Unix seconds.
+    at: i64,
+    online: std::collections::HashSet<i32>,
+    members: std::collections::HashSet<i32>,
+    watermark: usize,
+    urgent_chunks_owed: usize,
+    lazy_chunks_owed: usize,
+}
+
+/// Urgent repairs still queued from which a rescan would only find the
+/// backlog again: hours of work at one chunk at a time.
+const SCAN_BACKLOG: usize = 1024;
+/// A scan is never older than this, whatever the backlog.
+const SCAN_MAX_AGE_SECS: i64 = 30 * 60;
+
+/// Whether this tick can leave out the repair scan, which reads the whole
+/// fragment table (1 to 2 minutes on the Synology): repairs are backed up,
+/// the last scan is recent, and it was taken against the same nodes and
+/// watermark. A node that comes or goes changes what is owed, so it always
+/// brings a scan; that scan is what drops the repairs no longer needed.
+fn scan_can_wait(
+    last: &RepairScan,
+    pending: usize,
+    online: &std::collections::HashSet<i32>,
+    members: &std::collections::HashSet<i32>,
+    watermark: usize,
+    now: i64,
+) -> bool {
+    pending >= SCAN_BACKLOG
+        && (0..SCAN_MAX_AGE_SECS).contains(&(now - last.at))
+        && last.online == *online
+        && last.members == *members
+        && last.watermark == watermark
 }
 
 /// The engine policy tick (RFC-STORAGE-001 Repair; RFC-STORAGE-002 S6):
@@ -2093,7 +2137,7 @@ async fn policy_tick_rungs(app_state: &AppState) -> Result<PolicyTickReport, Err
     // a dead class rebuilds it once ready (below the watermark, or no
     // holder is merely asleep inside its tier); below the watermark the
     // deputy rule has the lowest live class's responsible cover a down
-    // responsible. Urgent items preempt pulls; one lazy pick per tick.
+    // responsible. Urgent items go before lazy ones; one lazy pick per tick.
     // Every DB read in this tick runs on the blocking pool: the scan below
     // walks the whole fragment table, and the tick shares its runtime with
     // the consensus host and the HTTP surface.
@@ -2114,6 +2158,8 @@ async fn policy_tick_rungs(app_state: &AppState) -> Result<PolicyTickReport, Err
     let mut lazy_owed = 0usize;
     let mut scan_ms = 0u64;
     let mut repair_grace_online = 0usize;
+    let mut scan_skipped = false;
+    let mut repair_scan: Option<RepairScan> = None;
     if settings.reencode_enabled {
         let members: std::collections::HashSet<i32> = member_ids.iter().copied().collect();
         // Repair's "up": the grid plus members in liveness contact within the
@@ -2135,133 +2181,177 @@ async fn policy_tick_rungs(app_state: &AppState) -> Result<PolicyTickReport, Err
                 "policy tick: members within the repair grace count as up"
             );
         }
-        let (candidates, goals, elapsed) = {
-            let pool = app_state.db_pool.clone();
-            let (online, members) = (online.clone(), members.clone());
-            tokio::task::spawn_blocking(move || {
-                let started = std::time::Instant::now();
-                let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
-                let candidates = crate::db::inventory::find_chunks_with_missing_classes(
-                    &conn, &online, &members,
-                )
-                .map_err(|e| format!("repair scan: {e:?}"))?;
-                // Goal assignments, memoized per blob (many chunks share one).
-                let mut goals: std::collections::HashMap<hopnet_storage::BlobId, Option<Vec<i32>>> =
-                    Default::default();
-                for cand in &candidates {
-                    if !goals.contains_key(&cand.blob_id) {
-                        let assignment =
-                            hopnet_storage::lifecycle::pull_target(&conn, &cand.blob_id)
-                                .map_err(|e| format!("pull target: {e}"))?
-                                .map(|t| t.assignment);
-                        goals.insert(cand.blob_id.clone(), assignment);
+        let now = chrono::Utc::now().timestamp();
+        let pending = app_state
+            .storage
+            .get()
+            .map_or(0, |engine| engine.urgent_reencodes_pending());
+        let last_scan = app_state
+            .last_tick
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|t| t.repair_scan.clone())
+            .filter(|s| scan_can_wait(s, pending, &online, &members, view.watermark, now));
+        if let Some(last) = last_scan {
+            scan_skipped = true;
+            urgent_owed = last.urgent_chunks_owed;
+            lazy_owed = last.lazy_chunks_owed;
+            repair_scan = Some(last);
+        } else {
+            let (candidates, goals, elapsed) = {
+                let pool = app_state.db_pool.clone();
+                let (online, members) = (online.clone(), members.clone());
+                tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
+                    let candidates = crate::db::inventory::find_chunks_with_missing_classes(
+                        &conn, &online, &members,
+                    )
+                    .map_err(|e| format!("repair scan: {e:?}"))?;
+                    // Goal assignments, memoized per blob (many chunks share one).
+                    let mut goals: std::collections::HashMap<
+                        hopnet_storage::BlobId,
+                        Option<Vec<i32>>,
+                    > = Default::default();
+                    for cand in &candidates {
+                        if !goals.contains_key(&cand.blob_id) {
+                            let assignment =
+                                hopnet_storage::lifecycle::pull_target(&conn, &cand.blob_id)
+                                    .map_err(|e| format!("pull target: {e}"))?
+                                    .map(|t| t.assignment);
+                            goals.insert(cand.blob_id.clone(), assignment);
+                        }
                     }
-                }
-                Ok::<_, String>((candidates, goals, started.elapsed()))
-            })
-            .await
-            .map_err(|e| Error::Failed(Arc::new(format!("repair scan join: {e}").into())))?
-            .map_err(|e| Error::Failed(Arc::new(e.into())))?
-        };
-        scan_ms = elapsed.as_millis() as u64;
-        if elapsed > std::time::Duration::from_secs(60) {
-            tracing::warn!(
-                scan_ms,
-                candidates = candidates.len(),
-                "policy tick: repair scan is slow"
-            );
-        }
-        if let Some(engine) = app_state.storage.get() {
-            let up: std::collections::BTreeSet<i32> = online.iter().copied().collect();
-            let mut lazy_pick: Option<ReencodeCmd> = None;
-            let mut urgent_cmds: Vec<ReencodeCmd> = Vec::new();
-            for cand in candidates {
-                // No goal on record: nothing is owed until the record
-                // reaches it (the staleness pass will re-goal it).
-                let Some(Some(assignment)) = goals.get(&cand.blob_id) else {
-                    continue;
-                };
-                let hopeful_down: std::collections::BTreeSet<i32> = cand
-                    .classes
-                    .iter()
-                    .flat_map(|(_, holders)| holders.iter().copied())
-                    .filter(|n| !online.contains(n) && members.contains(n))
-                    .collect();
-                let chunk = ChunkState {
-                    classes: cand
+                    Ok::<_, String>((candidates, goals, started.elapsed()))
+                })
+                .await
+                .map_err(|e| Error::Failed(Arc::new(format!("repair scan join: {e}").into())))?
+                .map_err(|e| Error::Failed(Arc::new(e.into())))?
+            };
+            scan_ms = elapsed.as_millis() as u64;
+            if elapsed > std::time::Duration::from_secs(60) {
+                tracing::warn!(
+                    scan_ms,
+                    candidates = candidates.len(),
+                    "policy tick: repair scan is slow"
+                );
+            }
+            if let Some(engine) = app_state.storage.get() {
+                let up: std::collections::BTreeSet<i32> = online.iter().copied().collect();
+                let mut lazy_pick: Option<ReencodeCmd> = None;
+                let mut urgent_cmds: Vec<ReencodeCmd> = Vec::new();
+                for cand in candidates {
+                    // No goal on record: nothing is owed until the record
+                    // reaches it (the staleness pass will re-goal it).
+                    let Some(Some(assignment)) = goals.get(&cand.blob_id) else {
+                        continue;
+                    };
+                    let hopeful_down: std::collections::BTreeSet<i32> = cand
                         .classes
                         .iter()
-                        .map(|(class, holders)| ClassState {
-                            holders: holders.iter().copied().collect(),
-                            responsible: assignment.get(*class as usize).copied().unwrap_or(-1),
+                        .flat_map(|(_, holders)| holders.iter().copied())
+                        .filter(|n| !online.contains(n) && members.contains(n))
+                        .collect();
+                    let chunk = ChunkState {
+                        classes: cand
+                            .classes
+                            .iter()
+                            .map(|(class, holders)| ClassState {
+                                holders: holders.iter().copied().collect(),
+                                responsible: assignment.get(*class as usize).copied().unwrap_or(-1),
+                            })
+                            .collect(),
+                        up: up.clone(),
+                        hopeful_down,
+                        k: hopnet_storage::rs::ORIGINAL_FRAGMENTS_PER_CHUNK,
+                        watermark: view.watermark,
+                    };
+                    let mut owed: Vec<u32> = reconcile::plan(&chunk, my_node_id)
+                        .into_iter()
+                        .filter_map(|d| match d {
+                            Duty::Reencode { classes } => Some(classes),
+                            Duty::Pull { .. } => None,
                         })
-                        .collect(),
-                    up: up.clone(),
-                    hopeful_down,
-                    k: hopnet_storage::rs::ORIGINAL_FRAGMENTS_PER_CHUNK,
-                    watermark: view.watermark,
-                };
-                let mut owed: Vec<u32> = reconcile::plan(&chunk, my_node_id)
-                    .into_iter()
-                    .filter_map(|d| match d {
-                        Duty::Reencode { classes } => Some(classes),
-                        Duty::Pull { .. } => None,
-                    })
-                    .flatten()
-                    .collect();
-                if let Some(deputy) = reconcile::deputy(&chunk, my_node_id) {
-                    owed.extend(deputy);
-                }
-                owed.sort_unstable();
-                owed.dedup();
-                if owed.is_empty() {
-                    continue;
-                }
-                let urgent = cand.live_classes < view.watermark;
-                let cmd = ReencodeCmd {
-                    blob_id: cand.blob_id,
-                    chunk_number: cand.chunk_number,
-                    missing_classes: owed,
-                };
-                if urgent {
-                    urgent_cmds.push(cmd);
-                } else {
-                    lazy_owed += 1;
-                    if lazy_pick.is_none() {
-                        lazy_pick = Some(cmd);
+                        .flatten()
+                        .collect();
+                    if let Some(deputy) = reconcile::deputy(&chunk, my_node_id) {
+                        owed.extend(deputy);
+                    }
+                    owed.sort_unstable();
+                    owed.dedup();
+                    if owed.is_empty() {
+                        continue;
+                    }
+                    let urgent = cand.live_classes < view.watermark;
+                    let cmd = ReencodeCmd {
+                        blob_id: cand.blob_id,
+                        chunk_number: cand.chunk_number,
+                        missing_classes: owed,
+                    };
+                    if urgent {
+                        urgent_cmds.push(cmd);
+                    } else {
+                        lazy_owed += 1;
+                        if lazy_pick.is_none() {
+                            lazy_pick = Some(cmd);
+                        }
                     }
                 }
-            }
-            // Publish this tick's urgent set before queueing it: the
-            // engine drops a queued urgent chunk this tick no longer owes
-            // (its holders came back), so a wrong tick costs at most one
-            // tick's work.
-            urgent_owed = urgent_cmds.len();
-            engine.set_urgent_reencodes(
-                urgent_cmds
-                    .iter()
-                    .map(|c| {
-                        (
-                            (c.blob_id.clone(), c.chunk_number),
-                            c.missing_classes.clone(),
-                        )
-                    })
-                    .collect(),
-            );
-            for cmd in urgent_cmds {
-                // A chunk still queued from an earlier tick is not
-                // queued twice.
-                if engine.enqueue_reencode(cmd, true) {
-                    urgent_enqueued += 1;
+                // Publish this tick's urgent set before queueing it: the
+                // engine drops a queued urgent chunk this tick no longer owes
+                // (its holders came back), so a wrong tick costs at most one
+                // tick's work.
+                urgent_owed = urgent_cmds.len();
+                engine.set_urgent_reencodes(
+                    urgent_cmds
+                        .iter()
+                        .map(|c| {
+                            (
+                                (c.blob_id.clone(), c.chunk_number),
+                                c.missing_classes.clone(),
+                            )
+                        })
+                        .collect(),
+                );
+                for cmd in urgent_cmds {
+                    // A chunk still queued from an earlier tick is not
+                    // queued twice.
+                    if engine.enqueue_reencode(cmd, true) {
+                        urgent_enqueued += 1;
+                    }
+                }
+                if let Some(cmd) = lazy_pick {
+                    lazy_enqueued = usize::from(engine.enqueue_reencode(cmd, false));
                 }
             }
-            if let Some(cmd) = lazy_pick {
-                lazy_enqueued = usize::from(engine.enqueue_reencode(cmd, false));
-            }
+            repair_scan = Some(RepairScan {
+                at: now,
+                online,
+                members,
+                watermark: view.watermark,
+                urgent_chunks_owed: urgent_owed,
+                lazy_chunks_owed: lazy_owed,
+            });
         }
     } else if let Some(engine) = app_state.storage.get() {
         // Re-encode turned off: nothing queued is owed any more.
         engine.set_urgent_reencodes(Default::default());
+    }
+
+    let urgent_pending = app_state
+        .storage
+        .get()
+        .map_or(0, |engine| engine.urgent_reencodes_pending());
+    if urgent_pending > 0 {
+        tracing::info!(
+            pending = urgent_pending,
+            owed = urgent_owed,
+            queued = urgent_enqueued,
+            scan_skipped,
+            scan_ms,
+            "policy tick: urgent repairs pending"
+        );
     }
 
     // (2b) The staleness pass's grace rung (S4): if no proposer has run
@@ -2313,16 +2403,15 @@ async fn policy_tick_rungs(app_state: &AppState) -> Result<PolicyTickReport, Err
         urgent_chunks_owed: urgent_owed,
         lazy_chunks_owed: lazy_owed,
         urgent_reencodes: urgent_enqueued,
-        urgent_reencodes_pending: app_state
-            .storage
-            .get()
-            .map_or(0, |engine| engine.urgent_reencodes_pending()),
+        urgent_reencodes_pending: urgent_pending,
         lazy_reencodes: lazy_enqueued,
         pull_kicks,
         confirms_proposed,
         grace_declared,
         eviction,
         scan_ms,
+        scan_skipped,
+        repair_scan,
         planner,
     };
     *app_state.last_tick.lock().unwrap() = Some(report.clone());
@@ -2334,6 +2423,42 @@ mod tests {
     use super::*;
     use hopnet_storage::types::Blake3Hash;
     use std::collections::HashSet;
+
+    // Impact: on the Synology (2026-12-25) each scan read the whole fragment
+    // table for 1 to 2 minutes, every 5, only to find the same ~85k chunks.
+    // Should: leave the scan out while repairs are backed up and nothing it
+    // depends on has changed.
+    // Should not: leave it out once the backlog is short, a node came or
+    // went, the watermark moved, the scan is old, or the clock ran back.
+    #[test]
+    fn a_repair_scan_waits_only_while_it_would_find_the_same_backlog() {
+        let ids = |ids: &[i32]| ids.iter().copied().collect::<HashSet<i32>>();
+        let last = RepairScan {
+            at: 10_000,
+            online: ids(&[0, 1]),
+            members: ids(&[0, 1, 2]),
+            watermark: 15,
+            urgent_chunks_owed: 85_000,
+            lazy_chunks_owed: 3,
+        };
+        let wait = |pending, online: &[i32], members: &[i32], watermark, now| {
+            scan_can_wait(&last, pending, &ids(online), &ids(members), watermark, now)
+        };
+        assert!(wait(1024, &[0, 1], &[0, 1, 2], 15, 10_300));
+        assert!(
+            !wait(1023, &[0, 1], &[0, 1, 2], 15, 10_300),
+            "short backlog"
+        );
+        assert!(!wait(1024, &[0, 1, 2], &[0, 1, 2], 15, 10_300), "came back");
+        assert!(!wait(1024, &[0], &[0, 1, 2], 15, 10_300), "went away");
+        assert!(!wait(1024, &[0, 1], &[0, 1], 15, 10_300), "left the view");
+        assert!(!wait(1024, &[0, 1], &[0, 1, 2], 14, 10_300), "watermark");
+        assert!(!wait(1024, &[0, 1], &[0, 1, 2], 15, 11_800), "30 min old");
+        assert!(
+            !wait(1024, &[0, 1], &[0, 1, 2], 15, 9_999),
+            "clock ran back"
+        );
+    }
 
     fn test_pool() -> r2d2::Pool<crate::db::SqliteConnectionManager> {
         let manager = crate::db::SqliteConnectionManager::memory();

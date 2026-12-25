@@ -10,7 +10,7 @@
 use crate::admission::{self, Admission, PauseReason, SpaceGuard, WriteClass};
 use crate::fragstore;
 use crate::rs::{ORIGINAL_FRAGMENTS_PER_CHUNK, RECOVERY_FRAGMENTS_PER_CHUNK};
-use crate::traits::{LocalStateSink, StateReader, Transport};
+use crate::traits::{LocalStateSink, StateReader};
 use crate::types::BlobId;
 use crate::StorageError;
 use hopnet_common::Blake3Hash;
@@ -131,46 +131,15 @@ pub(crate) fn regenerate_missing(
 }
 
 /// Re-encode one chunk's missing classes on THIS node: gather any K live
-/// shards (local disk first, then peers via discovery), regenerate, verify
-/// EVERY result against the manifest hashes — a single mismatch stores
-/// nothing (loud failure; a silent RS-library behavior change must never
-/// propagate unverifiable bytes) — then store and mark local. Inventory
-/// settles via the next self-check; no consensus transaction.
-#[allow(clippy::too_many_arguments)]
-pub async fn reencode_chunk<T, S, L>(
-    transport: &std::sync::Arc<T>,
-    state: &S,
-    local_state: &L,
-    fragments_dir: &str,
-    blob_id: &BlobId,
-    chunk_number: u32,
-    missing_classes: &[u32],
-    space: (&SpaceGuard, WriteClass),
-) -> Result<ReencodeOutcome, EngineError>
-where
-    T: Transport + 'static,
-    S: StateReader,
-    L: LocalStateSink,
-{
-    reencode_chunk_via(
-        state,
-        local_state,
-        fragments_dir,
-        blob_id,
-        chunk_number,
-        missing_classes,
-        space,
-        |hash, hint, members| async move {
-            crate::api::find_fragment_via(transport, &hash, &members, Some(hint)).await
-        },
-    )
-    .await
-}
-
-/// `reencode_chunk` with the shard fetch supplied by the caller: the pull
-/// path routes it through the fetch scheduler (caps, deadline, parked and
-/// dark peers skipped); the repair path uses plain discovery. `fetch`
-/// gets a shard's hash, its attested holders and the view's members.
+/// shards (local disk first, then peers), regenerate, verify EVERY result
+/// against the manifest hashes — a single mismatch stores nothing (loud
+/// failure; a silent RS-library behavior change must never propagate
+/// unverifiable bytes) — then store and mark local. Inventory settles via
+/// the next self-check; no consensus transaction.
+///
+/// `fetch` gets a shard's hash, its attested holders and every known peer;
+/// both callers route it through the fetch scheduler (`ShardSources`).
+/// Shards with a reachable attested holder are asked for first.
 #[allow(clippy::too_many_arguments)]
 pub async fn reencode_chunk_via<S, L, F, Fut>(
     state: &S,
@@ -258,20 +227,26 @@ where
     }
     let mut fetched = 0usize;
     if shards.len() < ORIGINAL_FRAGMENTS_PER_CHUNK {
-        let view = state.storage_view()?;
-        let want: Vec<(u32, Blake3Hash)> = classes
+        let peers = state.all_peers()?;
+        let mut want: Vec<(u32, Blake3Hash)> = classes
             .iter()
             .filter(|(c, _)| !shards.contains_key(c) && !targets.contains(c))
             .map(|(c, (h, _))| (*c, *h))
             .collect();
         let hashes: Vec<Blake3Hash> = want.iter().map(|(_, h)| *h).collect();
         let mut sources = state.fragment_sources(&hashes)?;
+        want.sort_by_cached_key(|(class, hash)| {
+            let reachable = sources
+                .get(hash)
+                .is_some_and(|s| s.iter().any(|p| state.peer_reachable(p.node_id)));
+            (!reachable, *class)
+        });
         for (class, hash) in want {
             if shards.len() >= ORIGINAL_FRAGMENTS_PER_CHUNK {
                 break;
             }
             let hint = sources.remove(&hash).unwrap_or_default();
-            if let Some(data) = fetch(hash, hint, view.members.clone()).await {
+            if let Some(data) = fetch(hash, hint, peers.clone()).await {
                 shards.insert(class, data);
                 fetched += 1;
             }

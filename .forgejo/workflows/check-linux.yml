@@ -106,6 +106,13 @@ jobs:
         working-directory: hopnet-storage
         run: nix shell nixpkgs#nodejs -c npx --yes @informalsystems/quint typecheck spec/storage_policy.qnt
 
+      - name: quint typecheck and test (engine lanes)
+        working-directory: hopnet-storage
+        run: |
+          nix shell nixpkgs#nodejs -c npx --yes @informalsystems/quint typecheck spec/engine_lanes.qnt
+          nix shell nixpkgs#nodejs -c npx --yes @informalsystems/quint test spec/engine_lanes.qnt --main lanes
+          nix shell nixpkgs#nodejs -c npx --yes @informalsystems/quint test spec/engine_lanes.qnt --main single_loop_neg --match starves
+
       - name: quint test (witness suites, all configs)
         working-directory: hopnet-storage
         run: |

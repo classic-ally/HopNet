@@ -659,8 +659,12 @@ apply functions inside consensus handlers.
       member in liveness contact as up for 15 minutes after this node
       boots or after the member's contact resumes (`HOPNET_REPAIR_GRACE_SECS`),
       so a crossing's simultaneous reboots no longer trigger re-encodes
-      of every chunk (the 2026.10.8 storm); re-encode off the pull
-      dispatch loop remains open.
+      of every chunk (the 2026.10.8 storm).
+      [~] Two engine lanes (next release): repairs run beside the pulls with
+      transfer slots of their own, so neither can starve the other
+      (`hopnet-storage/spec/engine_lanes.qnt`); a repair skips holders known
+      to be offline, a mark that meets a busy database is retried, and the
+      tick leaves out its repair scan while a large backlog is unchanged.
 - [x] Consensus↔storage quorum single-sourced + active-profile watermark
       (2026-07-21): quorum math extracted to `hopnet_common::quorum`
       (one source of truth for both the consensus engine and the storage
