@@ -27,6 +27,8 @@ use hopnet_projection::host::{
     TxSubmitError, UserSession, WriteAdmission, WriteCheckError,
 };
 
+use hopnet_projection::user_keys::test_support;
+
 const USER_ID: i32 = 1;
 const OTHER_USER_ID: i32 = 2;
 
@@ -274,27 +276,31 @@ fn setup_env(blob_bytes: Vec<u8>) -> TestEnv {
         conn.execute_batch(
             "CREATE TABLE users (
                  user_id INTEGER PRIMARY KEY,
-                 username TEXT NOT NULL,
-                 x25519_pubkey BLOB
+                 username TEXT NOT NULL
              );
              CREATE TABLE nodes (node_id INTEGER PRIMARY KEY);",
         )
         .unwrap();
         hopnet_consensus::store::install_schema(&conn).unwrap();
+        test_support::create_table(&conn);
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         crate::db::CHAIN.install(&conn).unwrap();
 
-        let pubkey = *custody_fixture().kem_key().as_legacy_bytes().unwrap();
-        conn.execute(
-            "INSERT INTO users (user_id, username, x25519_pubkey) VALUES (?, 'alice', ?)",
-            rusqlite::params![USER_ID, pubkey.as_slice()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO users (user_id, username, x25519_pubkey) VALUES (?, 'mallory', X'00')",
-            rusqlite::params![OTHER_USER_ID],
-        )
-        .unwrap();
+        for (user, name, key) in [
+            (USER_ID, "alice", custody_fixture().kem_key()),
+            (
+                OTHER_USER_ID,
+                "mallory",
+                test_support::test_kem_key(OTHER_USER_ID),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO users (user_id, username) VALUES (?, ?)",
+                rusqlite::params![user, name],
+            )
+            .unwrap();
+            test_support::add_kem_key(&conn, user, 0, &key);
+        }
     }
 
     let paths = session_fixture().paths;

@@ -74,6 +74,9 @@ struct Claims {
     exp: usize,  // expiry of our token
     iss: String, // issuer is nodeID that issued it
     uid: String, // userid id userID it's valid for
+    /// The generation of the user's root the token was issued under: a
+    /// passphrase change ends every token from before it.
+    generation: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,6 +153,21 @@ pub async fn auth_middleware(
     })?;
     match db::users::get_user_by_userid(app_state.db_pool.get(), uid) {
         Ok(Some(_user)) => {
+            let newest = app_state
+                .db_pool
+                .get()
+                .ok()
+                .and_then(|conn| db::roots::newest_generation(&conn, uid).ok())
+                .ok_or_else(|| AuthError {
+                    message: "Error checking user database".to_string(),
+                    status_code: StatusCode::INTERNAL_SERVER_ERROR,
+                })?;
+            if token_data.claims.generation < newest {
+                return Err(AuthError {
+                    message: "The passphrase was changed. Sign in again.".to_string(),
+                    status_code: StatusCode::UNAUTHORIZED,
+                });
+            }
             // store the user ID in request extensions
             req.extensions_mut().insert(uid);
             Ok(next.run(req).await) // future can check user perms here
@@ -167,15 +185,6 @@ pub async fn auth_middleware(
 
 fn decode_jwt(jwt_token: String, key: DecodingKey) -> Result<TokenData<Claims>, StatusCode> {
     decode(&jwt_token, &key, &Validation::default()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-}
-
-fn encode_jwt(iss: String, uid: String, key: EncodingKey) -> Result<String, StatusCode> {
-    let now = Utc::now();
-    let expire: TimeDelta = Duration::hours(1);
-    let exp: usize = (now + expire).timestamp() as usize;
-    let claim = Claims { exp, iss, uid };
-
-    encode(&Header::default(), &claim, &key).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub async fn sign_in(
@@ -203,22 +212,28 @@ pub async fn sign_in(
 
     // Unwrap private key — this IS the authentication (3-5s, 1 GiB Argon2id)
     // If the passphrase is wrong, ChaCha20-Poly1305 decryption fails
-    let encrypted_privkey = db_user.encrypted_privkey.clone();
-    let key_salt = db_user.key_salt.clone();
+    let unlock = app_state
+        .db_pool
+        .get()
+        .ok()
+        .and_then(|conn| db::roots::PassphraseUnlock::load(&conn, &db_user).ok())
+        .ok_or_else(|| AuthError {
+            message: "Database error".into(),
+            status_code: StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
     let passphrase = crate::passphrase::normalize_passphrase(&user_data.passphrase);
-    let custody = tokio::task::spawn_blocking(move || {
-        UserCustody::from_passphrase(&encrypted_privkey, &key_salt, &passphrase)
-    })
-    .await
-    .map_err(|_| AuthError {
-        message: "Internal error".into(),
-        status_code: StatusCode::INTERNAL_SERVER_ERROR,
-    })?
-    .map_err(|_| AuthError {
-        message: "Invalid credentials".into(),
-        status_code: StatusCode::UNAUTHORIZED,
-    })?;
+    let custody = tokio::task::spawn_blocking(move || unlock.open(&passphrase))
+        .await
+        .map_err(|_| AuthError {
+            message: "Internal error".into(),
+            status_code: StatusCode::INTERNAL_SERVER_ERROR,
+        })?
+        .map_err(|_| AuthError {
+            message: "Invalid credentials".into(),
+            status_code: StatusCode::UNAUTHORIZED,
+        })?;
 
+    let generation = custody.generation();
     let expires_at = Utc::now() + Duration::hours(duration_hours);
     let session = SessionEntry::new(custody, expires_at).map_err(|_| AuthError {
         message: "Internal error".into(),
@@ -281,6 +296,7 @@ pub async fn sign_in(
     let token = encode_jwt_with_duration(
         node_id.to_string(),
         db_user.user_id.to_string(),
+        generation,
         app_state.encoding_key,
         duration_hours,
     )?;
@@ -291,12 +307,18 @@ pub async fn sign_in(
 pub fn encode_jwt_with_duration(
     iss: String,
     uid: String,
+    generation: u32,
     key: EncodingKey,
     hours: i64,
 ) -> Result<String, AuthError> {
     let now = Utc::now();
     let exp = (now + Duration::hours(hours)).timestamp() as usize;
-    let claim = Claims { exp, iss, uid };
+    let claim = Claims {
+        exp,
+        iss,
+        uid,
+        generation,
+    };
     encode(&Header::default(), &claim, &key).map_err(|_| AuthError {
         message: "JWT encoding failed".into(),
         status_code: StatusCode::INTERNAL_SERVER_ERROR,
@@ -366,5 +388,90 @@ mod tests {
             granted.paths.encrypt_segment("Documents").unwrap(),
             session.paths.encrypt_segment("Documents").unwrap()
         );
+    }
+
+    // Impact: a passphrase change must end access from every session, token
+    // and device of before it, on every node, not only where it was made.
+    // Should: refuse them with 401 and drop the session, and admit ones of
+    // the new generation.
+    #[test]
+    fn a_passphrase_change_ends_what_came_before_it() {
+        use crate::db::roots::tests::{IDENTITY, insert_user, rotate, rotated_custody};
+        use tower::ServiceExt;
+
+        let state = crate::consensus::tests::create_test_app_state();
+        let uid = insert_user(
+            &mut state.db_pool.get().unwrap(),
+            &UserCustody::from_keychain(&IDENTITY),
+        );
+        let ok = || async { StatusCode::OK };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let router = axum::Router::new()
+            .route("/jwt", axum::routing::get(ok))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .merge(
+                axum::Router::new()
+                    .route("/device", axum::routing::get(ok))
+                    .layer(axum::middleware::from_fn_with_state(
+                        state.clone(),
+                        crate::devices::auth::device_token_auth_middleware,
+                    )),
+            );
+        let get = |path: &str, token: &str| {
+            let request = Request::get(path)
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move { router.oneshot(request).await.unwrap().status() }
+        };
+        let sign_in = |custody: UserCustody| {
+            let generation = custody.generation();
+            let (id, secret) = (db::CustomUUID::new(None), [generation as u8 + 1; 32]);
+            let hash = db::Blake3Hash::new(blake3::hash(hex::encode(secret).as_bytes()));
+            let wrapped = custody.wrap_for_device(&secret).unwrap();
+            let mut conn = state.db_pool.get().unwrap();
+            let tx = conn.transaction().unwrap();
+            db::devices::insert_device_token_tx(&tx, &id, uid, &hash, "", &wrapped, generation)
+                .unwrap();
+            tx.commit().unwrap();
+            let key = state.encoding_key.clone();
+            let jwt = encode_jwt_with_duration("0".into(), uid.to_string(), generation, key, 1);
+            let session = SessionEntry::new(custody, Utc::now() + Duration::hours(1)).unwrap();
+            (
+                jwt.map_err(|e| e.message).unwrap(),
+                format!("{id}.{}", hex::encode(secret)),
+                session,
+            )
+        };
+
+        runtime.block_on(async {
+            let (jwt, device, session) = sign_in(UserCustody::from_keychain(&IDENTITY));
+            state.session_store.write().await.insert(uid, session);
+            assert_eq!(get("/jwt", &jwt).await, StatusCode::OK);
+            assert_eq!(get("/device", &device).await, StatusCode::OK);
+            assert!(state.get_session(uid).await.is_ok());
+
+            rotate(&mut state.db_pool.get().unwrap(), uid);
+            assert_eq!(get("/jwt", &jwt).await, StatusCode::UNAUTHORIZED);
+            assert_eq!(get("/device", &device).await, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                state.get_session(uid).await.err(),
+                Some(StatusCode::UNAUTHORIZED)
+            );
+            assert!(state.session_store.read().await.is_empty());
+
+            // The new device brings its own session.
+            let (jwt, device, _) = sign_in(rotated_custody());
+            assert_eq!(get("/jwt", &jwt).await, StatusCode::OK);
+            assert_eq!(get("/device", &device).await, StatusCode::OK);
+            assert_eq!(
+                state.get_session(uid).await.unwrap().custody.generation(),
+                1
+            );
+        });
     }
 }

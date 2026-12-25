@@ -2967,7 +2967,7 @@ pub(crate) mod tests {
         let db_path = sealed_db(dir.path());
         // Simulate the pre-chain sealed shape by reverting every
         // post-baseline step: identity 0001 (schema_ordinals) and 0002
-        // (node_keys, derived again on the way back up), storage
+        // (the key and root tables, derived again on the way back up), storage
         // 0002 (RFC-STORAGE-003: the goal column, its indexes, the
         // transition record), storage 0003 (the disk-truth columns),
         // storage 0004 (the held-fragment index), storage 0005 (the sweep
@@ -3050,6 +3050,9 @@ pub(crate) mod tests {
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
                  DROP TABLE node_keys;
+                 DROP TABLE user_keys;
+                 DROP TABLE user_roots;
+                 ALTER TABLE device_tokens DROP COLUMN root_generation;
                  DROP TABLE schema_ordinals;
                  DROP TABLE hopnet_storage_sweep_rotations;
                  DROP TABLE hopnet_storage_local_uploads;

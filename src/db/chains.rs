@@ -10,8 +10,8 @@
 
 use hopnet_common::{Chain, Step};
 
-#[path = "../../migrations/identity/0002_node_keys.rs"]
-mod step_0002_node_keys;
+#[path = "../../migrations/identity/0002_keys.rs"]
+mod step_0002_keys;
 
 /// The identity module's chain — see `snapshot::IDENTITY_SECTION`.
 pub static IDENTITY_CHAIN: Chain = Chain {
@@ -27,7 +27,7 @@ pub static IDENTITY_CHAIN: Chain = Chain {
             "schema_ordinals",
             include_str!("../../migrations/identity/0001_schema_ordinals.sql"),
         ),
-        Step::rust(2, "node_keys", step_0002_node_keys::node_keys),
+        Step::rust(2, "keys", step_0002_keys::keys),
     ],
 };
 
@@ -999,21 +999,23 @@ mod tests {
     const STEP_FIXTURE_IDENTITY_0001_HASH: &str =
         "bf26241642c4ec3c060d50fd8552d3cf53fedd2d48a7db1dd01610b121cf693a";
 
-    // Impact: every node of a crossing mesh derives its own node_keys; they
+    // Impact: every node of a crossing mesh derives its own node_keys and user_keys; they
     // must land byte-identical or the mesh diverges at its first
     // post-boundary height.
-    // Should: produce the pinned dump hash for identity/0002 over two
+    // Should: produce the pinned dump hash for identity/0002 over a user and two
     // registered nodes.
     #[test]
-    fn step_fixture_identity_0002_node_keys() {
+    fn step_fixture_identity_0002_keys() {
         let hash = run_step_fixture(
             "identity",
             2,
             &format!(
                 "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
-                 VALUES (1, 'a', X'01', X'02', X'03', X'04');
+                 VALUES (1, 'a', X'20{}', X'{}', X'03', X'04');
                  INSERT INTO nodes (node_id, name, owner, pubkey)
                  VALUES (0, 'n0', 1, X'20{}'), (1, 'n1', 1, X'20{}');",
+                "cc".repeat(32),
+                "dd".repeat(32),
                 "aa".repeat(32),
                 "bb".repeat(32)
             ),
@@ -1027,7 +1029,70 @@ mod tests {
     }
 
     const STEP_FIXTURE_IDENTITY_0002_HASH: &str =
-        "e842a8780cc19a6a98804639cec0b03bbe09ffb18980aea15638990670231b6c";
+        "94e67f3d2f915fc5d238ac5f2c2efbb4dfc16033c635b0f761394283c10a64f5";
+
+    // Impact: as for nodes: a user created before the crossing and one
+    // created after it must have the same rows on every replica.
+    // Should: derive from a stored user exactly the rows creating them now
+    // writes.
+    // Should not: cross a user with a malformed key.
+    #[test]
+    fn identity_0002_matches_a_fresh_user() {
+        let user = |id: i32| {
+            let custody = hopnet_crypto::UserCustody::from_keychain(&[7; 32]);
+            let (sig, kem) = crate::auth::user_public_keys(&custody).unwrap();
+            crate::types::User::new(id, "u".into(), sig, kem, vec![1], vec![2])
+        };
+        type KeyRow = (i32, i32, String, Vec<u8>, Vec<u8>, Option<i64>);
+        let rows = |conn: &rusqlite::Connection| -> Vec<KeyRow> {
+            conn.prepare("SELECT * FROM user_keys ORDER BY purpose")
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let at = |ordinal: u32| {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            hopnet_common::chain::replay(&conn, &IDENTITY_CHAIN, ordinal).unwrap();
+            conn
+        };
+        let cross = |pubkey: &dyn rusqlite::ToSql, kem: &dyn rusqlite::ToSql| {
+            let conn = at(1);
+            conn.execute(
+                "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
+                 VALUES (4, 'u', ?, ?, X'01', X'02')",
+                [pubkey, kem],
+            )
+            .unwrap();
+            hopnet_common::chain::advance(&conn, &IDENTITY_CHAIN, 1, 2).map(|_| rows(&conn))
+        };
+
+        let mut fresh = at(2);
+        let tx = fresh.transaction().unwrap();
+        tx.execute("INSERT INTO sequences VALUES ('users', 4)", [])
+            .unwrap();
+        crate::db::users::insert_user_tx(&tx, user(0)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(rows(&fresh).len(), 2);
+
+        let stored = user(4);
+        assert_eq!(
+            cross(&stored.pubkey, &stored.x25519_pubkey).unwrap(),
+            rows(&fresh)
+        );
+        assert!(cross(&[1u8, 2], &stored.x25519_pubkey).is_err());
+        assert!(cross(&stored.pubkey, &[1u8, 2]).is_err());
+    }
 
     // Impact: a node's keys must be the same rows whether it registered
     // before the crossing or after it, or replicas that differ only in when
@@ -1578,7 +1643,7 @@ mod tests {
             .unwrap();
         assert_eq!(blob_id, "blob1");
         assert_eq!(grant.recipient(), user);
-        let mesh_grant = crate::db::mesh::get_mesh_grant(&built, &user)
+        let mesh_grant = crate::db::mesh::get_mesh_grant(&built, &[user])
             .unwrap()
             .expect("user 1's mesh grant, found by key id");
         assert_eq!(mesh_grant.recipient(), user);

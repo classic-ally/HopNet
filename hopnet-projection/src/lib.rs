@@ -15,6 +15,7 @@
 pub mod barriers;
 pub mod dbstats;
 pub mod host;
+pub mod user_keys;
 
 pub use host::{
     BoxFuture, SessionAccess, SessionError, TxGateway, TxSigner, TxSpec, TxSubmitError, UserSession,

@@ -145,6 +145,7 @@ pub async fn get_test(State(app_state): State<AppState>) -> Result<Json<TestResp
         api_key_hash,
         encrypted_device_name,
         wrapped_user_key,
+        root_generation: session.custody.generation(),
     };
 
     let encoded_payload = bincode::serde::encode_to_vec(&payload, bincode::config::standard())

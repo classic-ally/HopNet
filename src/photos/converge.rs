@@ -100,7 +100,7 @@ async fn run_passes(
 pub(crate) struct GrantWork {
     library_id: CustomUUID,
     target: i32,
-    target_pubkey: [u8; 32],
+    target_key: hopnet_crypto::PublicKeyBundle,
     /// (photo_id, own metadata-key grant)
     meta: Vec<(CustomUUID, hopnet_crypto::Grant)>,
     /// Own blob-access rows for blocks the target lacks.
@@ -136,11 +136,13 @@ async fn access_pass(
     let mut submitted = false;
 
     for work in grants {
-        let target_pk = hopnet_crypto::PublicKeyBundle::x25519_v1(work.target_pubkey);
         let mut entries = Vec::with_capacity(work.meta.len());
         for (photo_id, own) in &work.meta {
             match hopnet_photos_core::crypto::rewrap_metadata_key(
-                photo_id, own, recipient, &target_pk,
+                photo_id,
+                own,
+                recipient,
+                &work.target_key,
             ) {
                 Ok(grant) => {
                     entries.push(LibraryMetadataGrant {
@@ -155,7 +157,7 @@ async fn access_pass(
         }
         let mut blob_wraps = Vec::with_capacity(work.blobs.len());
         for access in &work.blobs {
-            match hopnet_photos_core::crypto::rewrap_blob_key(access, recipient, &target_pk) {
+            match hopnet_photos_core::crypto::rewrap_blob_key(access, recipient, &work.target_key) {
                 Ok(wrapped) => blob_wraps.push(LibraryBlobGrant {
                     data_block_id: wrapped.blob_id,
                     grant: wrapped.grant,
@@ -226,7 +228,7 @@ pub(crate) fn derive_delta(
     let mut revokes = Vec::new();
 
     for lib in libraries::libraries_for_member(&conn, user_id).map_err(|e| format!("{e:?}"))? {
-        for (target, target_pubkey) in
+        for (target, target_key) in
             libraries::assertion_targets(&conn, &lib).map_err(|e| format!("{e:?}"))?
         {
             if target == user_id {
@@ -234,10 +236,8 @@ pub(crate) fn derive_delta(
             }
             let missing_meta = libraries::missing_metadata_grants(&conn, &lib, target, GRANT_BATCH)
                 .map_err(|e| format!("{e:?}"))?;
-            let target_key = hopnet_crypto::PublicKeyBundle::x25519_v1(target_pubkey).key_id();
-            let missing_blobs =
-                libraries::missing_blob_grants(&conn, &lib, &target_key, GRANT_BATCH)
-                    .map_err(|e| format!("{e:?}"))?;
+            let missing_blobs = libraries::missing_blob_grants(&conn, &lib, target, GRANT_BATCH)
+                .map_err(|e| format!("{e:?}"))?;
             if missing_meta.is_empty() && missing_blobs.is_empty() {
                 continue;
             }
@@ -258,19 +258,15 @@ pub(crate) fn derive_delta(
             grants.push(GrantWork {
                 library_id: lib.clone(),
                 target,
-                target_pubkey,
+                target_key,
                 meta,
                 blobs,
             });
         }
 
         for target in libraries::stale_access_users(&conn, &lib).map_err(|e| format!("{e:?}"))? {
-            let Some(key) = libraries::user_key_id(&conn, target).map_err(|e| format!("{e:?}"))?
-            else {
-                continue;
-            };
             let (photo_ids, data_block_ids) =
-                libraries::stale_access_rows(&conn, &lib, target, &key, GRANT_BATCH)
+                libraries::stale_access_rows(&conn, &lib, target, GRANT_BATCH)
                     .map_err(|e| format!("{e:?}"))?;
             if photo_ids.is_empty() && data_block_ids.is_empty() {
                 continue;
@@ -290,6 +286,7 @@ pub(crate) fn derive_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hopnet_projection::user_keys::test_support;
 
     fn pool() -> r2d2::Pool<r2d2_sqlite::SqliteConnectionManager> {
         let dir = std::env::temp_dir().join(format!("hopnet-converge-test-{}", std::process::id()));
@@ -304,6 +301,7 @@ mod tests {
              CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);",
         )
         .unwrap();
+        test_support::create_table(&conn);
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         hopnet_photos::db::CHAIN.install(&conn).unwrap();
         for uid in 1..=3 {
@@ -312,6 +310,7 @@ mod tests {
                 rusqlite::params![uid, vec![uid as u8; 32]],
             )
             .unwrap();
+            test_support::add_kem_key(&conn, uid, 0, &test_support::test_kem_key(uid));
         }
         pool
     }
@@ -398,7 +397,10 @@ mod tests {
         // only user 2. The caller (1) never targets themself.
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].target, 2);
-        assert_eq!(grants[0].target_pubkey, [2u8; 32]);
+        assert_eq!(
+            grants[0].target_key,
+            hopnet_crypto::PublicKeyBundle::x25519_v1([2; 32])
+        );
         let granted: Vec<_> = grants[0].meta.iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(
             granted,

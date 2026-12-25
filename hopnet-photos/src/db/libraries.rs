@@ -12,7 +12,7 @@
 
 use crate::envelopes::{LibraryBlobGrant, LibraryMetadataGrant};
 use hopnet_common::CustomUUID;
-use hopnet_crypto::{Grant, KeyId};
+use hopnet_crypto::{Grant, KeyId, PublicKeyBundle};
 use hopnet_projection::DatabaseError;
 use rusqlite::{OptionalExtension, params};
 
@@ -230,14 +230,14 @@ pub fn insert_metadata_access_grant(
 }
 
 /// OR IGNORE into the substrate's key-id-keyed `blob_access`. The grant
-/// must name `recipient`, the target's key from its `users` row (resolved
-/// by the handler), never a key taken from the wire.
+/// must name one of `recipients`, the target's live keys (resolved by the
+/// handler), never a key taken from the wire.
 pub fn insert_blob_access_grant(
     db_tx: &rusqlite::Transaction,
     grant: &LibraryBlobGrant,
-    recipient: &KeyId,
+    recipients: &[KeyId],
 ) -> Result<(), DatabaseError> {
-    if grant.grant.recipient() != *recipient {
+    if !recipients.contains(&grant.grant.recipient()) {
         return Err(DatabaseError::InvalidPayload);
     }
     let access = hopnet_storage::BlobAccess {
@@ -278,16 +278,6 @@ pub fn delete_blob_access(
             tracing::error!("revoke blob access ({data_block_id}) failed: {e}");
             DatabaseError::InsertError
         })
-}
-
-/// The key id grants to `user_id` are addressed to (generation 0:
-/// `users.x25519_pubkey`). None = unknown user.
-pub fn user_key_id(
-    conn: &rusqlite::Connection,
-    user_id: i32,
-) -> Result<Option<KeyId>, DatabaseError> {
-    Ok(user_x25519_pubkey(conn, user_id)?
-        .map(|pubkey| hopnet_crypto::PublicKeyBundle::x25519_v1(pubkey).key_id()))
 }
 
 /// UPSERT the per-user view-change signal: "your visibility into this
@@ -331,32 +321,6 @@ pub fn delete_view_change(
             DatabaseError::classified(&e, DatabaseError::InsertError)
         })?;
     Ok(())
-}
-
-/// Target user's X25519 pubkey from the host-owned `users` table (photos
-/// SQL may READ host tables — the ownership boundary is code, not
-/// schema). None = unknown user.
-pub fn user_x25519_pubkey(
-    conn: &rusqlite::Connection,
-    user_id: i32,
-) -> Result<Option<[u8; 32]>, DatabaseError> {
-    conn.query_row(
-        "SELECT x25519_pubkey FROM users WHERE user_id = ?1",
-        params![user_id],
-        |r| r.get::<_, Vec<u8>>(0),
-    )
-    .optional()
-    .map_err(|e| {
-        tracing::error!("user pubkey lookup {user_id} failed: {e}");
-        DatabaseError::classified(&e, DatabaseError::RecallError)
-    })?
-    .map(|blob| {
-        <[u8; 32]>::try_from(blob).map_err(|_| {
-            tracing::error!("user {user_id}: malformed x25519_pubkey");
-            DatabaseError::RecallError
-        })
-    })
-    .transpose()
 }
 
 // --- Grant-validation helpers (handler-side, deterministic) ---
@@ -407,32 +371,25 @@ pub fn libraries_for_member(
     )
 }
 
-/// The assertion set: members ∪ pending invitees, with pubkeys — who
-/// SHOULD hold access rows for this library's photos.
+/// The assertion set: members ∪ pending invitees, each with the key to seal
+/// to them with: who SHOULD hold access rows for this library's photos.
 pub fn assertion_targets(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
-) -> Result<Vec<(i32, [u8; 32])>, DatabaseError> {
-    let rows: Vec<(i32, Vec<u8>)> = collect_query(
+) -> Result<Vec<(i32, PublicKeyBundle)>, DatabaseError> {
+    collect_query(
         conn,
-        "SELECT t.user_id, u.x25519_pubkey FROM (
+        "SELECT t.user_id, k.public_key FROM (
              SELECT user_id FROM shared_library_members WHERE library_id = ?1
              UNION
              SELECT user_id FROM shared_library_invites WHERE library_id = ?1
-         ) t JOIN users u ON u.user_id = t.user_id
+         ) t JOIN user_keys k ON k.user_id = t.user_id AND k.purpose = 'kem'
+         WHERE k.generation = (SELECT MAX(generation) FROM user_keys
+                               WHERE user_id = t.user_id AND purpose = 'kem')
          ORDER BY t.user_id",
         params![library_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    rows.into_iter()
-        .map(|(uid, blob)| {
-            let pk = <[u8; 32]>::try_from(blob).map_err(|_| {
-                tracing::error!("assertion target {uid}: malformed x25519_pubkey");
-                DatabaseError::RecallError
-            })?;
-            Ok((uid, pk))
-        })
-        .collect()
+    )
 }
 
 /// Live library photos the target has no metadata wrap for yet.
@@ -455,11 +412,11 @@ pub fn missing_metadata_grants(
 }
 
 /// (photo_id, data_block_id) pairs of live library resources the target
-/// key has no blob wrap for yet.
+/// has no blob wrap for yet, under any of their keys.
 pub fn missing_blob_grants(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
-    target: &KeyId,
+    target_user: i32,
     limit: u32,
 ) -> Result<Vec<(CustomUUID, CustomUUID)>, DatabaseError> {
     collect_query(
@@ -468,10 +425,11 @@ pub fn missing_blob_grants(
          JOIN photos p ON p.id = r.photo_id
          WHERE p.library_id = ?1 AND p.deleted_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM blob_access b
+                           JOIN user_keys k ON k.key_id = b.recipient_key_id
                            WHERE b.blob_id = r.data_block_id
-                             AND b.recipient_key_id = ?2)
+                             AND k.user_id = ?2 AND k.purpose = 'kem')
          ORDER BY r.photo_id, r.resource_type LIMIT ?3",
-        params![library_id, target, limit],
+        params![library_id, target_user, limit],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
 }
@@ -498,13 +456,12 @@ pub fn stale_access_users(
 }
 
 /// The concrete rows to revoke for one stale user: photo ids with a
-/// metadata wrap, and this library's data blocks the user's pubkey holds
+/// metadata wrap, and this library's data blocks any of the user's keys holds
 /// a blob wrap for.
 pub fn stale_access_rows(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
     user_id: i32,
-    user_key: &KeyId,
     limit: u32,
 ) -> Result<(Vec<CustomUUID>, Vec<CustomUUID>), DatabaseError> {
     let photos = collect_query(
@@ -520,10 +477,12 @@ pub fn stale_access_rows(
         conn,
         "SELECT DISTINCT r.data_block_id FROM photo_resources r
          JOIN photos p ON p.id = r.photo_id
-         JOIN blob_access b ON b.blob_id = r.data_block_id AND b.recipient_key_id = ?2
+         JOIN blob_access b ON b.blob_id = r.data_block_id
+         JOIN user_keys k ON k.key_id = b.recipient_key_id
+                         AND k.user_id = ?2 AND k.purpose = 'kem'
          WHERE p.library_id = ?1
          ORDER BY r.data_block_id LIMIT ?3",
-        params![library_id, user_key, limit],
+        params![library_id, user_id, limit],
         |r| r.get(0),
     )?;
     Ok((photos, blocks))
@@ -683,6 +642,7 @@ fn collect_query<T>(
 mod tests {
     use super::*;
     use crate::envelopes::tests::test_grant;
+    use hopnet_projection::user_keys::test_support;
 
     fn fixture() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -692,6 +652,7 @@ mod tests {
              CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);",
         )
         .unwrap();
+        test_support::create_table(&conn);
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         super::super::CHAIN.install(&conn).unwrap();
         for uid in 1..=3 {
@@ -700,6 +661,7 @@ mod tests {
                 params![uid, vec![uid as u8; 32]],
             )
             .unwrap();
+            test_support::add_kem_key(&conn, uid, 0, &test_support::test_kem_key(uid));
         }
         conn
     }
@@ -775,8 +737,50 @@ mod tests {
         let targets = assertion_targets(&conn, &lib).unwrap();
         assert_eq!(
             targets,
-            vec![(1, [1u8; 32]), (2, [2u8; 32])],
-            "member + invitee, pubkeys from users, user 3 excluded"
+            vec![
+                (1, test_support::test_kem_key(1)),
+                (2, test_support::test_kem_key(2))
+            ],
+            "member + invitee, their newest keys, user 3 excluded"
+        );
+    }
+
+    // Impact: re-granting a whole library to everyone who changed their
+    // passphrase would be a write storm for access they still have.
+    // Should: seal new grants to a target's newest key, and list the blobs
+    // none of their keys has a grant for.
+    // Should not: list a blob they hold under an older key.
+    #[test]
+    fn an_older_key_still_covers_its_blobs() {
+        let conn = fixture();
+        add_library(&conn, LIB);
+        let lib: CustomUUID = LIB.parse().unwrap();
+        add_photo(&conn, P1, LIB, false);
+        let (held, missing) = (
+            "00000000-0000-0000-0000-0000000000e1",
+            "00000000-0000-0000-0000-0000000000e2",
+        );
+        add_resource(&conn, P1, held);
+        conn.execute(
+            "INSERT INTO shared_library_members (library_id, user_id) VALUES (?1, 2)",
+            params![lib],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?1, ?2, x'00')",
+            params![held, test_support::test_kem_key(2).key_id()],
+        )
+        .unwrap();
+        let newest = test_support::test_kem_key(9);
+        test_support::add_kem_key(&conn, 2, 1, &newest);
+
+        assert_eq!(assertion_targets(&conn, &lib).unwrap(), [(2, newest)]);
+        assert_eq!(missing_blob_grants(&conn, &lib, 2, 10).unwrap(), []);
+        add_photo(&conn, P2, LIB, false);
+        add_resource(&conn, P2, missing);
+        assert_eq!(
+            missing_blob_grants(&conn, &lib, 2, 10).unwrap(),
+            [(P2.parse().unwrap(), missing.parse().unwrap())]
         );
     }
 
@@ -832,7 +836,7 @@ mod tests {
         .unwrap();
         add_meta_access(&conn, P1, 1); // member — must not appear
         add_meta_access(&conn, P1, 3); // kicked user — stale
-        let kicked = hopnet_crypto::PublicKeyBundle::x25519_v1([3u8; 32]).key_id();
+        let kicked = test_support::test_kem_key(3).key_id();
         conn.execute(
             "INSERT INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?1, ?2, x'00')",
             params![
@@ -845,7 +849,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(stale_access_users(&conn, &lib).unwrap(), vec![3]);
-        let (photos, blocks) = stale_access_rows(&conn, &lib, 3, &kicked, 500).unwrap();
+        let (photos, blocks) = stale_access_rows(&conn, &lib, 3, 500).unwrap();
         assert_eq!(photos, vec![P1.parse::<CustomUUID>().unwrap()]);
         assert_eq!(
             blocks,

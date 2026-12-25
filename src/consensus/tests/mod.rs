@@ -551,11 +551,37 @@ pub fn create_test_app_state() -> AppState {
 }
 
 /// A bare user row, for fixtures whose nodes only need an owner.
+/// A user row with well-formed keys no one holds, and their `user_keys` rows
+/// where the schema has them.
 pub fn insert_test_user(conn: &rusqlite::Connection, user_id: i32) {
+    let sig = ed25519_dalek::SigningKey::from_bytes(&[user_id as u8; 32]).verifying_key();
+    let kem = [user_id as u8; 32];
     conn.execute(
         "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
-         VALUES (?, ?, X'00', X'00', X'00', X'00')",
-        rusqlite::params![user_id, format!("user_{user_id}")],
+         VALUES (?, ?, ?, ?, X'00', X'00')",
+        rusqlite::params![
+            user_id,
+            format!("user_{user_id}"),
+            crate::db::PubKey(sig),
+            kem
+        ],
     )
     .unwrap();
+    let has_keys: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'user_keys')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if has_keys {
+        hopnet_projection::user_keys::insert_generation(
+            conn,
+            user_id,
+            0,
+            &crate::db::PubKey(sig).bundle(),
+            &hopnet_crypto::PublicKeyBundle::x25519_v1(kem),
+        )
+        .unwrap();
+    }
 }

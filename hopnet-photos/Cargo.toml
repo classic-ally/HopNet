@@ -21,6 +21,7 @@ inventory = { version = "0.3.20", optional = true }
 hex = { version = "0.4.3", optional = true }
 
 [dev-dependencies]
+hopnet-projection = { path = "../hopnet-projection", features = ["test-support"] }
 # the test NoopNotifier satisfies ChangeNotifier::subscribe
 tokio = { version = "1", features = ["sync"] }
 

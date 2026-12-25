@@ -857,7 +857,9 @@ three consecutive releases.
   - `hopnet-crypto` [x]: generations in `UserCustody` (carried path and
     fingerprint keys, previous roots, self-describing passphrase wraps),
     `GroupCustody`, `KeyRing`
-  - identity tables and reads by `KeyId` [ ]
+  - identity tables (`user_keys`, `user_roots`,
+    `device_tokens.root_generation`), reads and signature checks under any
+    live key, sessions, tokens and devices tied to a generation [x]
   - group keys, `grant_rewrap` and its worker [ ]
   - rotating a passphrase, retirement, devices [ ]
   - library group recipient and removal rotation [ ]

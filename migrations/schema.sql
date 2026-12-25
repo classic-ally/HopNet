@@ -69,7 +69,7 @@ CREATE TABLE device_tokens (
                 user_id                 INTEGER NOT NULL,
                 api_key_hash            BLOB NOT NULL,      -- Blake3 hash of secret portion
                 encrypted_device_name   TEXT NOT NULL,      -- SIV-encrypted, hex-encoded
-                wrapped_user_key        BLOB NOT NULL,      -- ChaCha20-Poly1305 wrapped user privkey
+                wrapped_user_key        BLOB NOT NULL, root_generation INTEGER NOT NULL DEFAULT 0,      -- ChaCha20-Poly1305 wrapped user privkey
                 FOREIGN KEY (user_id) REFERENCES users(user_id)
             );
 
@@ -90,6 +90,30 @@ CREATE TABLE node_keys (
             PRIMARY KEY (node_id, generation, purpose),
             UNIQUE (purpose, key_id),
             FOREIGN KEY (node_id) REFERENCES nodes(node_id)
+        );
+
+CREATE TABLE user_keys (
+            user_id         INTEGER NOT NULL,
+            generation      INTEGER NOT NULL, -- 0: the key the user was created with
+            purpose         TEXT NOT NULL,    -- 'sig' or 'kem'
+            key_id          BLOB NOT NULL,    -- KeyId of public_key
+            public_key      BLOB NOT NULL,    -- canonical PublicKeyBundle (suite, key)
+            revoked_height  INTEGER,          -- nothing new may use the key from here on
+
+            PRIMARY KEY (user_id, generation, purpose),
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
+        );
+
+CREATE TABLE user_roots (
+            user_id         INTEGER NOT NULL,
+            generation      INTEGER NOT NULL, -- from 1
+            passphrase_wrap BLOB,             -- the root under its passphrase; NULL once superseded
+            carried         BLOB NOT NULL,    -- path and fingerprint keys, sealed under the root
+            previous_root   BLOB,             -- the root before it, likewise; NULL once that retired
+            created_height  INTEGER NOT NULL,
+
+            PRIMARY KEY (user_id, generation),
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
 
 CREATE TABLE metrics (

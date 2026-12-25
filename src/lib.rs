@@ -173,15 +173,43 @@ impl AppState {
             .ok_or(axum::http::StatusCode::PRECONDITION_REQUIRED)
     }
 
+    /// The user's session. One from before their passphrase last changed is
+    /// dropped: it could still read, but not what is sealed to them now.
     pub async fn get_session(
         &self,
         user_id: i32,
     ) -> Result<auth::SessionEntry, axum::http::StatusCode> {
-        let store = self.session_store.read().await;
-        match store.get(&user_id) {
-            Some(entry) if entry.expires_at > chrono::Utc::now() => Ok(entry.clone()),
-            Some(_) => Err(axum::http::StatusCode::UNAUTHORIZED),
-            None => Err(axum::http::StatusCode::PRECONDITION_REQUIRED),
+        let entry = match self.session_store.read().await.get(&user_id) {
+            Some(entry) if entry.expires_at > chrono::Utc::now() => entry.clone(),
+            Some(_) => return Err(axum::http::StatusCode::UNAUTHORIZED),
+            None => return Err(axum::http::StatusCode::PRECONDITION_REQUIRED),
+        };
+        let newest = self
+            .db_pool
+            .get()
+            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            .and_then(|conn| {
+                db::roots::newest_generation(&conn, user_id)
+                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            })?;
+        if entry.custody.generation() < newest {
+            self.drop_stale_session(user_id, newest).await;
+            return Err(axum::http::StatusCode::UNAUTHORIZED);
+        }
+        Ok(entry)
+    }
+
+    /// Drop a user's session, and the photos workers holding its keys, unless
+    /// a session of generation `newest` replaced it meanwhile.
+    pub(crate) async fn drop_stale_session(&self, user_id: i32, newest: u32) {
+        let mut store = self.session_store.write().await;
+        let stale = store
+            .get(&user_id)
+            .is_some_and(|entry| entry.custody.generation() < newest);
+        if stale {
+            store.remove(&user_id);
+            drop(store);
+            self.photos_host.shutdown(user_id).await;
         }
     }
 }

@@ -275,8 +275,8 @@ pub async fn post_users(
             Ok(Some(p)) => p,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let creator_key = hopnet_crypto::Custody::kem_key(&*session.custody).key_id();
-        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, &creator_key) {
+        let creator_keys = hopnet_crypto::Custody::key_ids(&*session.custody);
+        let creator_grant = match crate::db::mesh::get_mesh_grant(&conn, &creator_keys) {
             Ok(Some(g)) => g,
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };

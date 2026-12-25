@@ -55,16 +55,23 @@ pub fn get_mesh_pubkey(
     .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
-/// Fetch the mesh-key grant for a member (their unwrap capability).
+/// Fetch a member's mesh-key grant (their unwrap capability), under the first
+/// of `recipients` that has one.
 pub fn get_mesh_grant(
     conn: &rusqlite::Connection,
-    recipient: &KeyId,
+    recipients: &[KeyId],
 ) -> Result<Option<MeshKeyGrant>, DatabaseError> {
-    conn.query_row(
-        "SELECT grant FROM mesh_key_access WHERE recipient_key_id = ?",
-        params![recipient],
-        |row| Ok(MeshKeyGrant { grant: row.get(0)? }),
-    )
-    .optional()
-    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
+    let mut stmt = conn
+        .prepare_cached("SELECT grant FROM mesh_key_access WHERE recipient_key_id = ?")
+        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
+    for recipient in recipients {
+        let grant = stmt
+            .query_row([recipient], |row| row.get(0))
+            .optional()
+            .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))?;
+        if let Some(grant) = grant {
+            return Ok(Some(MeshKeyGrant { grant }));
+        }
+    }
+    Ok(None)
 }

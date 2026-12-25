@@ -1,0 +1,192 @@
+//! A user's keys by purpose and generation: READ and WRITE access to the
+//! host-owned `user_keys` (RFC-028 §Root Generations), shared by the host
+//! and every projection so that all of them answer "is this theirs" alike.
+//!
+//! - Senders seal to the newest `kem` key ([`kem_key`]).
+//! - Readers look a grant up under any `kem` key the user still holds: data
+//!   keeps its old grants until the re-wrap worker reaches them.
+//! - Handlers accept a grant to any key that is still live
+//!   ([`holds_kem_key`]), so that a transaction sealed just before a
+//!   rotation still applies after it.
+//! - A key is live until `revoked_height` is set.
+
+use hopnet_common::CustomUUID;
+use hopnet_crypto::{KeyId, PublicKeyBundle};
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::DatabaseError;
+
+fn recall(what: &str, user_id: i32, e: &rusqlite::Error) -> DatabaseError {
+    tracing::error!("{what} of user {user_id} failed: {e}");
+    DatabaseError::classified(e, DatabaseError::RecallError)
+}
+
+/// Record the public keys of one generation: the only writer of
+/// `user_keys` rows outside the identity chain.
+pub fn insert_generation(
+    conn: &Connection,
+    user_id: i32,
+    generation: u32,
+    sig: &PublicKeyBundle,
+    kem: &PublicKeyBundle,
+) -> Result<(), DatabaseError> {
+    for (purpose, key) in [("sig", sig), ("kem", kem)] {
+        conn.execute(
+            "INSERT INTO user_keys (user_id, generation, purpose, key_id, public_key)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![user_id, generation, purpose, key.key_id(), key],
+        )
+        .map_err(|e| {
+            tracing::error!("insert keys of user {user_id} failed: {e}");
+            DatabaseError::classified(&e, DatabaseError::InsertError)
+        })?;
+    }
+    Ok(())
+}
+
+/// The key to seal new grants to `user_id` with. None = unknown user.
+pub fn kem_key(conn: &Connection, user_id: i32) -> Result<Option<PublicKeyBundle>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT public_key FROM user_keys
+         WHERE user_id = ?1 AND purpose = 'kem' ORDER BY generation DESC LIMIT 1",
+    )
+    .and_then(|mut stmt| stmt.query_row([user_id], |r| r.get(0)).optional())
+    .map_err(|e| recall("kem key", user_id, &e))
+}
+
+/// The ids grants to `user_id` may be addressed to, newest first. Empty =
+/// unknown user.
+pub fn kem_key_ids(conn: &Connection, user_id: i32) -> Result<Vec<KeyId>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT key_id FROM user_keys
+         WHERE user_id = ?1 AND purpose = 'kem' AND revoked_height IS NULL
+         ORDER BY generation DESC",
+    )
+    .and_then(|mut stmt| stmt.query_map([user_id], |r| r.get(0))?.collect())
+    .map_err(|e| recall("kem key ids", user_id, &e))
+}
+
+/// Whether `key` is a live `kem` key of `user_id`.
+pub fn holds_kem_key(conn: &Connection, user_id: i32, key: &KeyId) -> Result<bool, DatabaseError> {
+    Ok(kem_key_ids(conn, user_id)?.contains(key))
+}
+
+/// A user's grant of a blob's key, under whichever of their keys it was
+/// sealed to, newest first. None = the user cannot read the blob.
+pub fn blob_access(
+    conn: &Connection,
+    blob_id: &CustomUUID,
+    user_id: i32,
+) -> Result<Option<hopnet_storage::BlobAccess>, DatabaseError> {
+    for key in kem_key_ids(conn, user_id)? {
+        let access = hopnet_storage::store::get_blob_access(conn, blob_id, &key)
+            .map_err(|_| DatabaseError::RecallError)?;
+        if access.is_some() {
+            return Ok(access);
+        }
+    }
+    Ok(None)
+}
+
+/// The host's `user_keys` table for a test database that stubs host tables.
+/// The real one comes from the identity chain.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+
+    /// Create the table.
+    pub fn create_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE user_keys (
+                user_id INTEGER NOT NULL, generation INTEGER NOT NULL, purpose TEXT NOT NULL,
+                key_id BLOB NOT NULL, public_key BLOB NOT NULL, revoked_height INTEGER,
+                PRIMARY KEY (user_id, generation, purpose));",
+        )
+        .unwrap();
+    }
+
+    /// Test user `user_id`'s generation-0 key: `[user_id; 32]`.
+    pub fn test_kem_key(user_id: i32) -> PublicKeyBundle {
+        PublicKeyBundle::x25519_v1([user_id as u8; 32])
+    }
+
+    /// Give `user_id` one more `kem` key (and a placeholder `sig` key).
+    pub fn add_kem_key(conn: &Connection, user_id: i32, generation: u32, kem: &PublicKeyBundle) {
+        let sig = PublicKeyBundle::ed25519_v1([user_id as u8; 32]);
+        insert_generation(conn, user_id, generation, &sig, kem).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{add_kem_key, create_table};
+    use super::*;
+
+    fn key(byte: u8) -> PublicKeyBundle {
+        PublicKeyBundle::x25519_v1([byte; 32])
+    }
+
+    fn conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        create_table(&conn);
+        conn.execute_batch(
+            "CREATE TABLE blob_access (blob_id TEXT, recipient_key_id BLOB, grant BLOB,
+                                       PRIMARY KEY (blob_id, recipient_key_id));",
+        )
+        .unwrap();
+        conn
+    }
+
+    // Should: seal to the newest key, and accept grants to every live one.
+    // Should not: accept a revoked key, or another user's.
+    #[test]
+    fn newest_key_seals_and_every_live_key_reads() {
+        let conn = conn();
+        for (generation, byte) in [(0, 1), (1, 2), (2, 3)] {
+            add_kem_key(&conn, 7, generation, &key(byte));
+        }
+        add_kem_key(&conn, 8, 0, &key(9));
+        conn.execute(
+            "UPDATE user_keys SET revoked_height = 5 WHERE user_id = 7 AND generation = 0",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(kem_key(&conn, 7).unwrap(), Some(key(3)));
+        assert_eq!(
+            kem_key_ids(&conn, 7).unwrap(),
+            [key(3).key_id(), key(2).key_id()]
+        );
+        assert!(holds_kem_key(&conn, 7, &key(2).key_id()).unwrap());
+        assert!(!holds_kem_key(&conn, 7, &key(1).key_id()).unwrap());
+        assert!(!holds_kem_key(&conn, 7, &key(9).key_id()).unwrap());
+        assert_eq!(kem_key(&conn, 99).unwrap(), None);
+    }
+
+    // Should: find a blob grant sealed to an older key, and prefer the
+    // newest key's when there are several.
+    #[test]
+    fn blob_access_is_found_under_any_generation() {
+        let conn = conn();
+        add_kem_key(&conn, 7, 0, &key(1));
+        add_kem_key(&conn, 7, 1, &key(2));
+        let blob = CustomUUID::new(None);
+        let grant_to = |byte: u8| {
+            let grant =
+                hopnet_crypto::Grant::from_x25519_v1(&[byte; 32], &[0; 32], &[0; 48]).unwrap();
+            conn.execute(
+                "INSERT INTO blob_access VALUES (?1, ?2, ?3)",
+                params![blob, grant.recipient(), grant],
+            )
+            .unwrap();
+        };
+        let found = || blob_access(&conn, &blob, 7).unwrap().map(|a| a.recipient());
+
+        assert_eq!(found(), None);
+        grant_to(1);
+        assert_eq!(found(), Some(key(1).key_id()));
+        grant_to(2);
+        assert_eq!(found(), Some(key(2).key_id()));
+        assert!(blob_access(&conn, &blob, 8).unwrap().is_none());
+    }
+}

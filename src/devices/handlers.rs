@@ -3,6 +3,7 @@ use crate::{
     db::{
         DatabaseError,
         devices::{delete_device_token_tx, insert_device_token_tx},
+        roots::newest_generation,
     },
     handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta},
 };
@@ -43,6 +44,17 @@ impl TransactionHandler for RegisterDeviceHandler {
             return Err(DatabaseError::AuthorizationError);
         }
 
+        // A device paired with an older root could not open what is sealed to
+        // the user now, and would outlive the passphrase change.
+        if payload.root_generation != newest_generation(db_tx, payload.user_id)? {
+            tracing::warn!(
+                "register_device: root generation {} of user {} is not the newest",
+                payload.root_generation,
+                payload.user_id
+            );
+            return Err(DatabaseError::ValidationError);
+        }
+
         insert_device_token_tx(
             db_tx,
             &payload.id,
@@ -50,6 +62,7 @@ impl TransactionHandler for RegisterDeviceHandler {
             &payload.api_key_hash,
             &payload.encrypted_device_name,
             &payload.wrapped_user_key,
+            payload.root_generation,
         )?;
 
         Ok(())
@@ -179,5 +192,43 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(left, [kept]);
+    }
+
+    // Should: register a device holding the user's newest root.
+    // Should not: register one holding a root the user has since replaced.
+    #[test]
+    fn a_device_is_registered_with_the_newest_root_only() {
+        use crate::db::roots::tests::{IDENTITY, insert_user, rotate};
+
+        let app_state = create_test_app_state();
+        let node = MockNode::new(0);
+        let custody = hopnet_crypto::UserCustody::from_keychain(&IDENTITY);
+        let mut conn = app_state.db_pool.get().unwrap();
+        let user_id = insert_user(&mut conn, &custody);
+        rotate(&mut conn, user_id);
+        let mut register = |root_generation: u32| {
+            let payload = RegisterDevicePayload {
+                id: CustomUUID::new(None),
+                user_id,
+                api_key_hash: crate::db::Blake3Hash::new(blake3::hash(b"")),
+                encrypted_device_name: String::new(),
+                wrapped_user_key: vec![],
+                root_generation,
+            };
+            let tx = Transaction::new_with_user(
+                &node.chain_id(),
+                "register_device".to_string(),
+                bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap(),
+                node.node_id,
+                &node.signing_key,
+                user_id,
+                &custody,
+            )
+            .unwrap();
+            let db_tx = conn.transaction().unwrap();
+            process_transaction(&tx, &app_state, true, 1, &db_tx)
+        };
+        assert!(register(0).is_err());
+        register(1).expect("newest root");
     }
 }

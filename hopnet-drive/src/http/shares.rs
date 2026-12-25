@@ -122,7 +122,7 @@ pub async fn post_share(
     // Seal the display name for the recipient, bound to this share
     let share_id = CustomUUID::new(None);
     let (display_name_grant, encrypted_display_name) =
-        match display_name::seal(&filename, &share_id, &recipient.x25519_pubkey) {
+        match display_name::seal(&filename, &share_id, &recipient.kem_key) {
             Ok(result) => result,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };

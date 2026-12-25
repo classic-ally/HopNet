@@ -24,22 +24,25 @@ pub const IDENTITY_SECTION: SectionSpec = SectionSpec {
     // v1: schema_ordinals joined (RFC-020 S3, step 0001) — node-local,
     //     so the wire shape is unchanged; the bump is the ordinal
     //     tracking chain position (ordinal IS format_version).
-    // v2: node_keys joined (RFC-028 Phase 2, step 0002) — replicated, so
-    //     identity@1 artifacts import through the frozen v1 spec below
-    //     before the step derives it from nodes.pubkey.
+    // v2: node_keys, user_keys and user_roots joined, and device_tokens names
+    //     its root generation (RFC-028 Phases 2 and 3, step 0002) —
+    //     replicated, so identity@1 artifacts import through the frozen v1
+    //     spec below before the step derives the keys from nodes and users.
     format_version: 2,
     tables: &[
         TableSpec::exported("sequences"),
         TableSpec::exported("users"),
         TableSpec::exported("nodes"),
         TableSpec::exported("node_keys"),
+        TableSpec::exported("user_keys"),
+        TableSpec::exported("user_roots"),
         TableSpec::exported("device_tokens"),
     ],
 };
 
 /// The identity section as sealed from 2026.8.6 to 2026.12.1 (ordinal 1):
-/// no `node_keys`. FROZEN — the import mapping for identity@1 artifacts;
-/// step 0002 derives the table after import.
+/// no key or root tables. FROZEN — the import mapping for identity@1 artifacts;
+/// step 0002 derives them after import.
 pub const PRE_NODE_KEYS_IDENTITY_SECTION: SectionSpec = SectionSpec {
     name: "identity",
     format_version: 1,
@@ -199,7 +202,7 @@ pub fn resolve_import_plan(headers: &[(String, u32)]) -> Result<ImportPlan, Stri
             "identity" if *fv == PRE_NODE_KEYS_IDENTITY_SECTION.format_version => {
                 // Covered-set bump (identity step 0002, RFC-028 Phase 2):
                 // identity@1 imports with the frozen v1 spec at ordinal 1,
-                // then step 0002 derives node_keys from nodes.pubkey.
+                // then step 0002 derives node_keys and user_keys.
                 plan.specs.push(&PRE_NODE_KEYS_IDENTITY_SECTION);
                 plan.expected.insert(name.clone(), *fv);
                 plan.targets.insert("identity", *fv);
@@ -436,12 +439,13 @@ pub(crate) mod tests {
         conn.execute_batch(
             "INSERT INTO sequences VALUES ('users', 2);
              INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
-             VALUES (1, 'alice', X'AA01', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CC03', X'DD04');
+             VALUES (1, 'alice', X'20A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CC03', X'DD04');
              INSERT INTO nodes VALUES (1, 'n1', 1, X'20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 20260800, NULL, 3);
              INSERT INTO nodes VALUES (2, 'n2', 1, X'20BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', NULL, NULL, NULL);
              INSERT INTO metrics VALUES (1, 2, '2026-01-01T00:00:00Z', 10.5, 0.25, 0.125, 1000, 5, 1, 100, 50);
              INSERT INTO fragment_request_metrics VALUES (1, 1, 2, 5, 10, 9);
-             INSERT INTO device_tokens VALUES ('dt1', 1, X'EE05', 'abcd', X'FF06');
+             INSERT INTO device_tokens (id, user_id, api_key_hash, encrypted_device_name, wrapped_user_key)
+             VALUES ('dt1', 1, X'EE05', 'abcd', X'FF06');
              INSERT INTO committed_tx_nonces VALUES ('nonce-1');
              INSERT INTO regenesis_state VALUES (1, 2, 20260801, X'5EA1', 7);
              INSERT INTO validators VALUES (1, 1, 1, NULL);
@@ -496,15 +500,15 @@ pub(crate) mod tests {
             conn.execute_batch("INSERT INTO storage_view_transitions VALUES (3, X'A1');")
                 .unwrap();
         }
-        seed_node_keys(conn);
+        seed_keys(conn);
         seed_wraps(conn);
         seed_incoming_share(conn);
         seed_photo_wraps(conn);
     }
 
-    /// The seeded nodes' generation-0 keys, where the shape has them
-    /// (identity step 0002 on).
-    fn seed_node_keys(conn: &rusqlite::Connection) {
+    /// The seeded nodes' and user's generation-0 keys and a rotated root, where
+    /// the shape has them (identity step 0002 on).
+    fn seed_keys(conn: &rusqlite::Connection) {
         let has_keys: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master
@@ -526,6 +530,13 @@ pub(crate) mod tests {
                 .unwrap();
             }
         }
+        let (sig, kem) = (
+            hopnet_crypto::PublicKeyBundle::ed25519_v1([0xA1; 32]),
+            hopnet_crypto::PublicKeyBundle::x25519_v1([0xBB; 32]),
+        );
+        hopnet_projection::user_keys::insert_generation(conn, 1, 0, &sig, &kem).unwrap();
+        conn.execute_batch("INSERT INTO user_roots VALUES (1, 1, NULL, X'CA', X'9B', 4);")
+            .unwrap();
     }
 
     /// The seed's photo key wraps, all user 1's: a photo's metadata key, a
@@ -768,11 +779,11 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "9a03616f31ed3117e44c5a318a0d5ec846e8fd2697362e7498afc50a2cc1d90c";
+    const EMPTY_TOP_HASH: &str = "be6e3cb898327ae2dae3f52332c71f90c5f4863fba0364a73e151ecb9585ff2c";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
-            "245d059c1d8fa6b05b37555ca409eb95b5291c89564f86ae5c2b5d99d32efea9",
+            "70aa5ec2f8fc3d951d6ee479b04916535c94401301d9098991072316870a5730",
         ),
         (
             "telemetry",
@@ -823,9 +834,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "84b8080f909cb414a9b3f65f5e79e96df58c7d3eeb123e995e088ce9bcb2886b";
+        "020e6a04103b955e1622503d02f845910cc8447d7e05e7bb197d1a8fcade915f";
     const SEEDED_ARTIFACT_HASH: &str =
-        "307ab0b7e05749649e1fadc0a02a9fb796c08c0f17807b6a177b44f3bbd03b15";
+        "f5c236287d49686441bdb02e791cf4ab987f93b5099a05591c46f6e049c08bd2";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -840,7 +851,10 @@ pub(crate) mod tests {
     // its NULL display-name grant; + 250 for the photo metadata, library and
     // invite wraps as real grants, and user 1's key at its real length;
     // + 617 for the two nodes' keys at their real length and node_keys.
-    const SEEDED_ARTIFACT_LEN: usize = 6621;
+    // + 556 at RFC-028 Phase 3: user_keys (333), user_roots (164), the
+    // device's root_generation (28) and user 1's signing key at its real
+    // length (31).
+    const SEEDED_ARTIFACT_LEN: usize = 7177;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently

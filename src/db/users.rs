@@ -164,7 +164,8 @@ pub fn get_user_by_userid(
     }
 }
 
-/// Core user insertion logic - operates within provided transaction for atomicity
+/// Core user insertion logic - operates within provided transaction for atomicity.
+/// Also the only writer of generation-0 `user_keys` rows.
 /// Returns the assigned user_id
 pub fn insert_user_tx(tx: &rusqlite::Transaction, user: User) -> Result<i32, DatabaseError> {
     let next_id = tx
@@ -179,6 +180,14 @@ pub fn insert_user_tx(tx: &rusqlite::Transaction, user: User) -> Result<i32, Dat
         "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt) VALUES (?, ?, ?, ?, ?, ?)",
         params![next_id, user.username, user.pubkey, user.x25519_pubkey, user.encrypted_privkey, user.key_salt]
     ).map_err(|e| DatabaseError::classified(&e, DatabaseError::InsertError))?;
+
+    hopnet_projection::user_keys::insert_generation(
+        tx,
+        next_id,
+        0,
+        &user.pubkey.bundle(),
+        &user.x25519_pubkey.kem_key(),
+    )?;
 
     // Update the sequence for next user
     tx.execute(

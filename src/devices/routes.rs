@@ -73,6 +73,7 @@ pub async fn register_device_internal(
         api_key_hash,
         encrypted_device_name,
         wrapped_user_key,
+        root_generation: session.custody.generation(),
     };
 
     let encoded_payload = bincode::serde::encode_to_vec(&payload, bincode::config::standard())

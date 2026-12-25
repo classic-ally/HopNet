@@ -98,14 +98,29 @@ pub async fn device_token_auth_middleware(
         });
     }
 
+    // A passphrase change ends every device paired before it: its root opens
+    // nothing newer.
+    let newest = crate::db::roots::newest_generation(&db_lock, device.user_id).map_err(|_| {
+        DeviceTokenAuthError {
+            message: "Database error".to_string(),
+            status_code: StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    })?;
+    if device.root_generation < newest {
+        return Err(DeviceTokenAuthError {
+            message: "The passphrase was changed. Pair this device again.".to_string(),
+            status_code: StatusCode::UNAUTHORIZED,
+        });
+    }
+    // Live: unexpired, and not from before that change.
+    let is_live = |entry: &auth::SessionEntry| {
+        entry.expires_at > chrono::Utc::now() && entry.custody.generation() >= newest
+    };
+
     // Bootstrap session if needed (cheap read-lock check first)
     let needs_session = {
         let store = app_state.session_store.read().await;
-        #[allow(clippy::match_like_matches_macro)]
-        match store.get(&device.user_id) {
-            Some(entry) if entry.expires_at > chrono::Utc::now() => false,
-            _ => true,
-        }
+        !store.get(&device.user_id).is_some_and(is_live)
     };
 
     if needs_session {
@@ -118,10 +133,19 @@ pub async fn device_token_auth_middleware(
             message: "Failed to unwrap device key".to_string(),
             status_code: StatusCode::UNAUTHORIZED,
         };
-        let custody =
-            hopnet_crypto::Root::from_device_wrap(0, &secret_bytes, &device.wrapped_user_key)
-                .and_then(|root| hopnet_crypto::UserCustody::unlock(root, &[]))
-                .map_err(unwrap_failed)?;
+        let records = crate::db::roots::records(&db_lock, device.user_id).map_err(|_| {
+            DeviceTokenAuthError {
+                message: "Database error".to_string(),
+                status_code: StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        })?;
+        let custody = hopnet_crypto::Root::from_device_wrap(
+            device.root_generation,
+            &secret_bytes,
+            &device.wrapped_user_key,
+        )
+        .and_then(|root| hopnet_crypto::UserCustody::unlock(root, &records))
+        .map_err(unwrap_failed)?;
 
         let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
         let session = auth::SessionEntry::new(custody, expires_at).map_err(unwrap_failed)?;
@@ -130,7 +154,7 @@ pub async fn device_token_auth_middleware(
             let mut store = app_state.session_store.write().await;
             // Re-check under write lock to avoid overwriting a longer-lived session
             match store.get(&device.user_id) {
-                Some(entry) if entry.expires_at > chrono::Utc::now() => false,
+                Some(entry) if is_live(entry) => false,
                 _ => {
                     store.insert(device.user_id, session);
                     true

@@ -698,12 +698,7 @@ pub fn get_blob_access_for_user(
     data_block_id: &CustomUUID,
     user_id: i32,
 ) -> Result<Option<hopnet_storage::BlobAccess>, DatabaseError> {
-    // Projection half: user → key id; substrate half: key-id-keyed wrap.
-    let Some(key) = crate::db::libraries::user_key_id(conn, user_id)? else {
-        return Ok(None);
-    };
-    hopnet_storage::store::get_blob_access(conn, data_block_id, &key)
-        .map_err(|_| DatabaseError::RecallError)
+    hopnet_projection::user_keys::blob_access(conn, data_block_id, user_id)
 }
 
 /// Content edit: replace a resource's blob, drop reverted resources, and
@@ -1253,6 +1248,7 @@ mod tests {
              CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);",
         )
         .unwrap();
+        hopnet_projection::user_keys::test_support::create_table(&conn);
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         crate::db::CHAIN.install(&conn).unwrap();
         conn.execute(
@@ -1836,6 +1832,7 @@ mod tests {
             rusqlite::params![user_id, pubkey.as_legacy_bytes().unwrap().to_vec()],
         )
         .unwrap();
+        hopnet_projection::user_keys::test_support::add_kem_key(conn, user_id, 0, pubkey);
     }
 
     fn insert_photo_with_access(

@@ -730,8 +730,8 @@ async fn post_library_invite(
             ))?;
     let pool = state.db_pool.clone();
     let invitee = body.user_id;
-    let invitee_pubkey =
-        tokio::task::spawn_blocking(move || super::query::read_user_pubkey(&pool, invitee))
+    let invitee_key =
+        tokio::task::spawn_blocking(move || super::query::read_user_kem_key(&pool, invitee))
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -743,12 +743,9 @@ async fn post_library_invite(
     let library_key =
         hopnet_photos_core::crypto::unwrap_library_key(&library_id, &own_wrap, &*session.custody)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("unwrap: {e}")))?;
-    let grant = hopnet_photos_core::crypto::wrap_library_key(
-        &library_id,
-        &hopnet_crypto::PublicKeyBundle::x25519_v1(invitee_pubkey),
-        &library_key,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("wrap: {e}")))?;
+    let grant =
+        hopnet_photos_core::crypto::wrap_library_key(&library_id, &invitee_key, &library_key)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("wrap: {e}")))?;
 
     let payload = hopnet_photos::envelopes::LibraryInvitePayload {
         library_id,

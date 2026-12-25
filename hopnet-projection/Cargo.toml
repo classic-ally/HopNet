@@ -18,7 +18,7 @@ hopnet-storage = { path = "../hopnet-storage", features = ["engine"] }
 # north star) instead of growing their own consensus edges.
 hopnet-consensus = { path = "../hopnet-consensus" }
 # Custody and SymKey cross the session seam (RFC-028).
-hopnet-crypto = { path = "../hopnet-crypto" }
+hopnet-crypto = { path = "../hopnet-crypto", features = ["sql"] }
 
 axum = "0.8.4"
 bytes = "1.10.1"
@@ -36,6 +36,10 @@ serde_json = "1.0"
 tokio = { version = "1.45.1", features = ["sync", "rt"] }
 tokio-stream = "0.1.17"
 tracing = "0.1"
+
+[features]
+# Stand-ins for host tables, for the tests of the crates above this one.
+test-support = []
 
 [dev-dependencies]
 tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread"] }

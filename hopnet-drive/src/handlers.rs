@@ -12,7 +12,9 @@ use crate::envelopes::{
     AcceptSharePayload, DeclineSharePayload, DeleteFilesPayload, DriveInsertPayload,
     ModifyItemPayload, ShareFilePayload, UnsharePayload,
 };
-use hopnet_projection::{DatabaseError, HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
+use hopnet_projection::{
+    user_keys, DatabaseError, HandlerCtx, HandlerResult, TransactionHandler, TxMeta,
+};
 use rusqlite::params;
 
 /// Every consensus function this projection registers — the host boot
@@ -282,12 +284,13 @@ impl TransactionHandler for ShareFileHandler {
 
         // Validation: recipient exists, and both grants are sealed to them
         // (the file access for this share's blob)
-        let recipient_key = crate::db::users::user_kem_key(db_tx, payload.recipient_id)?
-            .ok_or(DatabaseError::NotFound)?
-            .key_id();
+        let recipient_keys = user_keys::kem_key_ids(db_tx, payload.recipient_id)?;
+        if recipient_keys.is_empty() {
+            return Err(DatabaseError::NotFound);
+        }
         if payload.file_access.blob_id != payload.data_block_id
-            || payload.file_access.recipient() != recipient_key
-            || payload.display_name_grant.recipient() != recipient_key
+            || !recipient_keys.contains(&payload.file_access.recipient())
+            || !recipient_keys.contains(&payload.display_name_grant.recipient())
         {
             return Err(DatabaseError::InvalidPayload);
         }
@@ -365,10 +368,9 @@ impl TransactionHandler for AcceptShareHandler {
         // share's blob before it becomes their access (a share's blob can
         // move with live-link updates).
         let file_access_entry = incoming_share.file_access;
-        let recipient_key = crate::db::users::user_kem_key(db_tx, payload.recipient_id)?
-            .ok_or(DatabaseError::InvalidPayload)?;
+        let recipient_keys = user_keys::kem_key_ids(db_tx, payload.recipient_id)?;
         if file_access_entry.blob_id != incoming_share.data_block_id
-            || file_access_entry.recipient() != recipient_key.key_id()
+            || !recipient_keys.contains(&file_access_entry.recipient())
         {
             return Err(DatabaseError::InvalidPayload);
         }

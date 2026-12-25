@@ -20,7 +20,9 @@ use crate::envelopes::{
     PhotoIngressClaimPayload, PhotoRestorePayload, PhotoUndoPayload, PhotoUnfavoritePayload,
 };
 use hopnet_common::CustomUUID;
-use hopnet_projection::{DatabaseError, HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
+use hopnet_projection::{
+    DatabaseError, HandlerCtx, HandlerResult, TransactionHandler, TxMeta, user_keys,
+};
 
 /// Write authorization for an existing photo: the uploader always may;
 /// for shared photos any library member may (RFC-011 equal standing).
@@ -80,7 +82,7 @@ fn validate_edit_shape(
     Ok(())
 }
 
-/// Refuse a grant that is not sealed to `user_id`'s own key. The key comes
+/// Refuse a grant that is not sealed to one of `user_id`'s live keys. Keys come
 /// from consensus state, never the wire: a grant filed under a user who
 /// cannot open it looks like access to every later check.
 fn check_recipient(
@@ -88,7 +90,7 @@ fn check_recipient(
     user_id: i32,
     grant: &hopnet_crypto::Grant,
 ) -> Result<(), DatabaseError> {
-    if libraries::user_key_id(db_tx, user_id)? != Some(grant.recipient()) {
+    if !user_keys::holds_kem_key(db_tx, user_id, &grant.recipient())? {
         tracing::warn!("grant for user {user_id} is not sealed to their key");
         return Err(DatabaseError::InvalidPayload);
     }
@@ -1110,8 +1112,10 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             return Err(DatabaseError::AuthorizationError);
         }
         // The recipient pubkey comes from consensus state, never the wire.
-        let target_key =
-            libraries::user_key_id(db_tx, target)?.ok_or(DatabaseError::InvalidPayload)?;
+        let target_keys = user_keys::kem_key_ids(db_tx, target)?;
+        if target_keys.is_empty() {
+            return Err(DatabaseError::InvalidPayload);
+        }
 
         for grant in &payload.entries {
             // Live photos of THIS library only — tombstoned photos are
@@ -1120,7 +1124,7 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             if !libraries::photo_in_library_live(db_tx, &grant.photo_id, &payload.library_id)? {
                 return Err(DatabaseError::ValidationError);
             }
-            if grant.grant.recipient() != target_key {
+            if !target_keys.contains(&grant.grant.recipient()) {
                 return Err(DatabaseError::InvalidPayload);
             }
             libraries::insert_metadata_access_grant(db_tx, grant, target)?;
@@ -1129,7 +1133,7 @@ impl TransactionHandler for LibraryAccessGrantHandler {
             if !libraries::block_in_library(db_tx, &grant.data_block_id, &payload.library_id)? {
                 return Err(DatabaseError::ValidationError);
             }
-            libraries::insert_blob_access_grant(db_tx, grant, &target_key)?;
+            libraries::insert_blob_access_grant(db_tx, grant, &target_keys)?;
         }
         // Late-grant signal: an already-accepted member re-backfills the
         // library on this height bump. NO photo_changes writes — a grant
@@ -1177,14 +1181,18 @@ impl TransactionHandler for LibraryAccessRevokeHandler {
         {
             return Err(DatabaseError::AuthorizationError);
         }
-        let target_key =
-            libraries::user_key_id(db_tx, target)?.ok_or(DatabaseError::InvalidPayload)?;
+        let target_keys = user_keys::kem_key_ids(db_tx, target)?;
+        if target_keys.is_empty() {
+            return Err(DatabaseError::InvalidPayload);
+        }
 
         for photo_id in &payload.photo_ids {
             libraries::delete_metadata_access(db_tx, photo_id, target)?;
         }
         for block_id in &payload.data_block_ids {
-            libraries::delete_blob_access(db_tx, block_id, &target_key)?;
+            for key in &target_keys {
+                libraries::delete_blob_access(db_tx, block_id, key)?;
+            }
         }
         Ok(())
     }
@@ -1203,6 +1211,7 @@ mod tests {
     };
     use hopnet_common::{Blake3Hash, CustomUUID};
     use hopnet_projection::Projection;
+    use hopnet_projection::user_keys::test_support;
     use rusqlite::Connection;
 
     fn fixture() -> Connection {
@@ -1213,6 +1222,7 @@ mod tests {
              CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);",
         )
         .unwrap();
+        test_support::create_table(&conn);
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         crate::db::CHAIN.install(&conn).unwrap();
         // Real-shaped 32-byte pubkeys: the membership handlers resolve and
@@ -1223,6 +1233,7 @@ mod tests {
                 rusqlite::params![uid, vec![uid as u8; 32]],
             )
             .unwrap();
+            test_support::add_kem_key(&conn, uid, 0, &test_support::test_kem_key(uid));
         }
         // Host-owned device_tokens mirror (src/db/shared.rs DDL) — the
         // responsibility table FKs it and the claim handler reads it.

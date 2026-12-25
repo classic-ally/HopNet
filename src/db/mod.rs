@@ -24,6 +24,7 @@ pub mod metrics;
 pub mod nodes;
 pub mod regenesis;
 pub mod resilience;
+pub mod roots;
 pub mod setup;
 pub mod shared;
 pub mod shares;

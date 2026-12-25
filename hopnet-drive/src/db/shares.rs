@@ -452,6 +452,7 @@ mod tests {
     use crate::db::files::modify_item;
     use crate::http::files::build_share_propagation;
     use hopnet_crypto::{Custody, SymKey, UserCustody};
+    use hopnet_projection::user_keys::test_support;
     use hopnet_projection::DataBlockReferenceProvider;
     use hopnet_storage::store::BlobInsertOp;
 
@@ -475,6 +476,7 @@ mod tests {
              CREATE TABLE nodes (node_id INTEGER PRIMARY KEY);",
         )
         .unwrap();
+        test_support::create_table(&conn);
         hopnet_storage::store::CHAIN.install(&conn).unwrap();
         crate::db::CHAIN.install(&conn).unwrap();
 
@@ -489,6 +491,7 @@ mod tests {
                 ],
             )
             .unwrap();
+            test_support::add_kem_key(&conn, id, 0, &custody.kem_key());
         }
 
         let (inode, blob) = (CustomUUID::new(None), CustomUUID::new(None));

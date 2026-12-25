@@ -147,6 +147,7 @@ rustix = { version = "1.0", features = ["process"] }
 opt-level = 1
 
 [dev-dependencies]
+hopnet-projection = { path = "hopnet-projection", features = ["test-support"] }
 # oneshot router tests (RFC-023 client_compat registry test)
 tower = { version = "0.5.2", features = ["util"] }
 

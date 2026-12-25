@@ -10,14 +10,26 @@ pub fn insert_device_token_tx(
     api_key_hash: &Blake3Hash,
     encrypted_device_name: &str,
     wrapped_user_key: &[u8],
+    root_generation: u32,
 ) -> Result<(), DatabaseError> {
-    db_tx.execute(
-        "INSERT INTO device_tokens (id, user_id, api_key_hash, encrypted_device_name, wrapped_user_key) VALUES (?, ?, ?, ?, ?)",
-        params![id, user_id, api_key_hash, encrypted_device_name, wrapped_user_key],
-    ).map_err(|e| {
-        tracing::error!("Failed to insert device token: {:?}", e);
-        DatabaseError::InsertError
-    })?;
+    db_tx
+        .execute(
+            "INSERT INTO device_tokens
+             (id, user_id, api_key_hash, encrypted_device_name, wrapped_user_key, root_generation)
+         VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                id,
+                user_id,
+                api_key_hash,
+                encrypted_device_name,
+                wrapped_user_key,
+                root_generation
+            ],
+        )
+        .map_err(|e| {
+            tracing::error!("Failed to insert device token: {:?}", e);
+            DatabaseError::InsertError
+        })?;
     Ok(())
 }
 
@@ -46,6 +58,7 @@ pub struct DeviceTokenRecord {
     pub user_id: i32,
     pub api_key_hash: Blake3Hash,
     pub wrapped_user_key: Vec<u8>,
+    pub root_generation: u32,
 }
 
 /// Get device by ID for auth verification (primary key lookup, O(log n))
@@ -54,7 +67,8 @@ pub fn get_device_by_id(
     device_id: &CustomUUID,
 ) -> Result<Option<DeviceTokenRecord>, DatabaseError> {
     let result = db_lock.query_row(
-        "SELECT id, user_id, api_key_hash, wrapped_user_key FROM device_tokens WHERE id = ?",
+        "SELECT id, user_id, api_key_hash, wrapped_user_key, root_generation
+         FROM device_tokens WHERE id = ?",
         params![device_id],
         |row| {
             Ok(DeviceTokenRecord {
@@ -62,6 +76,7 @@ pub fn get_device_by_id(
                 user_id: row.get(1)?,
                 api_key_hash: row.get(2)?,
                 wrapped_user_key: row.get(3)?,
+                root_generation: row.get(4)?,
             })
         },
     );

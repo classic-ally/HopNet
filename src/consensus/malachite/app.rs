@@ -318,7 +318,9 @@ type SigKeys = HashMap<i32, hopnet_crypto::PublicKeyBundle>;
 pub(crate) struct TxVerifier {
     chain_id: engine::Blake3Hash,
     node_keys: SigKeys,
-    user_keys: SigKeys,
+    /// Every key a user may sign with, newest first: work signed just before a
+    /// rotation still applies after it.
+    user_keys: HashMap<i32, Vec<hopnet_crypto::PublicKeyBundle>>,
 }
 
 impl TxVerifier {
@@ -357,12 +359,16 @@ impl TxVerifier {
         tx.verify_signature(&self.chain_id, key)
             .map_err(|_| format!("bad node signature (node {node_id})"))?;
         if let Some(user_id) = tx.user_id() {
-            let key = self
+            let keys = self
                 .user_keys
                 .get(&user_id)
                 .ok_or_else(|| format!("unknown user {user_id}"))?;
-            tx.verify_user_signature(&self.chain_id, key)
-                .map_err(|_| format!("bad user signature (user {user_id})"))?;
+            if !keys
+                .iter()
+                .any(|key| tx.verify_user_signature(&self.chain_id, key).is_ok())
+            {
+                return Err(format!("bad user signature (user {user_id})"));
+            }
         }
         Ok(())
     }
@@ -378,13 +384,21 @@ fn node_sig_keys(conn: &Connection) -> Result<SigKeys, rusqlite::Error> {
     .collect()
 }
 
-/// Every user's signing key.
-fn user_sig_keys(conn: &Connection) -> Result<SigKeys, rusqlite::Error> {
-    conn.prepare_cached("SELECT user_id, pubkey FROM users")?
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get::<_, crate::db::PubKey>(1)?.bundle()))
-        })?
-        .collect()
+/// Every user's live signing keys, newest first.
+fn user_sig_keys(
+    conn: &Connection,
+) -> Result<HashMap<i32, Vec<hopnet_crypto::PublicKeyBundle>>, rusqlite::Error> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT user_id, public_key FROM user_keys
+         WHERE purpose = 'sig' AND revoked_height IS NULL ORDER BY generation DESC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut keys: HashMap<i32, Vec<_>> = HashMap::new();
+    for row in rows {
+        let (user_id, key) = row?;
+        keys.entry(user_id).or_default().push(key);
+    }
+    Ok(keys)
 }
 
 impl<C: DerefMut<Target = Connection> + 'static> Application<SqliteStorage<C>>

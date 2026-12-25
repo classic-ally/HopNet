@@ -241,14 +241,14 @@ pub fn read_own_library_key(
     .map_err(|e| format!("own key: {e:?}"))
 }
 
-/// A mesh user's X25519 pubkey (for invite wrapping). None = unknown user.
-pub fn read_user_pubkey(
+/// The key to seal to a mesh user with (for invite wrapping). None = unknown
+/// user.
+pub fn read_user_kem_key(
     pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     user_id: i32,
-) -> Result<Option<[u8; 32]>, String> {
+) -> Result<Option<PublicKeyBundle>, String> {
     let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
-    hopnet_photos::db::libraries::user_x25519_pubkey(&conn, user_id)
-        .map_err(|e| format!("pubkey: {e:?}"))
+    hopnet_projection::user_keys::kem_key(&conn, user_id).map_err(|e| format!("kem key: {e:?}"))
 }
 
 /// Membership pre-check for the ingest route (the handler is the
@@ -536,11 +536,6 @@ pub fn read_photo_library_scopes(
     Ok(rows)
 }
 
-fn pubkey_from_blob(blob: Vec<u8>) -> Result<[u8; 32], String> {
-    blob.try_into()
-        .map_err(|_| "x25519_pubkey not 32 bytes".to_string())
-}
-
 /// Recipients for a publish by `user_id`. `library_id == None` is the
 /// personal library: exactly the acting user. For shared libraries the
 /// recipient set is members UNION pending invitees — publish-time fan-out
@@ -558,17 +553,10 @@ pub fn read_library_membership(
 
     let members = match &library_id {
         None => {
-            let blob: Vec<u8> = conn
-                .query_row(
-                    "SELECT x25519_pubkey FROM users WHERE user_id = ?",
-                    rusqlite::params![user_id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("uploader pubkey: {e:?}"))?;
-            vec![LibraryMember {
-                user_id,
-                kem_key: PublicKeyBundle::x25519_v1(pubkey_from_blob(blob)?),
-            }]
+            let kem_key = hopnet_projection::user_keys::kem_key(&conn, user_id)
+                .map_err(|e| format!("uploader key: {e:?}"))?
+                .ok_or_else(|| format!("unknown user {user_id}"))?;
+            vec![LibraryMember { user_id, kem_key }]
         }
         Some(lib) => {
             let caller_belongs: bool = conn
@@ -584,30 +572,11 @@ pub fn read_library_membership(
             if !caller_belongs {
                 return Err(format!("user {user_id} is not a member of library {lib}"));
             }
-            let mut stmt = conn
-                .prepare(
-                    "SELECT t.user_id, u.x25519_pubkey FROM (
-                         SELECT user_id FROM shared_library_members WHERE library_id = ?1
-                         UNION
-                         SELECT user_id FROM shared_library_invites WHERE library_id = ?1
-                     ) t JOIN users u ON u.user_id = t.user_id
-                     ORDER BY t.user_id",
-                )
-                .map_err(|e| format!("prepare members: {e:?}"))?;
-            let rows = stmt
-                .query_map(rusqlite::params![lib], |row| {
-                    Ok((row.get::<_, i32>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(|e| format!("members: {e:?}"))?;
-            let mut members = Vec::new();
-            for row in rows {
-                let (uid, blob) = row.map_err(|e| format!("member row: {e:?}"))?;
-                members.push(LibraryMember {
-                    user_id: uid,
-                    kem_key: PublicKeyBundle::x25519_v1(pubkey_from_blob(blob)?),
-                });
-            }
-            members
+            hopnet_photos::db::libraries::assertion_targets(&conn, lib)
+                .map_err(|e| format!("members: {e:?}"))?
+                .into_iter()
+                .map(|(user_id, kem_key)| LibraryMember { user_id, kem_key })
+                .collect()
         }
     };
 
@@ -663,21 +632,26 @@ mod tests {
         user_id: i32,
         pubkey: &[u8; 32],
     ) {
-        pool.get()
-            .unwrap()
-            .execute(
-                "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, \
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO users (user_id, username, pubkey, x25519_pubkey, \
                  encrypted_privkey, key_salt) VALUES (?, ?, ?, ?, ?, ?)",
-                rusqlite::params![
-                    user_id,
-                    format!("user{user_id}"),
-                    vec![0u8; 32],
-                    pubkey.to_vec(),
-                    vec![0u8; 32],
-                    vec![0u8; 16],
-                ],
-            )
-            .unwrap();
+            rusqlite::params![
+                user_id,
+                format!("user{user_id}"),
+                vec![0u8; 32],
+                pubkey.to_vec(),
+                vec![0u8; 32],
+                vec![0u8; 16],
+            ],
+        )
+        .unwrap();
+        hopnet_projection::user_keys::test_support::add_kem_key(
+            &conn,
+            user_id,
+            0,
+            &PublicKeyBundle::x25519_v1(*pubkey),
+        );
     }
 
     // Impact: pins the full write-to-read contract across the storage put,

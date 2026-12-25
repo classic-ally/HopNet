@@ -982,18 +982,14 @@ pub fn get_inode_by_id(
     .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
-/// Look up a user's blob_access wrap for a specific blob (via their key id).
+/// Look up a user's blob_access wrap for a specific blob, under any of their
+/// keys.
 pub fn get_file_access(
     conn: &rusqlite::Connection,
     data_block_id: &CustomUUID,
     user_id: i32,
 ) -> Result<Option<hopnet_storage::BlobAccess>, DatabaseError> {
-    // Projection half: user → key; substrate half: key-id-keyed wrap.
-    let Some(key) = crate::db::users::user_kem_key(conn, user_id)? else {
-        return Ok(None);
-    };
-    hopnet_storage::store::get_blob_access(conn, data_block_id, &key.key_id())
-        .map_err(|_| DatabaseError::RecallError)
+    hopnet_projection::user_keys::blob_access(conn, data_block_id, user_id)
 }
 
 /// Total bytes of this user's drive content (file inodes joined to their

@@ -1494,7 +1494,7 @@ async fn auto_login() -> Result<auth::SignInResponse, String> {
         .map_err(|_| "Node not initialized".to_string())?;
 
     // Verify owner session exists (pre-loaded from keychain at startup)
-    app_state
+    let session = app_state
         .get_session(user_id)
         .await
         .map_err(|_| "No owner session available".to_string())?;
@@ -1502,6 +1502,7 @@ async fn auto_login() -> Result<auth::SignInResponse, String> {
     let token = auth::encode_jwt_with_duration(
         node_id.to_string(),
         user_id.to_string(),
+        session.custody.generation(),
         app_state.encoding_key.clone(),
         24,
     )
