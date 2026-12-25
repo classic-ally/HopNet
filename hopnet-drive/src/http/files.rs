@@ -145,10 +145,6 @@ pub fn build_share_propagation(
     let sharers = db::shares::get_sharers_for_data_block_conn(conn, &old_data_block_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if sharers.is_empty() {
-        return Ok((vec![], None));
-    }
-
     // Create FileAccess entries for other accepted sharers
     let mut extra_file_access_entries = Vec::new();
     for &sharer_id in &sharers {

@@ -399,6 +399,25 @@ pub fn upsert_ingress_responsibility(
     Ok(())
 }
 
+/// Give up every ingress responsibility a device of `user_id` holds: the
+/// rows name the device, so it cannot be revoked while they stand.
+pub fn delete_ingress_responsibility_of_device(
+    db_tx: &rusqlite::Transaction,
+    user_id: i32,
+    device_id: &CustomUUID,
+) -> Result<(), DatabaseError> {
+    db_tx
+        .execute(
+            "DELETE FROM photo_ingress_responsibility WHERE user_id = ?1 AND device_id = ?2",
+            params![user_id, device_id],
+        )
+        .map_err(|e| {
+            tracing::error!("revoke_device: delete responsibility of {device_id} failed: {e}");
+            DatabaseError::classified(&e, DatabaseError::ProcessingError)
+        })?;
+    Ok(())
+}
+
 /// Delete a user's ingress responsibility row for one shared library, if
 /// any. Idempotent — called by `library_remove_member` so a kicked or
 /// departing member's daemon stops passing the thin-client tx gate for a

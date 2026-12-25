@@ -1,7 +1,7 @@
 //! Drive GC reference provider (RFC-015, Stage D3).
 //!
 //! Moved verbatim from the host's `files::reference_provider` — declares
-//! which data blocks (blobs) the drive's inodes still reference, so orphan
+//! which data blocks (blobs) the drive's inodes and pending shares still use, so orphan
 //! cleanup never collects a referenced blob. Registered cross-crate via the
 //! hopnet-projection inventory registry.
 
@@ -21,7 +21,8 @@ impl DataBlockReferenceProvider for FilesystemReferenceProvider {
     ) -> Result<bool, DatabaseError> {
         db_tx
             .query_row(
-                "SELECT COUNT(*) > 0 FROM inodes WHERE data_id = ?",
+                "SELECT EXISTS(SELECT 1 FROM inodes WHERE data_id = ?1)
+                     OR EXISTS(SELECT 1 FROM incoming_shares WHERE data_block_id = ?1)",
                 rusqlite::params![data_block_id],
                 |row| row.get(0),
             )
@@ -29,7 +30,8 @@ impl DataBlockReferenceProvider for FilesystemReferenceProvider {
     }
 
     fn referenced_data_blocks_subquery(&self) -> &'static str {
-        "SELECT DISTINCT data_id AS data_block_id FROM inodes WHERE data_id IS NOT NULL"
+        "SELECT data_id AS data_block_id FROM inodes WHERE data_id IS NOT NULL
+         UNION SELECT data_block_id FROM incoming_shares"
     }
 }
 

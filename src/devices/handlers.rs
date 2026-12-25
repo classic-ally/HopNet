@@ -96,6 +96,11 @@ impl TransactionHandler for RevokeDeviceHandler {
             return Err(DatabaseError::AuthorizationError);
         }
 
+        hopnet_photos::db::photos::delete_ingress_responsibility_of_device(
+            db_tx,
+            payload.user_id,
+            &payload.device_id,
+        )?;
         // Idempotent delete - succeeds even if device doesn't exist
         delete_device_token_tx(db_tx, &payload.device_id, payload.user_id)?;
 
@@ -105,4 +110,74 @@ impl TransactionHandler for RevokeDeviceHandler {
 
 inventory::submit! {
     &RevokeDeviceHandler as &dyn TransactionHandler
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::dispatch::process_transaction;
+    use crate::consensus::tests::{
+        MockNode, MockUser, create_test_app_state, custody_of, insert_test_user,
+    };
+    use crate::consensus::types::Transaction;
+    use crate::db::CustomUUID;
+
+    // Impact: the responsibility row names the device by foreign key, so the
+    // delete failed and a device that ingests photos could not be revoked.
+    // Should: revoke a device that is responsible for photo ingress, and give
+    // up that responsibility with it.
+    // Should not: touch another device's responsibility.
+    #[test]
+    fn a_device_responsible_for_ingress_can_be_revoked() {
+        let app_state = create_test_app_state();
+        let (node, user) = (MockNode::new(0), MockUser::new(100));
+        let (revoked, kept) = (CustomUUID::new(None), CustomUUID::new(None));
+        let mut conn = app_state.db_pool.get().unwrap();
+        for (user_id, device) in [(100, &revoked), (101, &kept)] {
+            insert_test_user(&conn, user_id);
+            conn.execute(
+                "INSERT INTO device_tokens
+                     (id, user_id, api_key_hash, encrypted_device_name, wrapped_user_key)
+                 VALUES (?1, ?2, x'00', '', x'00')",
+                rusqlite::params![device, user_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO photo_ingress_responsibility (user_id, device_id, operation_id)
+                 VALUES (?1, ?2, 'op')",
+                rusqlite::params![user_id, device],
+            )
+            .unwrap();
+        }
+
+        let payload = bincode::serde::encode_to_vec(
+            &RevokeDevicePayload {
+                device_id: revoked.clone(),
+                user_id: 100,
+            },
+            bincode::config::standard(),
+        )
+        .unwrap();
+        let tx = Transaction::new_with_user(
+            &node.chain_id(),
+            "revoke_device".to_string(),
+            payload,
+            node.node_id,
+            &node.signing_key,
+            100,
+            &custody_of(&user.signing_key),
+        )
+        .unwrap();
+        let db_tx = conn.transaction().unwrap();
+        process_transaction(&tx, &app_state, true, 1, &db_tx).expect("revoke");
+
+        let left: Vec<CustomUUID> = db_tx
+            .prepare("SELECT device_id FROM photo_ingress_responsibility")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, [kept]);
+    }
 }

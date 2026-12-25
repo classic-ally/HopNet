@@ -714,9 +714,7 @@ pub fn modify_item(
                     propagated
                 );
 
-                // Share bookkeeping that needs a real blob id — skipped for
-                // cleared content (shares of an emptied file keep the NULL
-                // inode reference set above; there is no key to re-wrap).
+                // Share bookkeeping that needs a real blob id.
                 if let Some(ref nid) = new_data_id {
                     // Log modification for each affected sharer's inode
                     let current_height = block_height;
@@ -748,18 +746,26 @@ pub fn modify_item(
 
                     // Update shares table: all rows from old → new data_block_id
                     crate::db::shares::update_shares_data_block(db_tx, &old_data, nid)?;
+                } else {
+                    // An emptied file has no blob to share: its memberships
+                    // end, or they would hold the old blob against cleanup
+                    // for good.
+                    crate::db::shares::remove_shares_of_data_block(db_tx, &old_data)?;
+                }
+            }
 
-                    // Update pending incoming_shares with pre-computed file_access blobs
-                    if let Some(ref updates) = incoming_share_updates {
-                        for update in updates {
-                            crate::db::shares::update_incoming_share_data_block(
-                                db_tx,
-                                &update.incoming_share_id,
-                                nid,
-                                &update.new_file_access,
-                            )?;
-                        }
-                    }
+            // Pending shares follow the content whether or not anyone has
+            // accepted one yet. An emptied file leaves them where they are:
+            // they keep the content they offered.
+            if let (Some(nid), Some(updates)) = (&new_data_id, &incoming_share_updates) {
+                for update in updates {
+                    crate::db::shares::update_incoming_share_data_block(
+                        db_tx,
+                        &update.incoming_share_id,
+                        &old_data,
+                        nid,
+                        &update.new_file_access,
+                    )?;
                 }
             }
         }
