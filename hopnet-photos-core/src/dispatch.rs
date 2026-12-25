@@ -54,7 +54,7 @@ pub trait PhotoDispatch: Send + Sync {
     /// Resolve the recipients of a publish. The dispatch derives the acting
     /// user (`LibraryMembership::uploaded_by`) from its own authenticated
     /// state — callers never supply an identity. `library_id == None` is the
-    /// personal library: membership is exactly `[uploaded_by]`.
+    /// personal library: the uploader alone.
     async fn fetch_library_members(
         &self,
         library_id: Option<CustomUUID>,
@@ -83,22 +83,18 @@ pub struct UploadedDataBlock {
     pub added_bytes: u8,
 }
 
-/// A recipient of a publish: consensus user id plus the public key blob and
-/// metadata keys are sealed to (JSON: the canonical key bytes as hex).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct LibraryMember {
-    pub user_id: i32,
-    pub kem_key: PublicKeyBundle,
-}
-
-/// Recipients of a publish plus the dispatch-derived acting user.
+/// Who a publish seals to, plus the dispatch-derived acting user.
 /// `uploaded_by` comes from the dispatch's authenticated state (node-local:
 /// the session behind the Submitter; thin client: the session key holder),
 /// never from the publish caller.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LibraryMembership {
     pub uploaded_by: i32,
-    pub members: Vec<LibraryMember>,
+    /// The keys blobs and metadata are sealed to, once each (JSON: the
+    /// canonical key bytes as hex). The uploader's for a personal photo, the
+    /// library's group key for a shared one, or its members' while it has
+    /// none.
+    pub recipients: Vec<PublicKeyBundle>,
 }
 
 /// One incremental sync response. Carries the changed photos since the
@@ -203,40 +199,26 @@ mod tests {
         assert!(back.fragments[0].recovery);
     }
 
-    // Should: round-trip library membership with the recipient key and the
-    // dispatch-derived uploader intact.
+    // Impact: ingress daemons parse this JSON off
+    // /api/photos/client/membership. RFC-028 changed it once, behind the
+    // route's version floor; another change needs another floor.
+    // Should: carry the uploader and each recipient key as hex of its suite
+    // and 32 bytes, and parse back to the same.
     #[test]
-    fn library_membership_round_trips_through_json() {
-        let kem_key = PublicKeyBundle::x25519_v1([0x42; 32]);
+    fn library_membership_json_is_frozen() {
         let membership = LibraryMembership {
             uploaded_by: 7,
-            members: vec![LibraryMember {
-                user_id: 7,
-                kem_key: kem_key.clone(),
-            }],
+            recipients: vec![PublicKeyBundle::x25519_v1([3; 32])],
         };
-
+        let expected = format!(
+            "{{\"uploaded_by\":7,\"recipients\":[\"0000{}\"]}}",
+            "03".repeat(32)
+        );
         let json = serde_json::to_string(&membership).unwrap();
+        assert_eq!(json, expected);
         let back: LibraryMembership = serde_json::from_str(&json).unwrap();
-
         assert_eq!(back.uploaded_by, 7);
-        assert_eq!(back.members.len(), 1);
-        assert_eq!(back.members[0].user_id, 7);
-        assert_eq!(back.members[0].kem_key, kem_key);
-    }
-
-    // Impact: ingress daemons parse this JSON off
-    // /api/photos/client/membership. RFC-028 Phase 2 changed it once,
-    // behind the route's version floor; another change needs another floor.
-    // Should: encode a member's key as hex of its suite and 32 bytes.
-    #[test]
-    fn library_member_json_is_frozen() {
-        let member = LibraryMember {
-            user_id: 7,
-            kem_key: PublicKeyBundle::x25519_v1([3; 32]),
-        };
-        let expected = format!("{{\"user_id\":7,\"kem_key\":\"0000{}\"}}", "03".repeat(32));
-        assert_eq!(serde_json::to_string(&member).unwrap(), expected);
+        assert_eq!(back.recipients, membership.recipients);
     }
 
     // Impact: sync state carries the reader's grant to every sidecar.

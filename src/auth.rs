@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{Duration, TimeDelta, Utc};
-use hopnet_crypto::{CryptoError, Custody, PathCipher, UserCustody};
+use hopnet_crypto::{CryptoError, Custody, KeyRing, PathCipher, UserCustody};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, decode, encode};
 use jsonwebtoken::{TokenData, Validation};
 use rand::RngExt;
@@ -20,12 +20,13 @@ use tokio::sync::RwLock;
 use crate::AppState;
 use crate::db;
 
-/// A signed-in user: their custody (RFC-028 I3), the drive path cipher it
-/// hands out, and when the session lapses. Cloned per request; the custody
+/// A signed-in user: their keys and those of their groups (RFC-028 I3), the
+/// drive path cipher they
+/// hand out, and when the session lapses. Cloned per request; the key ring
 /// is shared, never copied.
 #[derive(Clone, Debug)]
 pub struct SessionEntry {
-    pub custody: Arc<UserCustody>,
+    pub custody: Arc<KeyRing>,
     pub paths: PathCipher,
     pub expires_at: chrono::DateTime<chrono::Utc>,
 }
@@ -37,7 +38,7 @@ impl SessionEntry {
     ) -> Result<Self, CryptoError> {
         Ok(SessionEntry {
             paths: custody.path_cipher()?,
-            custody: Arc::new(custody),
+            custody: Arc::new(KeyRing::new(Arc::new(custody))),
             expires_at,
         })
     }
@@ -250,7 +251,7 @@ pub async fn sign_in(
     ));
 
     #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
-    keep_owner_signed_in(&app_state, db_user.user_id, &custody).await;
+    keep_owner_signed_in(&app_state, db_user.user_id, custody.user()).await;
 
     // Encode JWT with matching duration
     let token = encode_jwt_with_duration(
@@ -468,7 +469,13 @@ mod tests {
             assert_eq!(get("/jwt", &jwt).await, StatusCode::OK);
             assert_eq!(get("/device", &device).await, StatusCode::OK);
             assert_eq!(
-                state.get_session(uid).await.unwrap().custody.generation(),
+                state
+                    .get_session(uid)
+                    .await
+                    .unwrap()
+                    .custody
+                    .user()
+                    .generation(),
                 1
             );
         });

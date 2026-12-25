@@ -178,6 +178,7 @@ impl AppState {
 
     /// The user's session. One from before their passphrase last changed is
     /// dropped: it could still read, but not what is sealed to them now.
+    /// Its groups are those granted to the user as of now.
     pub async fn get_session(
         &self,
         user_id: i32,
@@ -187,18 +188,19 @@ impl AppState {
             Some(_) => return Err(axum::http::StatusCode::UNAUTHORIZED),
             None => return Err(axum::http::StatusCode::PRECONDITION_REQUIRED),
         };
-        let newest = self
+        let conn = self
             .db_pool
             .get()
-            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-            .and_then(|conn| {
-                db::roots::newest_generation(&conn, user_id)
-                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-            })?;
-        if entry.custody.generation() < newest {
+            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+        let newest = db::roots::newest_generation(&conn, user_id)
+            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+        if entry.custody.user().generation() < newest {
+            drop(conn);
             self.drop_stale_session(user_id, newest).await;
             return Err(axum::http::StatusCode::UNAUTHORIZED);
         }
+        rekey::refresh_groups(&conn, &entry.custody)
+            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(entry)
     }
 
@@ -214,7 +216,7 @@ impl AppState {
         let mut store = self.session_store.write().await;
         let stale = store
             .get(&user_id)
-            .is_some_and(|entry| entry.custody.generation() < newest);
+            .is_some_and(|entry| entry.custody.user().generation() < newest);
         if stale {
             store.remove(&user_id);
             drop(store);

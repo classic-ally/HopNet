@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 
 use hopnet_common::CustomUUID;
-use hopnet_photos::envelopes::{MetadataAccessEntry, PhotoResourceOp};
+use hopnet_photos::envelopes::PhotoResourceOp;
 use hopnet_storage::store::BlobInsertOp;
 
 use crate::asset::{PhotoAsset, ResourceKind};
@@ -37,7 +37,7 @@ use crate::payloads::{
     PhotoAddDraft, PhotoEditContentDraft, PhotoEditMetadataDraft, build_photo_add,
     build_photo_edit_content, build_photo_edit_metadata, encode_payload,
 };
-use hopnet_crypto::{PublicKeyBundle, SymKey};
+use hopnet_crypto::{Grant, PublicKeyBundle, SymKey};
 
 pub enum ByteSource {
     Stream(Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -137,39 +137,38 @@ fn validate_request(
     validate_recipients(membership, library_id)
 }
 
-/// The recipient half of publish validation, shared with the edit path —
-/// every key wrap an edit mints is aimed at this same member set, so a
-/// membership the add path would refuse must not be usable for an edit.
+/// The recipient half of publish validation, shared with the edit path.
+/// Whether they are the photo's readers is for consensus to say.
 fn validate_recipients(
     membership: &LibraryMembership,
     library_id: Option<&CustomUUID>,
 ) -> Result<(), PublishValidationError> {
-    let uploaded_by = membership.uploaded_by;
-    let members = &membership.members;
-
-    if members.is_empty() {
+    let recipients = &membership.recipients;
+    if recipients.is_empty() {
         return Err(PublishValidationError::NoRecipients);
     }
-
-    let mut user_ids = HashSet::with_capacity(members.len());
-    for member in members {
-        if !user_ids.insert(member.user_id) {
-            return Err(PublishValidationError::DuplicateRecipient(member.user_id));
-        }
+    let mut seen = HashSet::with_capacity(recipients.len());
+    if !recipients.iter().all(|key| seen.insert(key.key_id())) {
+        return Err(PublishValidationError::DuplicateRecipient);
     }
-
-    if library_id.is_none() && (members.len() != 1 || members[0].user_id != uploaded_by) {
+    if library_id.is_none() && recipients.len() != 1 {
         return Err(PublishValidationError::InvalidPersonalRecipients {
-            uploaded_by,
-            member_ids: members.iter().map(|m| m.user_id).collect(),
+            count: recipients.len(),
         });
     }
-
-    if library_id.is_some() && !members.iter().any(|m| m.user_id == uploaded_by) {
-        return Err(PublishValidationError::UploaderNotMember { uploaded_by });
-    }
-
     Ok(())
+}
+
+/// Seal a photo's metadata key to every recipient.
+fn wrap_metadata_for(
+    photo_id: &CustomUUID,
+    recipients: &[PublicKeyBundle],
+    key: &SymKey,
+) -> Result<Vec<Grant>, PhotosCoreError> {
+    recipients
+        .iter()
+        .map(|to| wrap_metadata_key(photo_id, to, key))
+        .collect()
 }
 
 /// Typed payload carried inside the io::Error that `ExactLen` raises, so the
@@ -364,11 +363,6 @@ pub async fn publish_photo_add(
 
     let membership = dispatch.fetch_library_members(library_id.clone()).await?;
     let uploaded_by = membership.uploaded_by;
-    let recipient_pubkeys: Vec<_> = membership
-        .members
-        .iter()
-        .map(|m| m.kem_key.clone())
-        .collect();
 
     validate_request(
         req.asset,
@@ -403,7 +397,7 @@ pub async fn publish_photo_add(
             kind,
             byte_len,
             source,
-            &recipient_pubkeys,
+            &membership.recipients,
             &mut blob_ids,
         )
         .await
@@ -415,16 +409,7 @@ pub async fn publish_photo_add(
         resource_ops.push(op);
     }
 
-    let metadata_access: Vec<MetadataAccessEntry> = membership
-        .members
-        .iter()
-        .map(|m| {
-            Ok(MetadataAccessEntry {
-                user_id: m.user_id,
-                grant: wrap_metadata_key(&photo_id, &m.kem_key, &metadata_key)?,
-            })
-        })
-        .collect::<Result<_, PhotosCoreError>>()?;
+    let metadata_access = wrap_metadata_for(&photo_id, &membership.recipients, &metadata_key)?;
 
     let operation_id = CustomUUID::new(None);
     let draft = PhotoAddDraft {
@@ -561,11 +546,6 @@ pub async fn publish_photo_edit(
 
     let membership = dispatch.fetch_library_members(library_id.clone()).await?;
     validate_edit(&req, &membership, library_id.as_ref())?;
-    let recipient_pubkeys: Vec<_> = membership
-        .members
-        .iter()
-        .map(|m| m.kem_key.clone())
-        .collect();
 
     // Fresh key + fresh wraps, or neither. Replacing the ciphertext while
     // leaving the stored wraps pointing at the old key would make the
@@ -574,16 +554,7 @@ pub async fn publish_photo_edit(
         Some(metadata) => {
             let key = SymKey::generate();
             let (nonce, ciphertext) = key.encrypt(&metadata.to_json()?)?;
-            let access: Vec<MetadataAccessEntry> = membership
-                .members
-                .iter()
-                .map(|m| {
-                    Ok(MetadataAccessEntry {
-                        user_id: m.user_id,
-                        grant: wrap_metadata_key(&photo_id, &m.kem_key, &key)?,
-                    })
-                })
-                .collect::<Result<_, PhotosCoreError>>()?;
+            let access = wrap_metadata_for(&photo_id, &membership.recipients, &key)?;
             Some((ciphertext, nonce, access))
         }
         None => None,
@@ -603,7 +574,7 @@ pub async fn publish_photo_edit(
             kind,
             byte_len,
             source,
-            &recipient_pubkeys,
+            &membership.recipients,
             &mut blob_ids,
         )
         .await
@@ -671,8 +642,7 @@ mod tests {
     use crate::asset::{PhotoAsset, PhotoResource, ResourceContent, SourceIdentity};
     use crate::crypto::unwrap_metadata_key;
     use crate::dispatch::{
-        LibraryMember, LibraryMembership, PhotoDispatch, SyncBatch, UploadedDataBlock,
-        UploadedFragment,
+        LibraryMembership, PhotoDispatch, SyncBatch, UploadedDataBlock, UploadedFragment,
     };
     use crate::metadata::PhotoMetadata;
     use hopnet_crypto::{Custody, UserCustody};
@@ -690,15 +660,11 @@ mod tests {
         upload_fail_after: Option<usize>,
         submit_fail: bool,
         uploaded_by: i32,
-        members: Vec<LibraryMember>,
+        recipients: Vec<PublicKeyBundle>,
     }
 
-    fn fixed_members() -> Vec<LibraryMember> {
-        let kem_key = UserCustody::from_keychain(&[0xAB; 32]).kem_key();
-        vec![LibraryMember {
-            user_id: 1,
-            kem_key,
-        }]
+    fn fixed_recipients() -> Vec<PublicKeyBundle> {
+        vec![UserCustody::from_keychain(&[0xAB; 32]).kem_key()]
     }
 
     impl MockDispatch {
@@ -713,7 +679,7 @@ mod tests {
                 upload_fail_after: None,
                 submit_fail: false,
                 uploaded_by: 1,
-                members: fixed_members(),
+                recipients: fixed_recipients(),
             }
         }
 
@@ -727,8 +693,8 @@ mod tests {
             self
         }
 
-        fn with_members(mut self, members: Vec<LibraryMember>) -> Self {
-            self.members = members;
+        fn with_recipients(mut self, recipients: Vec<PublicKeyBundle>) -> Self {
+            self.recipients = recipients;
             self
         }
     }
@@ -801,7 +767,7 @@ mod tests {
             self.log.lock().unwrap().library_fetches.push(library_id);
             Ok(LibraryMembership {
                 uploaded_by: self.uploaded_by,
-                members: self.members.clone(),
+                recipients: self.recipients.clone(),
             })
         }
     }
@@ -970,7 +936,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_empty_recipients() {
         let dir = tempfile::tempdir().unwrap();
-        let dispatch = MockDispatch::new(dir).with_members(vec![]);
+        let dispatch = MockDispatch::new(dir).with_recipients(vec![]);
         let asset = test_asset();
         let data: &'static [u8] = &[0x42; 100_000];
         let req = publish_req(&asset, vec![(ResourceKind::Original, test_stream(data))]);
@@ -982,13 +948,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_personal_recipient_mismatch() {
+    async fn rejects_a_second_reader_of_a_personal_photo() {
         let dir = tempfile::tempdir().unwrap();
-        let other_member = LibraryMember {
-            user_id: 99,
-            kem_key: fixed_members()[0].kem_key.clone(),
-        };
-        let dispatch = MockDispatch::new(dir).with_members(vec![other_member]);
+        let mut recipients = fixed_recipients();
+        recipients.push(PublicKeyBundle::x25519_v1([9; 32]));
+        let dispatch = MockDispatch::new(dir).with_recipients(recipients);
         let asset = test_asset();
         let data: &'static [u8] = &[0x42; 100_000];
         let req = publish_req(&asset, vec![(ResourceKind::Original, test_stream(data))]);
@@ -1078,8 +1042,8 @@ mod tests {
         let entry = &decoded.entries[0];
 
         let recipient = UserCustody::from_keychain(&[0xAB; 32]);
-        let key = unwrap_metadata_key(&entry.photo_id, &entry.metadata_access[0].grant, &recipient)
-            .unwrap();
+        let key =
+            unwrap_metadata_key(&entry.photo_id, &entry.metadata_access[0], &recipient).unwrap();
         let decrypted = key
             .decrypt(&entry.metadata_nonce, &entry.encrypted_metadata)
             .unwrap();
@@ -1156,8 +1120,8 @@ mod tests {
         assert_eq!(entry.metadata_access.len(), 1, "one member, one wrap");
 
         let recipient = UserCustody::from_keychain(&[0xAB; 32]);
-        let key = unwrap_metadata_key(&entry.photo_id, &entry.metadata_access[0].grant, &recipient)
-            .unwrap();
+        let key =
+            unwrap_metadata_key(&entry.photo_id, &entry.metadata_access[0], &recipient).unwrap();
         let decrypted = key
             .decrypt(
                 entry.metadata_nonce.as_ref().unwrap(),

@@ -63,6 +63,7 @@ pub async fn register_device_internal(
     // Wrap user private key for device token session bootstrap
     let wrapped_user_key = session
         .custody
+        .user()
         .wrap_for_device(&secret)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -73,7 +74,7 @@ pub async fn register_device_internal(
         api_key_hash,
         encrypted_device_name,
         wrapped_user_key,
-        root_generation: session.custody.generation(),
+        root_generation: session.custody.user().generation(),
     };
 
     submit_as_user(app_state, user_id, "register_device", &payload).await?;

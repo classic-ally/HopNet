@@ -7,10 +7,12 @@
 //! (drive precedent: hopnet-drive/src/db/files.rs:210-227).
 
 use crate::db::libraries;
-use crate::envelopes::{MetadataAccessEntry, PhotoAddEntry};
+use crate::envelopes::PhotoAddEntry;
 use hopnet_common::CustomUUID;
-use hopnet_projection::DatabaseError;
+use hopnet_crypto::{Grant, KeyId};
+use hopnet_projection::{DatabaseError, user_keys};
 use rusqlite::params;
+use std::collections::BTreeSet;
 
 /// Insert one photo-add entry (substrate half + projection half).
 /// The handler calls this once per entry in the batch; the whole batch
@@ -465,64 +467,68 @@ pub fn device_belongs_to_user(
         })
 }
 
-/// Users who hold a metadata wrap for this photo, are still entitled to
-/// one, and are NOT covered by `supplied` — the set a re-key would strand.
+/// Users who can open this photo's metadata, are still entitled to, and could
+/// not open `supplied`: the set a re-key would strand.
 ///
 /// An edit that replaces `encrypted_metadata` under a fresh key must
 /// re-wrap that key for everyone: [`replace_metadata_access`] drops every
-/// earlier wrap, so anyone omitted could read nothing until the convergence
-/// worker of another member grants them the new key.
+/// earlier wrap, so anyone omitted could read nothing.
 ///
-/// The comparison is against current HOLDERS, not against membership:
+/// The comparison is against current HOLDERS, in their own name or through a
+/// group key, not against membership:
 ///
 /// - a member with no wrap yet is not required, because the writer cannot
-///   mint one for them and `missing_metadata_grants` already owns the gap;
+///   mint one for them and the convergence worker already owns the gap;
 /// - a holder who has left the library is not required, because their row
 ///   is stale either way and `stale_access_users` reaps it through
 ///   `library_access_revoke`.
 ///
 /// Entitled is members ∪ pending invitees ([`libraries::assertion_targets`])
-/// for a shared photo, and the uploader alone for a personal one — the same
-/// sets the `/membership` route hands writers, so a writer working from a
-/// live roster always satisfies this.
+/// for a shared photo, and the uploader alone for a personal one: the same
+/// sets the `/membership` route's recipients reach, so a writer working from
+/// a live roster always satisfies this.
 pub fn uncovered_wrap_holders(
     db_tx: &rusqlite::Transaction,
     photo_id: &CustomUUID,
     library_id: Option<&CustomUUID>,
     uploaded_by: i32,
-    supplied: &[MetadataAccessEntry],
+    supplied: &[Grant],
 ) -> Result<Vec<i32>, DatabaseError> {
     let mut stmt = db_tx
-        .prepare(
-            "SELECT DISTINCT k.user_id FROM photo_metadata_access a
-             JOIN user_keys k ON k.key_id = a.recipient_key_id AND k.purpose = 'kem'
-             WHERE a.photo_id = ?1",
-        )
+        .prepare("SELECT recipient_key_id FROM photo_metadata_access WHERE photo_id = ?1")
         .map_err(|e| {
             tracing::error!("uncovered_wrap_holders: prepare for {photo_id} failed: {e}");
             DatabaseError::classified(&e, DatabaseError::RecallError)
         })?;
-    let holders: Vec<i32> = stmt
+    let held_by: Vec<KeyId> = stmt
         .query_map(params![photo_id], |r| r.get(0))
         .and_then(|rows| rows.collect())
         .map_err(|e| {
             tracing::error!("uncovered_wrap_holders: read holders for {photo_id} failed: {e}");
             DatabaseError::classified(&e, DatabaseError::RecallError)
         })?;
+    let readers = |keys: &mut dyn Iterator<Item = KeyId>| {
+        let mut users = BTreeSet::new();
+        for key in keys {
+            users.extend(user_keys::readers_of(db_tx, &key)?);
+        }
+        Ok::<_, DatabaseError>(users)
+    };
+    let holders = readers(&mut held_by.into_iter())?;
+    let covered = readers(&mut supplied.iter().map(Grant::recipient))?;
 
-    let entitled: Vec<i32> = match library_id {
+    let entitled: BTreeSet<i32> = match library_id {
         Some(library) => libraries::assertion_targets(db_tx, library)?
             .into_iter()
             .map(|(user_id, _pubkey)| user_id)
             .collect(),
-        None => vec![uploaded_by],
+        None => BTreeSet::from([uploaded_by]),
     };
 
     Ok(holders
-        .into_iter()
-        .filter(|user_id| {
-            entitled.contains(user_id) && !supplied.iter().any(|a| a.user_id == *user_id)
-        })
+        .intersection(&entitled)
+        .filter(|user_id| !covered.contains(user_id))
+        .copied()
         .collect())
 }
 
@@ -535,9 +541,9 @@ pub fn uncovered_wrap_holders(
 fn replace_metadata_access(
     db_tx: &rusqlite::Transaction,
     photo_id: &CustomUUID,
-    entries: &[MetadataAccessEntry],
+    grants: &[Grant],
 ) -> Result<(), DatabaseError> {
-    if entries.is_empty() {
+    if grants.is_empty() {
         return Ok(());
     }
     let failed = |e: rusqlite::Error| {
@@ -550,12 +556,12 @@ fn replace_metadata_access(
             [photo_id],
         )
         .map_err(failed)?;
-    for entry in entries {
+    for grant in grants {
         db_tx
             .execute(
                 "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
                  VALUES (?1, ?2, ?3)",
-                params![photo_id, entry.grant.recipient(), entry.grant],
+                params![photo_id, grant.recipient(), grant],
             )
             .map_err(failed)?;
     }
@@ -1291,10 +1297,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(CustomUUID::retention_cutoff(1)),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1334,10 +1337,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(CustomUUID::retention_cutoff(1)),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1400,10 +1400,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(CustomUUID::retention_cutoff(1)),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1460,10 +1457,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(CustomUUID::retention_cutoff(1)),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1535,10 +1529,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(CustomUUID::retention_cutoff(1)),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1575,10 +1566,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(blob_id.clone()),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1661,10 +1649,7 @@ mod tests {
                 resource_type: 0,
                 op: make_blob_op(CustomUUID::retention_cutoff(1)),
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: None,
         };
@@ -1790,10 +1775,7 @@ mod tests {
             [&photo_id],
         )
         .unwrap();
-        let wrap = |key: i32, marker| MetadataAccessEntry {
-            user_id: 1,
-            grant: test_grant(key, marker, 0),
-        };
+        let wrap = |key: i32, marker| test_grant(key, marker, 0);
         let edit = |entry, operation| {
             let tx = conn.unchecked_transaction().unwrap();
             let payload = crate::envelopes::PhotoEditMetadataEntry {
@@ -1910,10 +1892,7 @@ mod tests {
                 resource_type: 0,
                 op,
             }],
-            metadata_access: vec![crate::envelopes::MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::new(None),
             cloud_fingerprint: None,
         };

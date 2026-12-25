@@ -6,14 +6,15 @@
 //!
 //! Idempotency is chosen per re-delivery semantics: creations are plain
 //! INSERTs (a duplicate is a deterministic ConflictError on every
-//! validator), access grants are `INSERT OR IGNORE` (first committed
-//! wrap wins — racing convergence workers must not churn a usable
-//! wrap), and revocations are idempotent DELETEs.
+//! validator), a member's own grant is replaced by the library's only when they
+//! have seen that one, and revocations are idempotent DELETEs.
 
-use crate::envelopes::{LibraryBlobGrant, LibraryMetadataGrant};
+use crate::envelopes::{HandedOverGrant, LibraryGroupKey};
 use hopnet_common::CustomUUID;
-use hopnet_crypto::{Grant, KeyId, PublicKeyBundle};
+use hopnet_crypto::{Grant, KeyId, PublicKeyBundle, Suite, WrapDomain};
 use hopnet_projection::{DatabaseError, user_keys};
+use hopnet_storage::groups::{self, GroupKey, GroupRef};
+use hopnet_storage::{GroupGrant, StorageError};
 use rusqlite::{OptionalExtension, params};
 
 // --- Mutations (consensus apply) ---
@@ -113,7 +114,9 @@ pub fn insert_library_key(
     Ok(())
 }
 
-pub fn delete_library_key(
+/// Clear a departed user's own grants of the library's key, and take the
+/// group's key back from them.
+pub fn take_back_keys(
     db_tx: &rusqlite::Transaction,
     library_id: &CustomUUID,
     user_id: i32,
@@ -128,7 +131,260 @@ pub fn delete_library_key(
             tracing::error!("delete library key ({}, {user_id}) failed: {e}", library_id);
             DatabaseError::classified(&e, DatabaseError::InsertError)
         })?;
-    Ok(())
+    let keys: Vec<KeyId> = user_keys::kem_keys(db_tx, user_id)?
+        .iter()
+        .map(|key| key.public_key.key_id())
+        .collect();
+    groups::remove_member(db_tx, &GroupRef::photo_library(library_id), &keys).map_err(write_error)
+}
+
+/// Whoever leaves keeps the group key they had, so nothing should be sealed
+/// to it any more. The next member to look mints another.
+pub fn retire_group_key(
+    db_tx: &rusqlite::Transaction,
+    library_id: &CustomUUID,
+    height: u64,
+) -> Result<(), DatabaseError> {
+    groups::retire_keys(db_tx, &GroupRef::photo_library(library_id), height).map_err(write_error)
+}
+
+/// Install a new generation of the library's group key, granted to exactly
+/// those who belong to it now, and the library's own key sealed to it.
+///
+/// `ConflictError` if the library moved on since the key was minted: another
+/// member was faster, or someone joined, was invited, or left.
+pub fn install_group_key(
+    db_tx: &rusqlite::Transaction,
+    library_id: &CustomUUID,
+    key: &LibraryGroupKey,
+    height: u64,
+) -> Result<(), DatabaseError> {
+    let group = GroupRef::photo_library(library_id);
+    let newest = groups::newest_key(db_tx, &group).map_err(read_error)?;
+    let next = newest.map_or(Some(0), |newest| newest.generation.checked_add(1));
+    if next != Some(key.generation) {
+        return Err(DatabaseError::ConflictError);
+    }
+    let id = key.public_key.key_id();
+    if key.public_key.suite() != Suite::X25519V1 || key.library_key.recipient() != id {
+        return Err(DatabaseError::InvalidPayload);
+    }
+    if user_keys::is_taken(db_tx, &id)? || groups::key(db_tx, &id).map_err(read_error)?.is_some() {
+        return Err(DatabaseError::ConflictError);
+    }
+    let targets = assertion_targets(db_tx, library_id)?;
+    if key.member_grants.len() != targets.len() {
+        return Err(DatabaseError::ConflictError);
+    }
+    for (user_id, _) in &targets {
+        let held = user_keys::kem_key_ids(db_tx, *user_id)?;
+        let granted = |grant: &Grant| held.contains(&grant.recipient());
+        if !key.member_grants.iter().any(granted) {
+            return Err(DatabaseError::ConflictError);
+        }
+    }
+
+    groups::retire_keys(db_tx, &group, height).map_err(write_error)?;
+    groups::insert_key(db_tx, &group, key.generation, &key.public_key, height)
+        .map_err(write_error)?;
+    for grant in &key.member_grants {
+        let grant = GroupGrant {
+            group_key: id,
+            grant: grant.clone(),
+        };
+        groups::insert_grant(db_tx, &grant).map_err(write_error)?;
+    }
+    // The grants to earlier generations go; a member's own goes when they
+    // have seen that this one opens to the same key.
+    db_tx
+        .execute(
+            "DELETE FROM shared_library_keys WHERE library_id = ?1 AND recipient_key_id IN
+               (SELECT key_id FROM group_keys)",
+            params![library_id],
+        )
+        .map_err(|e| {
+            tracing::error!("replace library key of {library_id} failed: {e}");
+            DatabaseError::classified(&e, DatabaseError::InsertError)
+        })?;
+    insert_library_key(db_tx, library_id, &key.library_key)
+}
+
+/// Whether `key` is a generation of this library's group key.
+pub fn is_group_key(
+    conn: &rusqlite::Connection,
+    library_id: &CustomUUID,
+    key: &KeyId,
+) -> Result<bool, DatabaseError> {
+    let found = groups::key(conn, key).map_err(read_error)?;
+    Ok(found.is_some_and(|k| k.group == GroupRef::photo_library(library_id)))
+}
+
+/// The key to seal the library's photos to. None = it has none yet, or its
+/// last holder set changed and no member has minted the next one.
+pub fn current_group_key(
+    conn: &rusqlite::Connection,
+    library_id: &CustomUUID,
+) -> Result<Option<GroupKey>, DatabaseError> {
+    let newest =
+        groups::newest_key(conn, &GroupRef::photo_library(library_id)).map_err(read_error)?;
+    Ok(newest.filter(|key| key.retired_height.is_none()))
+}
+
+/// What a member can hold in their own name, and hand over to the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Held {
+    PhotoMetadata,
+    Blob,
+    LibraryKey,
+}
+
+impl Held {
+    /// The table, and the column that names what the grant is for.
+    fn table(self) -> (&'static str, &'static str) {
+        match self {
+            Held::PhotoMetadata => ("photo_metadata_access", "photo_id"),
+            Held::Blob => ("blob_access", "blob_id"),
+            Held::LibraryKey => ("shared_library_keys", "library_id"),
+        }
+    }
+
+    /// The domain its grants are sealed under.
+    pub fn domain(self) -> WrapDomain {
+        match self {
+            Held::PhotoMetadata => WrapDomain::PHOTO_METADATA,
+            Held::Blob => WrapDomain::BLOB,
+            Held::LibraryKey => WrapDomain::PHOTO_LIBRARY,
+        }
+    }
+
+    fn grant_to(
+        self,
+        conn: &rusqlite::Connection,
+        id: &CustomUUID,
+        recipient: &KeyId,
+    ) -> Result<Option<Grant>, DatabaseError> {
+        let (table, column) = self.table();
+        conn.prepare_cached(&format!(
+            "SELECT grant FROM {table} WHERE {column} = ?1 AND recipient_key_id = ?2"
+        ))
+        .and_then(|mut stmt| {
+            stmt.query_row(params![id, recipient], |r| r.get(0))
+                .optional()
+        })
+        .map_err(|e| {
+            tracing::error!("grant of {id} in {table} failed: {e}");
+            DatabaseError::classified(&e, DatabaseError::RecallError)
+        })
+    }
+
+    fn insert(
+        self,
+        db_tx: &rusqlite::Transaction,
+        id: &CustomUUID,
+        grant: &Grant,
+    ) -> Result<(), DatabaseError> {
+        if self == Held::Blob {
+            let access = hopnet_storage::BlobAccess {
+                blob_id: id.clone(),
+                grant: grant.clone(),
+            };
+            return hopnet_storage::store::apply_blob_access_add_if_absent(db_tx, &access)
+                .map_err(write_error);
+        }
+        let (table, column) = self.table();
+        db_tx
+            .execute(
+                &format!(
+                    "INSERT INTO {table} ({column}, recipient_key_id, grant) VALUES (?1, ?2, ?3)"
+                ),
+                params![id, grant.recipient(), grant],
+            )
+            .map(|_| ())
+            .map_err(|e| {
+                tracing::error!("insert grant of {id} in {table} failed: {e}");
+                DatabaseError::classified(&e, DatabaseError::InsertError)
+            })
+    }
+
+    fn delete(
+        self,
+        db_tx: &rusqlite::Transaction,
+        id: &CustomUUID,
+        recipient: &KeyId,
+    ) -> Result<(), DatabaseError> {
+        if self == Held::Blob {
+            return delete_blob_access(db_tx, id, recipient);
+        }
+        let (table, column) = self.table();
+        db_tx
+            .execute(
+                &format!("DELETE FROM {table} WHERE {column} = ?1 AND recipient_key_id = ?2"),
+                params![id, recipient],
+            )
+            .map(|_| ())
+            .map_err(|e| {
+                tracing::error!("delete grant of {id} in {table} failed: {e}");
+                DatabaseError::classified(&e, DatabaseError::InsertError)
+            })
+    }
+}
+
+/// Replace a member's own grant by the library's. True = the library had
+/// none, and now has this one.
+///
+/// The member's own goes only if the library's is exactly the one they sent:
+/// either they made it, or they have opened it. Anything else, like content
+/// replaced meanwhile, leaves both alone, and their worker looks again.
+pub fn hand_over(
+    db_tx: &rusqlite::Transaction,
+    held: Held,
+    member_keys: &[KeyId],
+    entry: &HandedOverGrant,
+) -> Result<bool, DatabaseError> {
+    let mut own = None;
+    for key in member_keys {
+        let grant = held.grant_to(db_tx, &entry.id, key)?;
+        if grant.is_some_and(|grant| grant.digest() == entry.was) {
+            own = Some(key);
+        }
+    }
+    let Some(own) = own else {
+        return Ok(false);
+    };
+    let shared = held.grant_to(db_tx, &entry.id, &entry.grant.recipient())?;
+    let is_new = shared.is_none();
+    match shared {
+        None => held.insert(db_tx, &entry.id, &entry.grant)?,
+        Some(shared) if shared == entry.grant => {}
+        Some(_) => return Ok(false),
+    }
+    held.delete(db_tx, &entry.id, own)?;
+    Ok(is_new)
+}
+
+/// Members, other than `by`, who could not read this photo before it was
+/// sealed to `new`.
+pub fn members_gaining(
+    conn: &rusqlite::Connection,
+    library_id: &CustomUUID,
+    photo_id: &CustomUUID,
+    new: &KeyId,
+    by: i32,
+) -> Result<Vec<i32>, DatabaseError> {
+    collect_query(
+        conn,
+        &format!(
+            "SELECT m.user_id FROM shared_library_members m
+             WHERE m.library_id = ?1 AND m.user_id != ?4
+               AND NOT EXISTS (SELECT 1 FROM photo_metadata_access a
+                               WHERE a.photo_id = ?2 AND a.recipient_key_id != ?3
+                                 AND a.recipient_key_id IN {})
+             ORDER BY m.user_id",
+            user_keys::openable_by("m.user_id")
+        ),
+        params![library_id, photo_id, new, by],
+        |r| r.get(0),
+    )
 }
 
 /// Plain INSERT — a duplicate invite is a deterministic ConflictError.
@@ -204,46 +460,6 @@ pub fn is_invitee(
         library_id,
         user_id,
     )
-}
-
-/// OR IGNORE — first committed wrap wins; racing workers are harmless.
-pub fn insert_metadata_access_grant(
-    db_tx: &rusqlite::Transaction,
-    grant: &LibraryMetadataGrant,
-) -> Result<(), DatabaseError> {
-    db_tx
-        .execute(
-            "INSERT OR IGNORE INTO photo_metadata_access
-               (photo_id, recipient_key_id, grant)
-             VALUES (?1, ?2, ?3)",
-            params![grant.photo_id, grant.grant.recipient(), grant.grant],
-        )
-        .map_err(|e| {
-            tracing::error!("grant metadata access to {} failed: {e}", grant.photo_id);
-            DatabaseError::classified(&e, DatabaseError::InsertError)
-        })?;
-    Ok(())
-}
-
-/// OR IGNORE into the substrate's key-id-keyed `blob_access`. The grant
-/// must name one of `recipients`, the target's live keys (resolved by the
-/// handler), never a key taken from the wire.
-pub fn insert_blob_access_grant(
-    db_tx: &rusqlite::Transaction,
-    grant: &LibraryBlobGrant,
-    recipients: &[KeyId],
-) -> Result<(), DatabaseError> {
-    if !recipients.contains(&grant.grant.recipient()) {
-        return Err(DatabaseError::InvalidPayload);
-    }
-    let access = hopnet_storage::BlobAccess {
-        blob_id: grant.data_block_id.clone(),
-        grant: grant.grant.clone(),
-    };
-    hopnet_storage::store::apply_blob_access_add_if_absent(db_tx, &access).map_err(|e| {
-        tracing::error!("grant blob access ({}) failed: {e}", grant.data_block_id);
-        DatabaseError::InsertError
-    })
 }
 
 pub fn delete_metadata_access(
@@ -322,22 +538,21 @@ pub fn delete_view_change(
 
 // --- Grant-validation helpers (handler-side, deterministic) ---
 
-/// A live (untombstoned) photo belonging to this library. Tombstoned
-/// photos are never granted — invitees don't inherit the recovery window.
-pub fn photo_in_library_live(
+/// A photo of this library, in the trash or not.
+pub fn photo_in_library(
     conn: &rusqlite::Connection,
     photo_id: &CustomUUID,
     library_id: &CustomUUID,
 ) -> Result<bool, DatabaseError> {
     exists_query(
         conn,
-        "SELECT 1 FROM photos WHERE id = ?1 AND library_id = ?2 AND deleted_at IS NULL",
+        "SELECT 1 FROM photos WHERE id = ?1 AND library_id = ?2",
         photo_id,
         library_id,
     )
 }
 
-/// The data block backs some resource of a live photo in this library.
+/// The data block backs some resource of a photo in this library.
 pub fn block_in_library(
     conn: &rusqlite::Connection,
     data_block_id: &CustomUUID,
@@ -347,7 +562,7 @@ pub fn block_in_library(
         conn,
         "SELECT 1 FROM photo_resources r
          JOIN photos p ON p.id = r.photo_id
-         WHERE r.data_block_id = ?1 AND p.library_id = ?2 AND p.deleted_at IS NULL",
+         WHERE r.data_block_id = ?1 AND p.library_id = ?2",
         data_block_id,
         library_id,
     )
@@ -385,50 +600,6 @@ pub fn assertion_targets(
                                WHERE user_id = t.user_id AND purpose = 'kem')
          ORDER BY t.user_id",
         params![library_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-}
-
-/// Live library photos the target has no metadata wrap for yet.
-pub fn missing_metadata_grants(
-    conn: &rusqlite::Connection,
-    library_id: &CustomUUID,
-    target_user: i32,
-    limit: u32,
-) -> Result<Vec<CustomUUID>, DatabaseError> {
-    collect_query(
-        conn,
-        "SELECT p.id FROM photos p
-         WHERE p.library_id = ?1 AND p.deleted_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM photo_metadata_access a
-                           JOIN user_keys k ON k.key_id = a.recipient_key_id
-                           WHERE a.photo_id = p.id
-                             AND k.user_id = ?2 AND k.purpose = 'kem')
-         ORDER BY p.id LIMIT ?3",
-        params![library_id, target_user, limit],
-        |r| r.get(0),
-    )
-}
-
-/// (photo_id, data_block_id) pairs of live library resources the target
-/// has no blob wrap for yet, under any of their keys.
-pub fn missing_blob_grants(
-    conn: &rusqlite::Connection,
-    library_id: &CustomUUID,
-    target_user: i32,
-    limit: u32,
-) -> Result<Vec<(CustomUUID, CustomUUID)>, DatabaseError> {
-    collect_query(
-        conn,
-        "SELECT r.photo_id, r.data_block_id FROM photo_resources r
-         JOIN photos p ON p.id = r.photo_id
-         WHERE p.library_id = ?1 AND p.deleted_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM blob_access b
-                           JOIN user_keys k ON k.key_id = b.recipient_key_id
-                           WHERE b.blob_id = r.data_block_id
-                             AND k.user_id = ?2 AND k.purpose = 'kem')
-         ORDER BY r.photo_id, r.resource_type LIMIT ?3",
-        params![library_id, target_user, limit],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
 }
@@ -490,41 +661,56 @@ pub fn stale_access_rows(
     Ok((photos, blocks))
 }
 
-/// A photo's metadata-key grant, tagged with the photo it belongs to.
-pub type PhotoMetadataGrant = (CustomUUID, Grant);
+/// A grant a member holds in their own name, for something of a library's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnGrant {
+    pub id: CustomUUID,
+    pub grant: Grant,
+    /// The library's grant of the same thing, if it has one.
+    pub shared: Option<Grant>,
+}
 
-/// The worker's own unwrap inputs: its metadata-access rows for a photo
-/// set. Photos the caller has no wrap for are absent from the result
-/// (another member's worker covers them).
-pub fn own_metadata_wraps(
+/// What `user_id` still holds in their own name of this library's: up to
+/// `limit` grants, passing over the first `skip`. `group_key` is where they
+/// should be.
+pub fn own_grants(
     conn: &rusqlite::Connection,
+    held: Held,
+    library_id: &CustomUUID,
     user_id: i32,
-    photo_ids: &[CustomUUID],
-) -> Result<Vec<PhotoMetadataGrant>, DatabaseError> {
-    let mut out = Vec::with_capacity(photo_ids.len());
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT grant FROM photo_metadata_access
-                 WHERE photo_id = ?1 AND recipient_key_id IN {} LIMIT 1",
-            user_keys::openable_by("?2")
-        ))
-        .map_err(|e| {
-            tracing::error!("own_metadata_wraps prepare: {e}");
-            DatabaseError::classified(&e, DatabaseError::RecallError)
-        })?;
-    for photo_id in photo_ids {
-        let grant: Option<Grant> = stmt
-            .query_row(params![photo_id, user_id], |r| r.get(0))
-            .optional()
-            .map_err(|e| {
-                tracing::error!("own_metadata_wraps {photo_id}: {e}");
-                DatabaseError::classified(&e, DatabaseError::RecallError)
-            })?;
-        if let Some(grant) = grant {
-            out.push((photo_id.clone(), grant));
+    group_key: &KeyId,
+    limit: u32,
+    skip: u32,
+) -> Result<Vec<OwnGrant>, DatabaseError> {
+    let (table, column) = held.table();
+    let of_library = match held {
+        Held::PhotoMetadata => "SELECT id FROM photos WHERE library_id = ?1",
+        Held::Blob => {
+            "SELECT r.data_block_id FROM photo_resources r
+             JOIN photos p ON p.id = r.photo_id WHERE p.library_id = ?1"
         }
-    }
-    Ok(out)
+        Held::LibraryKey => "SELECT ?1",
+    };
+    collect_query(
+        conn,
+        &format!(
+            "SELECT a.{column}, a.grant,
+                    (SELECT s.grant FROM {table} s
+                     WHERE s.{column} = a.{column} AND s.recipient_key_id = ?3)
+             FROM {table} a
+             JOIN user_keys k ON k.key_id = a.recipient_key_id
+             WHERE k.user_id = ?2 AND k.purpose = 'kem' AND a.{column} IN ({of_library})
+             ORDER BY a.{column}, k.generation LIMIT ?4 OFFSET ?5"
+        ),
+        params![library_id, user_id, group_key, limit, skip],
+        |r| {
+            Ok(OwnGrant {
+                id: r.get(0)?,
+                grant: r.get(1)?,
+                shared: r.get(2)?,
+            })
+        },
+    )
 }
 
 // --- Backfill queries (sidecar sync worker) ---
@@ -568,6 +754,7 @@ pub fn library_photos_for_member(
                      LIMIT 1) AS metadata_grant
              FROM photos p
              WHERE p.library_id = ?1 AND p.id > ?3
+               AND p.deleted_at IS NULL
                AND metadata_grant IS NOT NULL
              ORDER BY p.id ASC LIMIT ?4",
             user_keys::openable_by("?2")
@@ -594,6 +781,16 @@ pub fn library_photos_for_member(
 }
 
 // --- Private helpers ---
+
+fn read_error(e: StorageError) -> DatabaseError {
+    tracing::error!("library group key: {e}");
+    DatabaseError::of_storage(e, DatabaseError::RecallError)
+}
+
+fn write_error(e: StorageError) -> DatabaseError {
+    tracing::error!("library group key: {e}");
+    DatabaseError::of_storage(e, DatabaseError::InsertError)
+}
 
 fn is_unique_violation(e: &rusqlite::Error) -> bool {
     matches!(
@@ -754,77 +951,55 @@ mod tests {
         );
     }
 
-    // Impact: re-granting a whole library to everyone who changed their
-    // passphrase would be a write storm for access they still have.
-    // Should: seal new grants to a target's newest key, and list the blobs
-    // none of their keys has a grant for.
-    // Should not: list a blob they hold under an older key.
+    // Should: seal new grants to a target's newest key.
     #[test]
-    fn an_older_key_still_covers_its_blobs() {
+    fn assertion_targets_have_the_newest_key() {
         let conn = fixture();
         add_library(&conn, LIB);
         let lib: CustomUUID = LIB.parse().unwrap();
-        add_photo(&conn, P1, LIB, false);
-        let (held, missing) = (
-            "00000000-0000-0000-0000-0000000000e1",
-            "00000000-0000-0000-0000-0000000000e2",
-        );
-        add_resource(&conn, P1, held);
         conn.execute(
             "INSERT INTO shared_library_members (library_id, user_id) VALUES (?1, 2)",
             params![lib],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?1, ?2, x'00')",
-            params![held, test_support::test_kem_key(2).key_id()],
-        )
-        .unwrap();
         let newest = test_support::test_kem_key(9);
         test_support::add_kem_key(&conn, 2, 1, &newest);
-
         assert_eq!(assertion_targets(&conn, &lib).unwrap(), [(2, newest)]);
-        assert_eq!(missing_blob_grants(&conn, &lib, 2, 10).unwrap(), []);
-        add_photo(&conn, P2, LIB, false);
-        add_resource(&conn, P2, missing);
-        assert_eq!(
-            missing_blob_grants(&conn, &lib, 2, 10).unwrap(),
-            [(P2.parse().unwrap(), missing.parse().unwrap())]
-        );
     }
 
-    // Should: list live photos the target lacks a metadata wrap for.
-    // Should not: grant tombstoned photos to anyone, or re-list photos
-    // the target already has a wrap for.
+    // Impact: what this misses stays in the member's own name, and is lost to
+    // the library's later members.
+    // Should: list a member's own grants of the library's photos and blobs,
+    // the trash included, each with the library's grant if there is one.
+    // Should not: list other members' grants, or those of other libraries.
     #[test]
-    fn missing_metadata_grants_excludes_tombstones_and_covered() {
+    fn own_grants_are_the_members_and_the_librarys() {
         let conn = fixture();
+        let other = "00000000-0000-0000-0000-0000000000a2";
+        let elsewhere = "00000000-0000-0000-0000-0000000000b3";
         add_library(&conn, LIB);
+        add_library(&conn, other);
         let lib: CustomUUID = LIB.parse().unwrap();
         add_photo(&conn, P1, LIB, false);
-        add_photo(&conn, P2, LIB, false);
-        add_photo(&conn, "00000000-0000-0000-0000-0000000000b3", LIB, true); // tombstoned
-        add_meta_access(&conn, P1, 2); // already covered for user 2
-
-        let missing = missing_metadata_grants(&conn, &lib, 2, 500).unwrap();
-        assert_eq!(missing, vec![P2.parse::<CustomUUID>().unwrap()]);
-    }
-
-    // Should: cap the delta at the batch limit.
-    #[test]
-    fn missing_grants_respect_batch_limit() {
-        let conn = fixture();
-        add_library(&conn, LIB);
-        let lib: CustomUUID = LIB.parse().unwrap();
-        for i in 0..5 {
-            add_photo(
-                &conn,
-                &format!("00000000-0000-0000-0000-0000000000c{i}"),
-                LIB,
-                false,
-            );
+        add_photo(&conn, P2, LIB, true);
+        add_photo(&conn, elsewhere, other, false);
+        let group = test_support::test_kem_key(0xA0).key_id();
+        for (photo, user) in [(P1, 1), (P1, 2), (P2, 1), (elsewhere, 1), (P2, 0xA0)] {
+            add_meta_access(&conn, photo, user);
         }
-        assert_eq!(missing_metadata_grants(&conn, &lib, 2, 3).unwrap().len(), 3);
+
+        let list =
+            |held, limit, skip| own_grants(&conn, held, &lib, 1, &group, limit, skip).unwrap();
+        let own = |photo: &str, shared| OwnGrant {
+            id: photo.parse().unwrap(),
+            grant: test_grant(1, 0, 0),
+            shared,
+        };
+        let expected = [own(P1, None), own(P2, Some(test_grant(0xA0, 0, 0)))];
+        assert_eq!(list(Held::PhotoMetadata, 10, 0), expected);
+        assert_eq!(list(Held::PhotoMetadata, 1, 1), expected[1..]);
+        assert_eq!(list(Held::Blob, 10, 0), []);
+        assert_eq!(list(Held::LibraryKey, 10, 0), []);
     }
 
     // Should: report users holding access rows who are neither member nor
@@ -925,8 +1100,7 @@ mod tests {
         assert!(read_view_changes(&conn, 2).unwrap().is_empty());
     }
 
-    // Should: gate grant validation on library membership of the photo and
-    // its tombstone state.
+    // Should: gate a handover on the photo being in the library, trash or not.
     #[test]
     fn grant_validation_helpers() {
         let conn = fixture();
@@ -941,13 +1115,10 @@ mod tests {
         let p2: CustomUUID = P2.parse().unwrap();
         let blk: CustomUUID = "00000000-0000-0000-0000-0000000000e1".parse().unwrap();
 
-        assert!(photo_in_library_live(&conn, &p1, &lib).unwrap());
+        assert!(photo_in_library(&conn, &p1, &lib).unwrap());
+        assert!(photo_in_library(&conn, &p2, &lib).unwrap(), "in the trash");
         assert!(
-            !photo_in_library_live(&conn, &p2, &lib).unwrap(),
-            "tombstoned"
-        );
-        assert!(
-            !photo_in_library_live(&conn, &p1, &other).unwrap(),
+            !photo_in_library(&conn, &p1, &other).unwrap(),
             "wrong library"
         );
         assert!(block_in_library(&conn, &blk, &lib).unwrap());

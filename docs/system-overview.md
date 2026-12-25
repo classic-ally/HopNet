@@ -381,13 +381,13 @@ apply functions inside consensus handlers.
 - [~] Shared-library membership lifecycle, mesh side (RFC-011 Phase 3,
       2026-08-01): create_shared_library + invite/accept/decline/
       remove_member consensus txs (JWT-only; DEVICE list unchanged) with
-      per-member wrapped library key (name encrypted under it; seam for
+      a library key (name encrypted under it; seam for
       the library-scoped fingerprint key); consent-pattern invites carry
-      the invitee's wrap so accept works inviter-offline. Access
-      distribution is a per-user CONVERGENCE worker (session-lifetime,
-      beside the sidecar sync worker): grant/revoke deltas toward
-      members ∪ invitees, OR-IGNORE handlers make racing workers
-      harmless, ConvergeLane seam reserves the future key-rotation lane.
+      the invitee's keys so accept works inviter-offline. Photos are sealed
+      to the library's group key (RFC-028 Phase 3), replaced when someone
+      leaves or is removed. A per-user CONVERGENCE worker (session-lifetime,
+      a lane of the re-key worker) mints it for older libraries, hands
+      members' own grants over to it, and revokes departed users'.
       Reads are membership-gated for shared photos (Design B — pre-staged
       invitee wraps inert until accept; kick = instant API revocation);
       sidecar rematerializes on membership diff + photo_view_changes

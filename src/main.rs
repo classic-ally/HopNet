@@ -1513,7 +1513,7 @@ async fn auto_login() -> Result<auth::SignInResponse, String> {
     let token = auth::encode_jwt_with_duration(
         node_id.to_string(),
         user_id.to_string(),
-        session.custody.generation(),
+        session.custody.user().generation(),
         app_state.encoding_key.clone(),
         24,
     )

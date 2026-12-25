@@ -44,11 +44,10 @@ pub struct PhotoAddEntry {
     /// One entry per resource (original, edited, paired_video, etc.).
     /// The BlobInsertOp pairs the resource_type tag with its blob.
     pub resources: Vec<PhotoResourceOp>,
-    /// Per-user metadata key wraps, including at minimum the uploader.
-    /// Follows the `blob_access` pattern: ephemeral ECDH + wrapped
-    /// per-photo metadata key. For personal photos, exactly one entry
-    /// (uploader); for shared, one per library member.
-    pub metadata_access: Vec<MetadataAccessEntry>,
+    /// The metadata key, sealed to each reader: the uploader for a personal
+    /// photo, the library's group key for a shared one, or its members one by
+    /// one while it has none.
+    pub metadata_access: Vec<hopnet_crypto::Grant>,
     /// UUIDv7 for the `photo_operations` row.
     pub operation_id: CustomUUID,
     /// Cross-device asset identity: keyed HMAC (blake3 keyed_hash under a
@@ -82,16 +81,6 @@ pub struct PhotoResourceOp {
     /// Substrate blob insert op — BlobInsertOp.access carries the
     /// per-blob key wraps pre-computed client-side (no RNG in handlers).
     pub op: hopnet_storage::store::BlobInsertOp,
-}
-
-/// Per-user metadata key wrap for the `photo_metadata_access` table.
-/// Mirrors `BlobAccess` but is user_id-keyed (the photos projection knows
-/// users, the substrate doesn't); the handlers check that the grant names
-/// that user's key.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct MetadataAccessEntry {
-    pub user_id: i32,
-    pub grant: hopnet_crypto::Grant,
 }
 
 // --- photo_delete ---
@@ -162,7 +151,7 @@ pub struct PhotoEditContentEntry {
     /// client, which can unwrap its own `photo_metadata_access` row); the
     /// ingress daemon holds no private key and always sends fresh wraps.
     /// Appended pre-release — see the freeze convention on `cloud_fingerprint`.
-    pub metadata_access: Vec<MetadataAccessEntry>,
+    pub metadata_access: Vec<hopnet_crypto::Grant>,
     /// Resource types to drop entirely (wire values of `ResourceKind`). A
     /// revert in Apple Photos removes the edited render rather than
     /// replacing it, and no upsert can express an absence. The blob is not
@@ -187,7 +176,7 @@ pub struct PhotoEditMetadataEntry {
     pub operation_id: CustomUUID,
     /// Re-wraps of the metadata key — same contract as
     /// [`PhotoEditContentEntry::metadata_access`]. Appended pre-release.
-    pub metadata_access: Vec<MetadataAccessEntry>,
+    pub metadata_access: Vec<hopnet_crypto::Grant>,
 }
 
 // --- photo_undo ---
@@ -278,18 +267,31 @@ pub struct PhotoCleanupExpiredPayload {
 // --- shared-library membership lifecycle ---
 
 /// One user's grant of a library key (`WrapDomain::PHOTO_LIBRARY`,
-/// wrap id = library id bytes). Rides create (creator) and invite
-/// (invitee) payloads; lands in `shared_library_keys` /
-/// `shared_library_invites`.
+/// wrap id = library id bytes). Rides invite payloads; lands in
+/// `shared_library_invites`, and at accept in `shared_library_keys`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryKeyWrap {
     pub user_id: i32,
     pub grant: hopnet_crypto::Grant,
 }
 
-/// Mint a shared library: row + creator membership + creator's key wrap.
+/// One generation of a library's group key (RFC-028): what its photos are
+/// sealed to. Minted by a member and granted to everyone who belongs to the
+/// library, invitees included, so that accepting needs nobody online.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct LibraryGroupKey {
+    /// 0, then one more than the newest.
+    pub generation: u32,
+    pub public_key: hopnet_crypto::PublicKeyBundle,
+    /// The private key, granted to each member and invitee once.
+    pub member_grants: Vec<hopnet_crypto::Grant>,
+    /// The library's own key (its name, its fingerprints), sealed to this one.
+    pub library_key: hopnet_crypto::Grant,
+}
+
+/// Mint a shared library: row + creator membership + its first group key.
 /// The library key is client-minted; the name is encrypted under it so
-/// every current and future member can render it (via their own wrap).
+/// every current and future member can render it.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CreateSharedLibraryPayload {
     /// Client-minted UUIDv7.
@@ -297,9 +299,19 @@ pub struct CreateSharedLibraryPayload {
     /// ChaCha20-Poly1305(library_key, name_nonce, name).
     pub encrypted_name: Vec<u8>,
     pub name_nonce: [u8; 12],
-    /// Creator's wrap — `user_id` must equal the submitting user.
-    pub creator_key: LibraryKeyWrap,
+    /// Generation 0, granted to the submitting user alone.
+    pub group_key: LibraryGroupKey,
     /// UUIDv7, audit/ordering.
+    pub operation_id: CustomUUID,
+}
+
+/// Mint the next generation of a library's group key: the first one of a
+/// library from before group keys, or the one after a member left. Of two at
+/// once the first wins.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct LibraryRotateKeyPayload {
+    pub library_id: CustomUUID,
+    pub group_key: LibraryGroupKey,
     pub operation_id: CustomUUID,
 }
 
@@ -312,6 +324,10 @@ pub struct LibraryInvitePayload {
     pub library_id: CustomUUID,
     /// The invitee's wrap — `user_id` is the invited user.
     pub invitee: LibraryKeyWrap,
+    /// The group key, in every generation the inviter holds: photos sealed to
+    /// an earlier one move to the newest in the background. Empty if the
+    /// library has none yet.
+    pub group_grants: Vec<hopnet_storage::GroupGrant>,
     pub operation_id: CustomUUID,
 }
 
@@ -328,52 +344,56 @@ pub struct LibraryInviteAcceptPayload {
 /// Withdraw a pending invite. Submitter may be the invitee (refusal) or
 /// any library member (retraction) — the drive decline pattern
 /// generalized to equal-standing membership.
+///
+/// The invitee had the group key already, so they count as leaving: see
+/// [`LibraryRemoveMemberPayload::group_key`].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryInviteDeclinePayload {
     pub library_id: CustomUUID,
     pub invitee_user_id: i32,
+    pub group_key: Option<LibraryGroupKey>,
     pub operation_id: CustomUUID,
 }
 
 /// Remove a member or pending invitee. Self-removal is leave; removing
 /// another is kick (all members have equal standing — RFC-011). Deletes
-/// membership + key wrap + pending invite + the target's view-signal
-/// row; the convergence worker lazily revokes the target's access rows
-/// afterwards (row-deletion revocation; key rotation is a future lane).
+/// membership + key grants + pending invite + the target's view-signal
+/// row; the convergence worker lazily revokes the target's own access rows
+/// afterwards.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryRemoveMemberPayload {
     pub library_id: CustomUUID,
     pub user_id: i32,
+    /// The library's next group key, granted to those who remain. Required
+    /// from whoever removes someone else, refused from someone leaving: they
+    /// must not know it, so a remaining member mints it.
+    pub group_key: Option<LibraryGroupKey>,
     pub operation_id: CustomUUID,
 }
 
-/// One photo's metadata-key wrap for a grant target.
+/// One of a member's own grants, sealed again to the library's group key.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct LibraryMetadataGrant {
-    pub photo_id: CustomUUID,
+pub struct HandedOverGrant {
+    /// The photo, data block or library whose key it is.
+    pub id: CustomUUID,
+    /// [`hopnet_crypto::Grant::digest`] of the member's own grant. It may have
+    /// been replaced by the time this is decided, by one of another key.
+    pub was: [u8; 32],
+    /// The library's grant: this member's making, or the one another member
+    /// made, which this one has opened.
     pub grant: hopnet_crypto::Grant,
 }
 
-/// One data block's blob-key grant for a grant target. The grant names its
-/// recipient's key id; the handler checks it against the target user's own
-/// key from consensus state, so a malicious grantor cannot plant wraps for
-/// arbitrary keys.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct LibraryBlobGrant {
-    pub data_block_id: CustomUUID,
-    pub grant: hopnet_crypto::Grant,
-}
-
-/// Convergence-worker grant batch: access rows for ONE target user
-/// (member or pending invitee) of ONE library. Inserts are OR IGNORE —
-/// first committed wrap wins, so racing workers are harmless. Ends by
-/// signalling the target's view change.
+/// Convergence-worker batch: a member's own grants in ONE library give way to
+/// the library's. Each member hands over only their own, after checking that
+/// the library's opens to the same key, so nobody can cut off another.
+/// Members who gain a photo by it are signalled a view change.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LibraryAccessGrantPayload {
     pub library_id: CustomUUID,
-    pub user_id: i32,
-    pub entries: Vec<LibraryMetadataGrant>,
-    pub blob_wraps: Vec<LibraryBlobGrant>,
+    pub photos: Vec<HandedOverGrant>,
+    pub blobs: Vec<HandedOverGrant>,
+    pub library_keys: Vec<HandedOverGrant>,
     pub operation_id: CustomUUID,
 }
 
@@ -456,21 +476,6 @@ pub(crate) mod tests {
         23, 214, 69, 253, 250, 144, 114, 14, 239, 207, 223, 49, 82,
     ];
 
-    // Should: encode MetadataAccessEntry as signed-varint user_id, then the
-    // length-prefixed canonical grant.
-    #[test]
-    fn metadata_access_entry_golden_bytes() {
-        let entry = MetadataAccessEntry {
-            user_id: 1,
-            grant: test_grant(1, 0xAB, 0xCC),
-        };
-        let encoded = bincode::serde::encode_to_vec(&entry, bincode::config::standard())
-            .expect("golden encode must succeed");
-        let mut expected = vec![0x02u8]; // user_id = 1 (signed varint zigzag)
-        expected.extend(expected_grant(0xAB, 0xCC));
-        assert_eq!(encoded, expected, "MetadataAccessEntry wire format changed");
-    }
-
     /// Golden round-trip: encode a minimal photo_add payload, decode it,
     /// assert equality. Pins field order — a mismatch here means the wire
     /// format changed, which is a hard break for all replicas.
@@ -494,10 +499,7 @@ pub(crate) mod tests {
                         access: vec![],
                     },
                 }],
-                metadata_access: vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x42, 0xFF),
-                }],
+                metadata_access: vec![test_grant(1, 0x42, 0xFF)],
                 operation_id: CustomUUID::retention_cutoff(2),
                 cloud_fingerprint: Some([0x5A; 32]),
             }],
@@ -724,17 +726,15 @@ pub(crate) mod tests {
 
     // Should: encode CreateSharedLibraryPayload as library_id UUID,
     // length-prefixed name ciphertext, raw 12-byte nonce, nested
-    // LibraryKeyWrap, then operation_id UUID — in that order.
+    // group key (generation, public key, member grants, library key), then
+    // operation_id UUID — in that order.
     #[test]
     fn create_shared_library_payload_golden_bytes() {
         let payload = CreateSharedLibraryPayload {
             library_id: "00000000-0000-0000-0000-0000000000c1".parse().unwrap(),
             encrypted_name: vec![0xEE; 4],
             name_nonce: [0xA1; 12],
-            creator_key: LibraryKeyWrap {
-                user_id: 1,
-                grant: test_grant(1, 0xAB, 0xCC),
-            },
+            group_key: group_key(),
             operation_id: "00000000-0000-0000-0000-0000000000c2".parse().unwrap(),
         };
         let encoded = bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap();
@@ -744,7 +744,11 @@ pub(crate) mod tests {
         expected.push(0x04); // encrypted_name len 4
         expected.extend_from_slice(&[0xEE; 4]);
         expected.extend_from_slice(&[0xA1; 12]); // name_nonce — no length prefix
-        expected.push(0x02); // creator_key.user_id = 1
+        expected.push(0x03); // generation
+        expected.extend_from_slice(&[0x22, 0x00, 0x00]); // len 34, suite
+        expected.extend_from_slice(&[1; 32]);
+        expected.push(0x01); // one member grant
+        expected.extend(expected_grant(0x5A, 0xA5));
         expected.extend(expected_grant(0xAB, 0xCC));
         expected.push(0x10); // varint(16) — operation_id
         expected.extend_from_slice(&[0u8; 15]);
@@ -782,6 +786,10 @@ pub(crate) mod tests {
                 user_id: 2,
                 grant: test_grant(2, 0x11, 0x22),
             },
+            group_grants: vec![hopnet_storage::GroupGrant {
+                group_key: test_grant(1, 0, 0).recipient(),
+                grant: test_grant(2, 0x33, 0x44),
+            }],
             operation_id: op.clone(),
         });
         round_trip(&LibraryInviteAcceptPayload {
@@ -791,25 +799,32 @@ pub(crate) mod tests {
         round_trip(&LibraryInviteDeclinePayload {
             library_id: lib.clone(),
             invitee_user_id: 2,
+            group_key: Some(group_key()),
             operation_id: op.clone(),
         });
         round_trip(&LibraryRemoveMemberPayload {
             library_id: lib.clone(),
             user_id: 2,
+            group_key: Some(group_key()),
             operation_id: op.clone(),
         });
+        round_trip(&LibraryRotateKeyPayload {
+            library_id: lib.clone(),
+            group_key: group_key(),
+            operation_id: op.clone(),
+        });
+        let handed_over = || {
+            vec![HandedOverGrant {
+                id: "00000000-0000-0000-0000-0000000000d3".parse().unwrap(),
+                was: [0x33; 32],
+                grant: test_grant(2, 0x33, 0x44),
+            }]
+        };
         round_trip(&LibraryAccessGrantPayload {
             library_id: lib.clone(),
-            user_id: 2,
-            entries: vec![LibraryMetadataGrant {
-                photo_id: "00000000-0000-0000-0000-0000000000d3".parse().unwrap(),
-                grant: test_grant(2, 0x33, 0x44),
-            }],
-            blob_wraps: vec![LibraryBlobGrant {
-                data_block_id: "00000000-0000-0000-0000-0000000000d4".parse().unwrap(),
-                grant: hopnet_crypto::Grant::from_x25519_v1(&[0x22; 32], &[0x55; 32], &[0x66; 48])
-                    .unwrap(),
-            }],
+            photos: handed_over(),
+            blobs: handed_over(),
+            library_keys: handed_over(),
             operation_id: op.clone(),
         });
         round_trip(&LibraryAccessRevokePayload {
@@ -821,11 +836,17 @@ pub(crate) mod tests {
         });
     }
 
-    fn access_entry(user_id: i32) -> MetadataAccessEntry {
-        MetadataAccessEntry {
-            user_id,
-            grant: test_grant(user_id, 0x5C, 0x77),
+    fn group_key() -> LibraryGroupKey {
+        LibraryGroupKey {
+            generation: 3,
+            public_key: hopnet_crypto::PublicKeyBundle::x25519_v1([1; 32]),
+            member_grants: vec![test_grant(1, 0x5A, 0xA5)],
+            library_key: test_grant(1, 0xAB, 0xCC),
         }
+    }
+
+    fn access_entry(user_id: i32) -> hopnet_crypto::Grant {
+        test_grant(user_id, 0x5C, 0x77)
     }
 
     /// Golden round-trip for photo_edit_metadata (batch of one).

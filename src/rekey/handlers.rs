@@ -30,14 +30,10 @@ pub struct GrantRewrapPayload {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RewrappedRow {
     pub row: Vec<u8>,
-    /// [`grant_digest`] of the grant this one was made from. The row may hold
+    /// [`Grant::digest`] of the grant this one was made from. The row may hold
     /// another by the time the transaction is decided, of another key.
     pub was: [u8; 32],
     pub grant: Grant,
-}
-
-pub fn grant_digest(grant: &Grant) -> [u8; 32] {
-    *blake3::hash(&grant.to_bytes()).as_bytes()
 }
 
 /// Whether `user_id` may move grants from `from` to `to`: both are keys of
@@ -105,7 +101,7 @@ impl TransactionHandler for GrantRewrapHandler {
             // Another session of the user's may have moved the row, or its
             // content may have been replaced or deleted. Nothing to do then.
             match holder.get(db_tx, &payload.from, &new.row)? {
-                Some(old) if grant_digest(&old) == new.was => {
+                Some(old) if old.digest() == new.was => {
                     holder.replace(db_tx, &payload.from, &new.row, &new.grant)?
                 }
                 _ => {}

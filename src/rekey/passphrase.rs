@@ -273,7 +273,7 @@ async fn renew_session(
         tracing::warn!("photos of user {user_id} did not restart: {e}");
     }
     #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
-    crate::auth::keep_owner_signed_in(state, user_id, &custody).await;
+    crate::auth::keep_owner_signed_in(state, user_id, custody.user()).await;
     Ok(hours)
 }
 

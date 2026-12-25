@@ -114,7 +114,7 @@ pub async fn device_token_auth_middleware(
     }
     // Live: unexpired, and not from before that change.
     let is_live = |entry: &auth::SessionEntry| {
-        entry.expires_at > chrono::Utc::now() && entry.custody.generation() >= newest
+        entry.expires_at > chrono::Utc::now() && entry.custody.user().generation() >= newest
     };
 
     // Bootstrap session if needed (cheap read-lock check first)

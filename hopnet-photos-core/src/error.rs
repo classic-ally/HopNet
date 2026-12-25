@@ -29,17 +29,11 @@ pub enum PublishValidationError {
     #[error("no recipients for publish")]
     NoRecipients,
 
-    #[error("duplicate recipient {0}")]
-    DuplicateRecipient(i32),
+    #[error("duplicate recipient")]
+    DuplicateRecipient,
 
-    #[error("personal publish must target exactly the uploader {uploaded_by}, got {member_ids:?}")]
-    InvalidPersonalRecipients {
-        uploaded_by: i32,
-        member_ids: Vec<i32>,
-    },
-
-    #[error("uploader {uploaded_by} is not a member of the target library")]
-    UploaderNotMember { uploaded_by: i32 },
+    #[error("a personal publish has one recipient, not {count}")]
+    InvalidPersonalRecipients { count: usize },
 
     #[error("edit changes nothing: no resources, no removals, no metadata")]
     EmptyEdit,

@@ -19,16 +19,25 @@ fn submit(conn: &mut Connection, user_id: i32, payload: &GrantRewrapPayload) -> 
 }
 
 /// Decide a transaction of `user_id`'s with `payload`.
-fn process(
+pub(super) fn process(
     conn: &mut Connection,
     user_id: i32,
     handler: &dyn TransactionHandler,
     payload: &impl serde::Serialize,
 ) -> HandlerResult {
     let payload = bincode::serde::encode_to_vec(payload, bincode::config::standard()).unwrap();
+    process_bytes(conn, user_id, handler, &payload)
+}
+
+pub(super) fn process_bytes(
+    conn: &mut Connection,
+    user_id: i32,
+    handler: &dyn TransactionHandler,
+    payload: &[u8],
+) -> HandlerResult {
     let meta = TxMeta {
         function: handler.name(),
-        payload: &payload,
+        payload,
         submitter_node: 1,
         user_id: Some(user_id),
     };
@@ -46,7 +55,7 @@ fn process(
 }
 
 /// What the worker does, with each batch applied as soon as it is made.
-fn run_worker(conn: &mut Connection, user_id: i32, custody: UserCustody) {
+pub(super) fn run_worker(conn: &mut Connection, user_id: i32, custody: UserCustody) {
     let ring = ring(conn, custody);
     for step in moves(conn, user_id, &ring).unwrap() {
         for holder in rekey::holders() {

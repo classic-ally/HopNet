@@ -79,6 +79,12 @@ impl Grant {
         out
     }
 
+    /// BLAKE3 of the encoding: names the exact grant a replacement was made
+    /// from, so that it does not land on a newer one.
+    pub fn digest(&self) -> [u8; 32] {
+        *blake3::hash(&self.to_bytes()).as_bytes()
+    }
+
     /// Decode the canonical encoding. Only supported KEM suites decode.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         let (suite, rest) = split_suite(bytes, "grant")?;

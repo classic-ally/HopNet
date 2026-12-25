@@ -1,9 +1,9 @@
 use hopnet_photos_core::dispatch::{
-    EncryptedPhotoState, LibraryMember, LibraryMembership, PhotoChange, SyncBatch,
+    EncryptedPhotoState, LibraryMembership, PhotoChange, SyncBatch,
 };
 
-use hopnet_crypto::{Grant, PublicKeyBundle};
-use hopnet_photos::db::photos;
+use hopnet_crypto::Grant;
+use hopnet_photos::db::{libraries, photos};
 
 /// Batch size for sync queries — well below SQLITE_MAX_VARIABLE_NUMBER.
 pub(crate) const SYNC_BATCH_LIMIT: u64 = 500;
@@ -227,12 +227,11 @@ pub fn read_user_libraries(
 
 /// The caller's own library-key wrap for one library (membership only).
 pub fn read_own_library_key(
-    pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    conn: &rusqlite::Connection,
     user_id: i32,
     library_id: &hopnet_common::CustomUUID,
 ) -> Result<Option<Grant>, String> {
     use rusqlite::OptionalExtension;
-    let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
     conn.query_row(
         &format!(
             "SELECT grant FROM shared_library_keys
@@ -244,16 +243,6 @@ pub fn read_own_library_key(
     )
     .optional()
     .map_err(|e| format!("own key: {e:?}"))
-}
-
-/// The key to seal to a mesh user with (for invite wrapping). None = unknown
-/// user.
-pub fn read_user_kem_key(
-    pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
-    user_id: i32,
-) -> Result<Option<PublicKeyBundle>, String> {
-    let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
-    hopnet_projection::user_keys::kem_key(&conn, user_id).map_err(|e| format!("kem key: {e:?}"))
 }
 
 /// Membership pre-check for the ingest route (the handler is the
@@ -541,14 +530,12 @@ pub fn read_photo_library_scopes(
     Ok(rows)
 }
 
-/// Recipients for a publish by `user_id`. `library_id == None` is the
-/// personal library: exactly the acting user. For shared libraries the
-/// recipient set is members UNION pending invitees — publish-time fan-out
-/// covers invitees so the convergence worker only backfills, never races
-/// new adds (the live-link lesson from drive). The caller must belong to
-/// the library (member or invitee); membership lists are real data now.
-/// An unknown library yields an empty set, which the publisher rejects as
-/// NoRecipients.
+/// Who a publish by `user_id` seals to. `library_id == None` is the
+/// personal library: exactly the acting user. A shared library's photos go to
+/// its group key; while it has none that everyone holding it should have,
+/// to members UNION pending invitees one by one, and a member's worker brings
+/// them together later. The caller must belong to the library (member or
+/// invitee). An unknown library is refused with the callers who do not.
 pub fn read_library_membership(
     pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     user_id: i32,
@@ -556,38 +543,31 @@ pub fn read_library_membership(
 ) -> Result<LibraryMembership, String> {
     let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
 
-    let members = match &library_id {
+    let recipients = match &library_id {
         None => {
             let kem_key = hopnet_projection::user_keys::kem_key(&conn, user_id)
                 .map_err(|e| format!("uploader key: {e:?}"))?
                 .ok_or_else(|| format!("unknown user {user_id}"))?;
-            vec![LibraryMember { user_id, kem_key }]
+            vec![kem_key]
         }
         Some(lib) => {
-            let caller_belongs: bool = conn
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM shared_library_members
-                                    WHERE library_id = ?1 AND user_id = ?2)
-                         OR EXISTS (SELECT 1 FROM shared_library_invites
-                                    WHERE library_id = ?1 AND user_id = ?2)",
-                    rusqlite::params![lib, user_id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("caller membership: {e:?}"))?;
-            if !caller_belongs {
+            let targets =
+                libraries::assertion_targets(&conn, lib).map_err(|e| format!("members: {e:?}"))?;
+            if !targets.iter().any(|(target, _)| *target == user_id) {
                 return Err(format!("user {user_id} is not a member of library {lib}"));
             }
-            hopnet_photos::db::libraries::assertion_targets(&conn, lib)
-                .map_err(|e| format!("members: {e:?}"))?
-                .into_iter()
-                .map(|(user_id, kem_key)| LibraryMember { user_id, kem_key })
-                .collect()
+            match libraries::current_group_key(&conn, lib)
+                .map_err(|e| format!("group key: {e:?}"))?
+            {
+                Some(group) => vec![group.public_key],
+                None => targets.into_iter().map(|(_, kem_key)| kem_key).collect(),
+            }
         }
     };
 
     Ok(LibraryMembership {
         uploaded_by: user_id,
-        members,
+        recipients,
     })
 }
 
@@ -655,7 +635,7 @@ mod tests {
             &conn,
             user_id,
             0,
-            &PublicKeyBundle::x25519_v1(*pubkey),
+            &hopnet_crypto::PublicKeyBundle::x25519_v1(*pubkey),
         );
     }
 
@@ -710,10 +690,7 @@ mod tests {
                 resource_type: ResourceKind::Original.as_wire(),
                 op: blob_op,
             }],
-            metadata_access: vec![hopnet_photos::envelopes::MetadataAccessEntry {
-                user_id: 7,
-                grant: test_grant(7, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(7, 0x42, 0xFF)],
             operation_id: hopnet_common::CustomUUID::new(None),
             cloud_fingerprint: None,
         };

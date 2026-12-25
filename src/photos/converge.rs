@@ -1,29 +1,36 @@
-//! Shared-library access convergence (RFC-011 Phase 3): a lane of the re-key
-//! worker ([`crate::rekey`]), which every signed-in user has.
+//! Shared-library access convergence (RFC-011 Phase 3, RFC-028 §Wraps and
+//! Recipients): a lane of the re-key worker ([`crate::rekey`]), which every
+//! signed-in user has.
 //!
-//! Each pass computes, per library the user belongs to, the delta between
-//! the ASSERTED access set (members ∪ pending
-//! invitees) and the access rows that actually exist, then converges:
+//! A library's photos are sealed to its group key, and the group key is
+//! granted to those who belong to it: members ∪ pending invitees. Per library
+//! the user belongs to, each pass
 //!
-//! - missing wraps → unwrap own, rewrap for the target, submit
-//!   `library_access_grant` (OR-IGNORE handler: racing workers from
-//!   other members are harmless; first committed wrap wins);
-//! - stale users (rows but neither member nor invitee) → submit
-//!   `library_access_revoke` (row-deletion revocation).
+//! - mints the next group key if there is none to seal to: the library is from
+//!   before group keys, or someone who knows the last one has left. Of several
+//!   members' workers the first wins;
+//! - hands the user's OWN grants over to the library. Another member may have
+//!   done so for the same photo already; then the library's grant is opened
+//!   and compared first, and the user's own kept if it holds something else;
+//! - revokes what users who no longer belong still hold in their own name
+//!   (`library_access_revoke`).
 //!
-//! Invite pre-staging, post-accept backfill, kick cleanup, and crash
-//! repair are all this same loop; `poke` (from the invite route) just
-//! makes the first pass immediate. A rejected tx means consensus state
-//! moved under the pass — log and let the next tick re-derive, never
-//! retry the same batch.
+//! Grants to an earlier group key are the worker's grants lane's. `poke` just
+//! makes the next pass immediate. A rejected transaction means consensus state
+//! moved under the pass: log and let the next tick re-derive.
 
 use std::sync::Arc;
 
 use hopnet_common::CustomUUID;
+use hopnet_crypto::{Custody, Grant, GroupCustody, GroupKind, KeyRing, PublicKeyBundle};
+use hopnet_photos::db::libraries::{self, Held, OwnGrant};
 use hopnet_photos::envelopes::{
-    LibraryAccessGrantPayload, LibraryAccessRevokePayload, LibraryBlobGrant, LibraryMetadataGrant,
+    HandedOverGrant, LibraryAccessGrantPayload, LibraryAccessRevokePayload, LibraryGroupKey,
+    LibraryRotateKeyPayload,
 };
 use hopnet_photos_core::dispatch::PhotoDispatch;
+use hopnet_storage::groups::{self, GroupRef};
+use rusqlite::Connection;
 
 use super::dispatch_local::Submitter;
 
@@ -35,362 +42,249 @@ const MAX_ROUNDS: usize = 200;
 
 /// Bring the access rows of the user's libraries in line with who belongs to
 /// them.
-pub(crate) async fn converge(
-    user_id: i32,
-    recipient: &dyn hopnet_crypto::Custody,
-    app_state: &crate::AppState,
-) {
-    for round in 0..MAX_ROUNDS {
-        match access_pass(user_id, recipient, app_state).await {
-            Ok(true) => continue, // submitted work: re-derive
-            Ok(false) => break,   // converged
-            Err(e) => {
-                // State moved (kick/leave race) or transient DB trouble:
-                // the next tick re-derives from scratch.
-                tracing::debug!(%user_id, round, "photos converge pass: {e}");
-                break;
-            }
-        }
-    }
-}
-
-/// The per-target grant work one pass derived, ready to rewrap.
-pub(crate) struct GrantWork {
-    library_id: CustomUUID,
-    target: i32,
-    target_key: hopnet_crypto::PublicKeyBundle,
-    /// (photo_id, own metadata-key grant)
-    meta: Vec<(CustomUUID, hopnet_crypto::Grant)>,
-    /// Own blob-access rows for blocks the target lacks.
-    blobs: Vec<hopnet_storage::BlobAccess>,
-}
-
-pub(crate) struct RevokeWork {
-    library_id: CustomUUID,
-    target: i32,
-    photo_ids: Vec<CustomUUID>,
-    data_block_ids: Vec<CustomUUID>,
-}
-
-/// One access round: derive the delta, submit at most one grant tx per
-/// (library, target) plus revokes. Returns whether anything was
-/// submitted (true = run another round).
-async fn access_pass(
-    user_id: i32,
-    recipient: &dyn hopnet_crypto::Custody,
-    app_state: &crate::AppState,
-) -> Result<bool, String> {
-    let pool = app_state.db_pool.clone();
-    let (grants, revokes) = tokio::task::spawn_blocking(move || derive_delta(&pool, user_id))
-        .await
-        .map_err(|e| format!("join: {e}"))?
-        .map_err(|e| format!("delta: {e}"))?;
-
-    if grants.is_empty() && revokes.is_empty() {
-        return Ok(false);
-    }
-
+pub(crate) async fn converge(user_id: i32, ring: &Arc<KeyRing>, app_state: &crate::AppState) {
     let submitter = Submitter::new(Arc::new(app_state.clone()), user_id);
-    let mut submitted = false;
-
-    for work in grants {
-        let mut entries = Vec::with_capacity(work.meta.len());
-        for (photo_id, own) in &work.meta {
-            match hopnet_photos_core::crypto::rewrap_metadata_key(
-                photo_id,
-                own,
-                recipient,
-                &work.target_key,
-            ) {
-                Ok(grant) => {
-                    entries.push(LibraryMetadataGrant {
-                        photo_id: photo_id.clone(),
-                        grant,
-                    });
-                }
-                // Own wrap unreadable (key mismatch/corruption): skip the
-                // photo; another member's worker covers it.
-                Err(e) => tracing::warn!(%user_id, %photo_id, "metadata rewrap failed: {e}"),
-            }
-        }
-        let mut blob_wraps = Vec::with_capacity(work.blobs.len());
-        for access in &work.blobs {
-            match hopnet_photos_core::crypto::rewrap_blob_key(access, recipient, &work.target_key) {
-                Ok(wrapped) => blob_wraps.push(LibraryBlobGrant {
-                    data_block_id: wrapped.blob_id,
-                    grant: wrapped.grant,
-                }),
-                Err(e) => {
-                    tracing::warn!(%user_id, blob = %access.blob_id, "blob rewrap failed: {e}")
-                }
-            }
-        }
-        if entries.is_empty() && blob_wraps.is_empty() {
-            continue;
-        }
-        let payload = LibraryAccessGrantPayload {
-            library_id: work.library_id.clone(),
-            user_id: work.target,
-            entries,
-            blob_wraps,
-            operation_id: CustomUUID::new(None),
-        };
-        let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-            .map_err(|e| format!("encode grant: {e}"))?;
-        match submitter
-            .submit_transaction("library_access_grant", bytes)
+    let mut skip = Skipped::default();
+    for round in 0..MAX_ROUNDS {
+        let derived = {
+            let (pool, ring) = (app_state.db_pool.clone(), ring.clone());
+            let mut skip = std::mem::take(&mut skip);
+            tokio::task::spawn_blocking(move || {
+                let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
+                crate::rekey::refresh_groups(&conn, &ring).map_err(|e| format!("{e:?}"))?;
+                let next = next_transaction(&conn, user_id, &ring, &mut skip)?;
+                Ok::<_, String>((next, skip))
+            })
             .await
-        {
-            Ok(()) => submitted = true,
-            Err(e) => tracing::debug!(
-                %user_id, library = %work.library_id, target = work.target,
-                "grant rejected (state moved?): {e}"
-            ),
+            .map_err(|e| format!("join: {e}"))
+            .and_then(|r| r)
+        };
+        let submitted = match derived {
+            Ok((None, _)) => return, // converged
+            Ok((Some((function, payload)), skipped)) => {
+                skip = skipped;
+                submitter
+                    .submit_transaction(function, payload)
+                    .await
+                    .map_err(|e| format!("{function} refused (state moved?): {e}"))
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = submitted {
+            // State moved (kick/leave race) or transient DB trouble:
+            // the next tick re-derives from scratch.
+            tracing::debug!(%user_id, round, "photos converge pass: {e}");
+            return;
         }
     }
-
-    for work in revokes {
-        let payload = LibraryAccessRevokePayload {
-            library_id: work.library_id.clone(),
-            user_id: work.target,
-            photo_ids: work.photo_ids,
-            data_block_ids: work.data_block_ids,
-            operation_id: CustomUUID::new(None),
-        };
-        let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-            .map_err(|e| format!("encode revoke: {e}"))?;
-        match submitter
-            .submit_transaction("library_access_revoke", bytes)
-            .await
-        {
-            Ok(()) => submitted = true,
-            Err(e) => tracing::debug!(
-                %user_id, library = %work.library_id, target = work.target,
-                "revoke rejected (state moved?): {e}"
-            ),
-        }
-    }
-
-    Ok(submitted)
 }
 
-/// Synchronous delta derivation (rusqlite — runs under spawn_blocking).
-pub(crate) fn derive_delta(
-    pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+/// How many of the user's own grants a pass has found it cannot hand over, by
+/// library and kind. They stay where they are, and are passed over.
+#[derive(Default)]
+pub(crate) struct Skipped(std::collections::HashMap<(CustomUUID, Held), u32>);
+
+fn encode(payload: &impl serde::Serialize) -> Result<Vec<u8>, String> {
+    bincode::serde::encode_to_vec(payload, bincode::config::standard())
+        .map_err(|e| format!("encode: {e}"))
+}
+
+/// The next transaction towards convergence. None = there is nothing to do.
+/// Synchronous (rusqlite): runs under spawn_blocking.
+pub(crate) fn next_transaction(
+    conn: &Connection,
     user_id: i32,
-) -> Result<(Vec<GrantWork>, Vec<RevokeWork>), String> {
-    use hopnet_photos::db::{libraries, photos};
-    let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
-
-    let mut grants = Vec::new();
-    let mut revokes = Vec::new();
-
-    for lib in libraries::libraries_for_member(&conn, user_id).map_err(|e| format!("{e:?}"))? {
-        for (target, target_key) in
-            libraries::assertion_targets(&conn, &lib).map_err(|e| format!("{e:?}"))?
-        {
-            if target == user_id {
-                continue;
-            }
-            let missing_meta = libraries::missing_metadata_grants(&conn, &lib, target, GRANT_BATCH)
-                .map_err(|e| format!("{e:?}"))?;
-            let missing_blobs = libraries::missing_blob_grants(&conn, &lib, target, GRANT_BATCH)
-                .map_err(|e| format!("{e:?}"))?;
-            if missing_meta.is_empty() && missing_blobs.is_empty() {
-                continue;
-            }
-            let meta = libraries::own_metadata_wraps(&conn, user_id, &missing_meta)
-                .map_err(|e| format!("{e:?}"))?;
-            let mut blobs = Vec::with_capacity(missing_blobs.len());
-            for (_photo, block) in &missing_blobs {
-                if let Some(access) = photos::get_blob_access_for_user(&conn, block, user_id)
-                    .map_err(|e| format!("{e:?}"))?
-                {
-                    blobs.push(access);
+    ring: &KeyRing,
+    skip: &mut Skipped,
+) -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    for library_id in
+        libraries::libraries_for_member(conn, user_id).map_err(|e| format!("{e:?}"))?
+    {
+        let current =
+            libraries::current_group_key(conn, &library_id).map_err(|e| format!("{e:?}"))?;
+        let Some(group) = current else {
+            match mint_group_key(conn, user_id, ring, &library_id, None) {
+                Ok(group_key) => {
+                    let payload = LibraryRotateKeyPayload {
+                        library_id,
+                        group_key,
+                        operation_id: CustomUUID::new(None),
+                    };
+                    return Ok(Some(("library_rotate_key", encode(&payload)?)));
                 }
-                // else: no own wrap for this block — another member covers.
+                // Without the library's key this member cannot; another may.
+                Err(e) => {
+                    tracing::warn!(%user_id, library = %library_id, "no group key minted: {e}");
+                    continue;
+                }
             }
-            if meta.is_empty() && blobs.is_empty() {
-                continue;
-            }
-            grants.push(GrantWork {
-                library_id: lib.clone(),
-                target,
-                target_key,
-                meta,
-                blobs,
-            });
+        };
+        if ring.group(&group.public_key.key_id()).is_some()
+            && let Some(payload) =
+                handover(conn, user_id, ring, &library_id, &group.public_key, skip)?
+        {
+            return Ok(Some(("library_access_grant", encode(&payload)?)));
         }
+        if let Some(payload) = revocation(conn, &library_id)? {
+            return Ok(Some(("library_access_revoke", encode(&payload)?)));
+        }
+    }
+    Ok(None)
+}
 
-        for target in libraries::stale_access_users(&conn, &lib).map_err(|e| format!("{e:?}"))? {
-            let (photo_ids, data_block_ids) =
-                libraries::stale_access_rows(&conn, &lib, target, GRANT_BATCH)
-                    .map_err(|e| format!("{e:?}"))?;
-            if photo_ids.is_empty() && data_block_ids.is_empty() {
-                continue;
+/// Mint the library's next group key, granted to everyone who belongs to it
+/// but `leaving`.
+pub(crate) fn mint_group_key(
+    conn: &Connection,
+    user_id: i32,
+    ring: &KeyRing,
+    library_id: &CustomUUID,
+    leaving: Option<i32>,
+) -> Result<LibraryGroupKey, String> {
+    let own = super::query::read_own_library_key(conn, user_id, library_id)?
+        .ok_or("the user holds no key of this library")?;
+    let library_key = hopnet_photos_core::crypto::unwrap_library_key(library_id, &own, ring)
+        .map_err(|e| format!("library key: {e}"))?;
+    let newest = groups::newest_key(conn, &GroupRef::photo_library(library_id))
+        .map_err(|e| format!("group key: {e:?}"))?;
+    let targets = libraries::assertion_targets(conn, library_id).map_err(|e| format!("{e:?}"))?;
+    let members: Vec<PublicKeyBundle> = targets
+        .into_iter()
+        .filter(|(target, _)| Some(*target) != leaving)
+        .map(|(_, kem_key)| kem_key)
+        .collect();
+    new_group_key(
+        library_id,
+        &library_key,
+        newest.map_or(0, |key| key.generation + 1),
+        &members,
+    )
+    .map_err(|e| format!("mint: {e}"))
+}
+
+/// A new group key for `members`, with the library's own key sealed to it.
+pub(crate) fn new_group_key(
+    library_id: &CustomUUID,
+    library_key: &hopnet_crypto::SymKey,
+    generation: u32,
+    members: &[PublicKeyBundle],
+) -> Result<LibraryGroupKey, hopnet_photos_core::PhotosCoreError> {
+    let group = GroupCustody::generate(GroupKind::PhotoLibrary);
+    let public_key = group.public_key();
+    let member_grants = members
+        .iter()
+        .map(|member| group.grant_to(member))
+        .collect::<Result<_, _>>()?;
+    let library_key =
+        hopnet_photos_core::crypto::wrap_library_key(library_id, &public_key, library_key)?;
+    Ok(LibraryGroupKey {
+        generation,
+        public_key,
+        member_grants,
+        library_key,
+    })
+}
+
+/// The next batch of the user's own grants to give up for the library's.
+fn handover(
+    conn: &Connection,
+    user_id: i32,
+    ring: &KeyRing,
+    library_id: &CustomUUID,
+    group_key: &PublicKeyBundle,
+    skip: &mut Skipped,
+) -> Result<Option<LibraryAccessGrantPayload>, String> {
+    let mut batch = |held: Held| -> Result<Vec<HandedOverGrant>, String> {
+        let skipped = skip.0.entry((library_id.clone(), held)).or_default();
+        loop {
+            let own = libraries::own_grants(
+                conn,
+                held,
+                library_id,
+                user_id,
+                &group_key.key_id(),
+                GRANT_BATCH,
+                *skipped,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if own.is_empty() {
+                return Ok(Vec::new());
             }
-            revokes.push(RevokeWork {
-                library_id: lib.clone(),
-                target,
+            let looked_at = own.len();
+            let mut entries = Vec::with_capacity(looked_at);
+            for own in own {
+                match library_grant(ring, held, &own, group_key) {
+                    Ok(grant) => entries.push(HandedOverGrant {
+                        id: own.id,
+                        was: own.grant.digest(),
+                        grant,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(%user_id, id = %own.id, ?held, "own grant kept: {e}")
+                    }
+                }
+            }
+            *skipped += (looked_at - entries.len()) as u32;
+            if !entries.is_empty() {
+                return Ok(entries);
+            }
+        }
+    };
+    let library_keys = batch(Held::LibraryKey)?;
+    let photos = batch(Held::PhotoMetadata)?;
+    let blobs = batch(Held::Blob)?;
+    if library_keys.is_empty() && photos.is_empty() && blobs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(LibraryAccessGrantPayload {
+        library_id: library_id.clone(),
+        photos,
+        blobs,
+        library_keys,
+        operation_id: CustomUUID::new(None),
+    }))
+}
+
+/// What replaces the user's own grant: the library's, if it opens to the same
+/// key, or else a new one if the library has none.
+fn library_grant(
+    ring: &KeyRing,
+    held: Held,
+    own: &OwnGrant,
+    group_key: &PublicKeyBundle,
+) -> Result<Grant, String> {
+    let (domain, id) = (held.domain(), own.id.as_bytes());
+    let Some(shared) = &own.shared else {
+        return ring
+            .rewrap(&own.grant, &domain, id, group_key)
+            .map_err(|e| format!("it does not open: {e}"));
+    };
+    let open = |grant| ring.open(grant, &domain, id);
+    match (open(&own.grant), open(shared)) {
+        (Ok(own), Ok(theirs)) if own == theirs => Ok(shared.clone()),
+        (Err(e), _) => Err(format!("it does not open: {e}")),
+        _ => Err("the library's does not open to the same key".into()),
+    }
+}
+
+/// The next batch of grants held by someone who no longer belongs.
+fn revocation(
+    conn: &Connection,
+    library_id: &CustomUUID,
+) -> Result<Option<LibraryAccessRevokePayload>, String> {
+    for target in libraries::stale_access_users(conn, library_id).map_err(|e| format!("{e:?}"))? {
+        let (photo_ids, data_block_ids) =
+            libraries::stale_access_rows(conn, library_id, target, GRANT_BATCH)
+                .map_err(|e| format!("{e:?}"))?;
+        if !photo_ids.is_empty() || !data_block_ids.is_empty() {
+            return Ok(Some(LibraryAccessRevokePayload {
+                library_id: library_id.clone(),
+                user_id: target,
                 photo_ids,
                 data_block_ids,
-            });
+                operation_id: CustomUUID::new(None),
+            }));
         }
     }
-
-    Ok((grants, revokes))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hopnet_projection::user_keys::test_support;
-
-    fn pool() -> r2d2::Pool<r2d2_sqlite::SqliteConnectionManager> {
-        let dir = std::env::temp_dir().join(format!("hopnet-converge-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("delta-{:x}.sqlite", rand_suffix()));
-        let manager = r2d2_sqlite::SqliteConnectionManager::file(&path);
-        let pool = r2d2::Pool::builder().max_size(2).build(manager).unwrap();
-        let conn = pool.get().unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE users (user_id INTEGER PRIMARY KEY, x25519_pubkey BLOB);
-             CREATE TABLE consensus_meta (key TEXT PRIMARY KEY, value BLOB);",
-        )
-        .unwrap();
-        test_support::create_table(&conn);
-        hopnet_storage::store::CHAIN.install(&conn).unwrap();
-        hopnet_photos::db::CHAIN.install(&conn).unwrap();
-        for uid in 1..=3 {
-            conn.execute(
-                "INSERT INTO users (user_id, x25519_pubkey) VALUES (?1, ?2)",
-                rusqlite::params![uid, vec![uid as u8; 32]],
-            )
-            .unwrap();
-            test_support::add_kem_key(&conn, uid, 0, &test_support::test_kem_key(uid));
-        }
-        pool
-    }
-
-    fn rand_suffix() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
-        nanos ^ (COUNTER.fetch_add(1, Ordering::Relaxed) << 48)
-    }
-
-    // Impact: derive_delta IS the convergence brain — over-derivation
-    // grants strangers, under-derivation starves invitees forever.
-    // Should: emit one grant per (library, uncovered target) pairing the
-    // caller's own wraps with the target, skip the caller themself, and
-    // emit a revoke for a wrap-holding user who is neither member nor
-    // invitee.
-    // Should not: derive grants for tombstoned photos, or grants the
-    // caller holds no own wrap to rewrap from.
-    #[test]
-    fn derive_delta_grants_and_revokes() {
-        let pool = pool();
-        let conn = pool.get().unwrap();
-        let lib: hopnet_common::CustomUUID =
-            "00000000-0000-0000-0000-0000000000a1".parse().unwrap();
-        conn.execute(
-            "INSERT INTO shared_libraries (id, encrypted_name, name_nonce) VALUES (?1, x'00', x'00')",
-            rusqlite::params![lib],
-        )
-        .unwrap();
-        // User 1 = member (the deriving worker); user 2 = pending invitee.
-        conn.execute(
-            "INSERT INTO shared_library_members (library_id, user_id) VALUES (?1, 1)",
-            rusqlite::params![lib],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO shared_library_invites
-               (library_id, user_id, invited_by, operation_id, grant)
-             VALUES (?1, 2, 1, 'op', x'00')",
-            rusqlite::params![lib],
-        )
-        .unwrap();
-        // Photos: one live with the caller's wrap, one live WITHOUT a
-        // caller wrap, one tombstoned.
-        let live: hopnet_common::CustomUUID =
-            "00000000-0000-0000-0000-0000000000b1".parse().unwrap();
-        let unwrapped: hopnet_common::CustomUUID =
-            "00000000-0000-0000-0000-0000000000b2".parse().unwrap();
-        let dead: hopnet_common::CustomUUID =
-            "00000000-0000-0000-0000-0000000000b3".parse().unwrap();
-        for (id, deleted) in [(&live, false), (&unwrapped, false), (&dead, true)] {
-            conn.execute(
-                "INSERT INTO photos (id, library_id, uploaded_by, encrypted_metadata, metadata_nonce, deleted_at)
-                 VALUES (?1, ?2, 1, x'00', x'00', ?3)",
-                rusqlite::params![id, lib, deleted.then_some("2026-01-01T00:00:00Z")],
-            )
-            .unwrap();
-        }
-        // Real grants: own_metadata_wraps decodes them.
-        for uid in [1, 3] {
-            // uid 3 = stale wrap holder (neither member nor invitee).
-            conn.execute(
-                "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
-                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![
-                    live,
-                    test_support::test_kem_key(uid).key_id(),
-                    hopnet_crypto::Grant::from_x25519_v1(&[uid as u8; 32], &[0xEE; 32], &[0; 48])
-                        .unwrap()
-                ],
-            )
-            .unwrap();
-        }
-        drop(conn);
-
-        let (grants, revokes) = derive_delta(&pool, 1).unwrap();
-
-        // Grants: user 2 (invitee) and user 3?? — no: 3 is not asserted, so
-        // only user 2. The caller (1) never targets themself.
-        assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].target, 2);
-        assert_eq!(
-            grants[0].target_key,
-            hopnet_crypto::PublicKeyBundle::x25519_v1([2; 32])
-        );
-        let granted: Vec<_> = grants[0].meta.iter().map(|(p, _)| p.clone()).collect();
-        assert_eq!(
-            granted,
-            vec![live.clone()],
-            "only the live, caller-wrapped photo is grantable"
-        );
-
-        assert_eq!(revokes.len(), 1);
-        assert_eq!(revokes[0].target, 3);
-        assert_eq!(revokes[0].photo_ids, vec![live]);
-    }
-
-    // Should: derive nothing for a fully converged library (grants and
-    // revokes both empty), so the pass loop terminates.
-    #[test]
-    fn derive_delta_converged_is_empty() {
-        let pool = pool();
-        let conn = pool.get().unwrap();
-        let lib: hopnet_common::CustomUUID =
-            "00000000-0000-0000-0000-0000000000a2".parse().unwrap();
-        conn.execute(
-            "INSERT INTO shared_libraries (id, encrypted_name, name_nonce) VALUES (?1, x'00', x'00')",
-            rusqlite::params![lib],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO shared_library_members (library_id, user_id) VALUES (?1, 1)",
-            rusqlite::params![lib],
-        )
-        .unwrap();
-        drop(conn);
-        let (grants, revokes) = derive_delta(&pool, 1).unwrap();
-        assert!(grants.is_empty() && revokes.is_empty());
-    }
+    Ok(None)
 }

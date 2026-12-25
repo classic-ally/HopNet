@@ -45,6 +45,14 @@ impl GroupRef {
             id: String::new(),
         }
     }
+
+    /// The members of one shared photo library.
+    pub fn photo_library(library_id: &hopnet_common::CustomUUID) -> Self {
+        GroupRef {
+            kind: GroupKind::PhotoLibrary,
+            id: library_id.to_string(),
+        }
+    }
 }
 
 /// One generation of a group's key.
@@ -183,6 +191,55 @@ pub fn remove_grant(
     .map_err(db_err("remove group grant"))
 }
 
+/// Retire every generation of a group's key: someone who holds them has left.
+/// What is sealed to them stays readable, but nothing should be sealed to
+/// them any more, and the group needs a new generation.
+pub fn retire_keys(conn: &Connection, group: &GroupRef, height: u64) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE group_keys SET retired_height = ?3
+         WHERE kind = ?1 AND group_id = ?2 AND retired_height IS NULL",
+        params![kind_name(group.kind), group.id, height_to_db(height)],
+    )
+    .map(|_| ())
+    .map_err(db_err("retire group keys"))
+}
+
+/// Take back every generation of a group's key from the holder of
+/// `recipients`.
+pub fn remove_member(
+    conn: &Connection,
+    group: &GroupRef,
+    recipients: &[KeyId],
+) -> Result<(), StorageError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "DELETE FROM group_key_access WHERE recipient_key_id = ?3 AND group_key_id IN
+               (SELECT key_id FROM group_keys WHERE kind = ?1 AND group_id = ?2)",
+        )
+        .map_err(db_err("remove group member"))?;
+    for recipient in recipients {
+        stmt.execute(params![kind_name(group.kind), group.id, recipient])
+            .map_err(db_err("remove group member"))?;
+    }
+    Ok(())
+}
+
+/// The ids of the group keys granted to any of `recipients`.
+pub fn granted_ids(conn: &Connection, recipients: &[KeyId]) -> Result<Vec<KeyId>, StorageError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT group_key_id FROM group_key_access WHERE recipient_key_id = ?1")
+        .map_err(db_err("granted group ids"))?;
+    let mut ids = Vec::new();
+    for recipient in recipients {
+        let rows = stmt
+            .query_map([recipient], |r| r.get(0))
+            .and_then(Iterator::collect::<Result<Vec<KeyId>, _>>)
+            .map_err(db_err("granted group ids"))?;
+        ids.extend(rows);
+    }
+    Ok(ids)
+}
+
 /// Every group key granted to one of `member`'s keys, opened. A grant that
 /// does not open is left out: it is another grant's loss, not this one's.
 pub fn open_granted(
@@ -205,7 +262,7 @@ pub fn open_granted(
         for (kind, public_key, grant) in rows {
             match GroupCustody::open(kind, member, &grant, &public_key) {
                 Ok(group) => groups.push(group),
-                Err(e) => tracing::warn!(
+                Err(e) => tracing::debug!(
                     "group key {:?} granted to {recipient:?} does not open: {e}",
                     public_key.key_id()
                 ),

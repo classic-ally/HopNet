@@ -10,9 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use chrono::Utc;
 use hopnet_common::Blake3Hash;
-use hopnet_photos_core::dispatch::{
-    LibraryMember, LibraryMembership, UploadedDataBlock, UploadedFragment,
-};
+use hopnet_photos_core::dispatch::{LibraryMembership, UploadedDataBlock, UploadedFragment};
 use ingress_core::descriptor::MediaType;
 use ingress_core::publish::{
     PublishError, PublishItem, PublishOutcome, PublishResource, Publisher, TombstoneOp,
@@ -331,10 +329,7 @@ async fn start_stub() -> (Arc<Stub>, String) {
         let kem_key = hopnet_crypto::PublicKeyBundle::x25519_v1([0x42; 32]);
         axum::Json(LibraryMembership {
             uploaded_by: 7,
-            members: vec![LibraryMember {
-                user_id: 7,
-                kem_key,
-            }],
+            recipients: vec![kem_key],
         })
     }
 

@@ -5,7 +5,7 @@
 //! nothing was dropped at link time. DB mutations run in BOTH validate and
 //! execute passes; side effects (notifier, work) fire only under execute.
 
-use crate::db::libraries;
+use crate::db::libraries::{self, Held};
 use crate::db::photos::{
     delete_favorite, delete_ingress_responsibility_for_library, device_belongs_to_user,
     edit_photo_content, edit_photo_metadata, hard_delete_expired_photo, insert_favorite,
@@ -15,9 +15,10 @@ use crate::db::photos::{
 use crate::envelopes::{
     CreateSharedLibraryPayload, LibraryAccessGrantPayload, LibraryAccessRevokePayload,
     LibraryInviteAcceptPayload, LibraryInviteDeclinePayload, LibraryInvitePayload,
-    LibraryRemoveMemberPayload, PhotoAddPayload, PhotoCleanupExpiredPayload, PhotoDeletePayload,
-    PhotoEditContentPayload, PhotoEditMetadataPayload, PhotoFavoritePayload,
-    PhotoIngressClaimPayload, PhotoRestorePayload, PhotoUndoPayload, PhotoUnfavoritePayload,
+    LibraryRemoveMemberPayload, LibraryRotateKeyPayload, PhotoAddPayload,
+    PhotoCleanupExpiredPayload, PhotoDeletePayload, PhotoEditContentPayload,
+    PhotoEditMetadataPayload, PhotoFavoritePayload, PhotoIngressClaimPayload, PhotoRestorePayload,
+    PhotoUndoPayload, PhotoUnfavoritePayload,
 };
 use hopnet_common::CustomUUID;
 use hopnet_projection::{
@@ -97,17 +98,44 @@ fn check_recipient(
     Ok(())
 }
 
-/// Check every grant one add or edit entry carries: metadata grants against
-/// the user each names and, when the entry names its readers that way, blob
-/// grants against those readers. (Storage refuses a grant for a blob other
-/// than the one it rides with.)
+/// Refuse a photo's grant that nobody known could open: it must be sealed to a
+/// user's live key (the uploader's, for a personal photo), or to the group key
+/// of the photo's own library. Any generation of that will do: a publish may
+/// cross a rotation, and members hold the earlier ones.
+fn check_reader(
+    db_tx: &rusqlite::Transaction,
+    library_id: Option<&CustomUUID>,
+    uploaded_by: i32,
+    recipient: &hopnet_crypto::KeyId,
+) -> Result<(), DatabaseError> {
+    if let Some(library_id) = library_id
+        && libraries::is_group_key(db_tx, library_id, recipient)?
+    {
+        return Ok(());
+    }
+    if let Some((user_id, _)) = user_keys::kem_key_owner(db_tx, recipient)?
+        && (library_id.is_some() || user_id == uploaded_by)
+        && user_keys::holds_kem_key(db_tx, user_id, recipient)?
+    {
+        return Ok(());
+    }
+    tracing::warn!("grant to {recipient:?}, which no reader of the photo holds");
+    Err(DatabaseError::InvalidPayload)
+}
+
+/// Check every grant one add or edit entry carries: metadata grants by
+/// recipient and, when the entry names its readers that way, blob grants
+/// against those readers. (Storage refuses a grant for a blob other than the
+/// one it rides with.)
 fn check_entry_grants(
     db_tx: &rusqlite::Transaction,
-    metadata: &[crate::envelopes::MetadataAccessEntry],
+    library_id: Option<&CustomUUID>,
+    uploaded_by: i32,
+    metadata: &[hopnet_crypto::Grant],
     resources: &[crate::envelopes::PhotoResourceOp],
 ) -> Result<(), DatabaseError> {
-    for access in metadata {
-        check_recipient(db_tx, access.user_id, &access.grant)?;
+    for grant in metadata {
+        check_reader(db_tx, library_id, uploaded_by, &grant.recipient())?;
     }
     if metadata.is_empty() {
         return Ok(());
@@ -116,7 +144,7 @@ fn check_entry_grants(
         for access in &op.access {
             let named = metadata
                 .iter()
-                .any(|m| m.grant.recipient() == access.recipient());
+                .any(|grant| grant.recipient() == access.recipient());
             if !named {
                 tracing::warn!(
                     "blob {}: grant to a reader the entry does not name",
@@ -142,7 +170,7 @@ fn reject_stranding_rekey(
     photo_id: &CustomUUID,
     library_id: Option<&CustomUUID>,
     uploaded_by: i32,
-    access: &[crate::envelopes::MetadataAccessEntry],
+    access: &[hopnet_crypto::Grant],
 ) -> Result<(), DatabaseError> {
     // An empty set is the "re-encrypted under the EXISTING key" case, which
     // strands nobody. The node cannot verify that claim — it never sees the
@@ -185,6 +213,7 @@ pub const TX_FUNCTIONS: &[&str] = &[
     "library_invite_accept",
     "library_invite_decline",
     "library_remove_member",
+    "library_rotate_key",
     "library_access_grant",
     "library_access_revoke",
 ];
@@ -206,6 +235,7 @@ pub const USER_TX_FUNCTIONS: &[&str] = &[
     "library_invite_accept",
     "library_invite_decline",
     "library_remove_member",
+    "library_rotate_key",
     "library_access_grant",
     "library_access_revoke",
 ];
@@ -232,8 +262,8 @@ pub const DEVICE_TX_FUNCTIONS: &[&str] = &[
 ];
 
 const _DEVICE_TX_COUNT: () = assert!(
-    DEVICE_TX_FUNCTIONS.len() + 8 == USER_TX_FUNCTIONS.len(),
-    "DEVICE_TX_FUNCTIONS out of sync with USER_TX_FUNCTIONS — decide whether the new user tx is device-submittable. JWT-only today: photo_ingress_claim + the 7 shared-library membership txs (a daemon must never mint, invite into, or grant access on a library)"
+    DEVICE_TX_FUNCTIONS.len() + 9 == USER_TX_FUNCTIONS.len(),
+    "DEVICE_TX_FUNCTIONS out of sync with USER_TX_FUNCTIONS — decide whether the new user tx is device-submittable. JWT-only today: photo_ingress_claim + the 8 shared-library membership and key txs (a daemon must never mint, invite into, or grant access on a library)"
 );
 
 // --- photo_add ---
@@ -281,7 +311,13 @@ impl TransactionHandler for PhotoAddHandler {
                 tracing::warn!("photo_add: user {user_id} is not a member of library {lib}",);
                 return Err(DatabaseError::AuthorizationError);
             }
-            check_entry_grants(db_tx, &entry.metadata_access, &entry.resources)?;
+            check_entry_grants(
+                db_tx,
+                entry.library_id.as_ref(),
+                user_id,
+                &entry.metadata_access,
+                &entry.resources,
+            )?;
             insert_photo_entry(db_tx, entry, &ctx.into())?;
         }
 
@@ -556,7 +592,13 @@ impl TransactionHandler for PhotoEditContentHandler {
                     &entry.metadata_access,
                 )?;
             }
-            check_entry_grants(db_tx, &entry.metadata_access, &entry.resources)?;
+            check_entry_grants(
+                db_tx,
+                library_id.as_ref(),
+                uploaded_by,
+                &entry.metadata_access,
+                &entry.resources,
+            )?;
             edit_photo_content(db_tx, entry, &ctx.into(), user_id)?;
         }
         Ok(())
@@ -607,7 +649,13 @@ impl TransactionHandler for PhotoEditMetadataHandler {
                 uploaded_by,
                 &entry.metadata_access,
             )?;
-            check_entry_grants(db_tx, &entry.metadata_access, &[])?;
+            check_entry_grants(
+                db_tx,
+                library_id.as_ref(),
+                uploaded_by,
+                &entry.metadata_access,
+                &[],
+            )?;
             edit_photo_metadata(db_tx, entry, user_id)?;
         }
         Ok(())
@@ -859,7 +907,7 @@ impl TransactionHandler for CreateSharedLibraryHandler {
         &self,
         tx: &TxMeta<'_>,
         _execute: bool,
-        _ctx: &HandlerCtx<'_>,
+        ctx: &HandlerCtx<'_>,
         db_tx: &rusqlite::Transaction<'_>,
     ) -> HandlerResult {
         let (payload, _) = bincode::serde::decode_from_slice::<CreateSharedLibraryPayload, _>(
@@ -869,18 +917,6 @@ impl TransactionHandler for CreateSharedLibraryHandler {
         .map_err(|_| DatabaseError::InvalidPayload)?;
         let user_id = tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
 
-        // The creator can only wrap the library key for themself here;
-        // everyone else arrives via invite.
-        if payload.creator_key.user_id != user_id {
-            tracing::warn!(
-                "create_shared_library: creator wrap targets user {} but submitter is {}",
-                payload.creator_key.user_id,
-                user_id,
-            );
-            return Err(DatabaseError::AuthorizationError);
-        }
-        check_recipient(db_tx, user_id, &payload.creator_key.grant)?;
-
         libraries::insert_library(
             db_tx,
             &payload.library_id,
@@ -888,12 +924,60 @@ impl TransactionHandler for CreateSharedLibraryHandler {
             &payload.name_nonce,
         )?;
         libraries::insert_member(db_tx, &payload.library_id, user_id)?;
-        libraries::insert_library_key(db_tx, &payload.library_id, &payload.creator_key.grant)?;
-        Ok(())
+        // Everyone else arrives by invite: the key is granted to exactly those
+        // who belong to the library, and that is the creator.
+        libraries::install_group_key(db_tx, &payload.library_id, &payload.group_key, ctx.height)
     }
 }
 
 inventory::submit! { &CreateSharedLibraryHandler as &dyn TransactionHandler }
+
+/// Check the group key grants of an invite: all to the invitee, all of this
+/// library's generations, and the newest among them. `ConflictError` if the
+/// library's key has moved on since the inviter looked.
+fn check_group_grants(
+    db_tx: &rusqlite::Transaction,
+    library_id: &CustomUUID,
+    invitee: i32,
+    grants: &[hopnet_storage::GroupGrant],
+) -> Result<(), DatabaseError> {
+    for grant in grants {
+        check_recipient(db_tx, invitee, &grant.grant)?;
+        if !libraries::is_group_key(db_tx, library_id, &grant.group_key)? {
+            return Err(DatabaseError::InvalidPayload);
+        }
+    }
+    let group = hopnet_storage::groups::GroupRef::photo_library(library_id);
+    let newest = hopnet_storage::groups::newest_key(db_tx, &group)
+        .map_err(|e| DatabaseError::of_storage(e, DatabaseError::RecallError))?;
+    if let Some(newest) = newest
+        && !grants
+            .iter()
+            .any(|grant| grant.group_key == newest.public_key.key_id())
+    {
+        return Err(DatabaseError::ConflictError);
+    }
+    Ok(())
+}
+
+/// Someone who held the library's group key, member or invitee, is gone. Whoever
+/// removed them brings the next key; someone who left by themself cannot, so
+/// the one they know is retired and a remaining member mints the next.
+fn change_group_key(
+    db_tx: &rusqlite::Transaction,
+    library_id: &CustomUUID,
+    gone: i32,
+    by: i32,
+    next: Option<&crate::envelopes::LibraryGroupKey>,
+    height: u64,
+) -> Result<(), DatabaseError> {
+    libraries::take_back_keys(db_tx, library_id, gone)?;
+    match next {
+        Some(next) if gone != by => libraries::install_group_key(db_tx, library_id, next, height),
+        None if gone == by => libraries::retire_group_key(db_tx, library_id, height),
+        _ => Err(DatabaseError::InvalidPayload),
+    }
+}
 
 // --- library_invite ---
 
@@ -927,6 +1011,7 @@ impl TransactionHandler for LibraryInviteHandler {
         }
         // Invitee must be a known mesh user, and the grant sealed to them.
         check_recipient(db_tx, invitee, &payload.invitee.grant)?;
+        check_group_grants(db_tx, &payload.library_id, invitee, &payload.group_grants)?;
 
         libraries::insert_invite(
             db_tx,
@@ -935,7 +1020,12 @@ impl TransactionHandler for LibraryInviteHandler {
             user_id,
             &payload.operation_id,
             &payload.invitee.grant,
-        )
+        )?;
+        for grant in &payload.group_grants {
+            hopnet_storage::groups::insert_grant(db_tx, grant)
+                .map_err(|e| DatabaseError::of_storage(e, DatabaseError::InsertError))?;
+        }
+        Ok(())
     }
 }
 
@@ -994,7 +1084,7 @@ impl TransactionHandler for LibraryInviteDeclineHandler {
         &self,
         tx: &TxMeta<'_>,
         _execute: bool,
-        _ctx: &HandlerCtx<'_>,
+        ctx: &HandlerCtx<'_>,
         db_tx: &rusqlite::Transaction<'_>,
     ) -> HandlerResult {
         let (payload, _) = bincode::serde::decode_from_slice::<LibraryInviteDeclinePayload, _>(
@@ -1013,7 +1103,14 @@ impl TransactionHandler for LibraryInviteDeclineHandler {
         if !libraries::delete_invite(db_tx, &payload.library_id, payload.invitee_user_id)? {
             return Err(DatabaseError::NotFound);
         }
-        Ok(())
+        change_group_key(
+            db_tx,
+            &payload.library_id,
+            payload.invitee_user_id,
+            user_id,
+            payload.group_key.as_ref(),
+            ctx.height,
+        )
     }
 }
 
@@ -1032,7 +1129,7 @@ impl TransactionHandler for LibraryRemoveMemberHandler {
         &self,
         tx: &TxMeta<'_>,
         _execute: bool,
-        _ctx: &HandlerCtx<'_>,
+        ctx: &HandlerCtx<'_>,
         db_tx: &rusqlite::Transaction<'_>,
     ) -> HandlerResult {
         let (payload, _) = bincode::serde::decode_from_slice::<LibraryRemoveMemberPayload, _>(
@@ -1053,11 +1150,18 @@ impl TransactionHandler for LibraryRemoveMemberHandler {
         if !was_member && !was_invitee {
             return Err(DatabaseError::NotFound);
         }
-        libraries::delete_library_key(db_tx, &payload.library_id, payload.user_id)?;
+        change_group_key(
+            db_tx,
+            &payload.library_id,
+            payload.user_id,
+            user_id,
+            payload.group_key.as_ref(),
+            ctx.height,
+        )?;
         // The target's client detects membership loss by diff and purges;
         // a dangling view signal would just point at a library they can no
         // longer read. The convergence worker revokes their access rows
-        // lazily (row-deletion revocation; key rotation is a future lane).
+        // lazily.
         libraries::delete_view_change(db_tx, payload.user_id, &payload.library_id)?;
         // Membership loss dissolves the target's ingress claim on this
         // scope: their daemon must not keep passing the thin-client tx
@@ -1067,6 +1171,37 @@ impl TransactionHandler for LibraryRemoveMemberHandler {
 }
 
 inventory::submit! { &LibraryRemoveMemberHandler as &dyn TransactionHandler }
+
+// --- library_rotate_key ---
+
+pub struct LibraryRotateKeyHandler;
+
+impl TransactionHandler for LibraryRotateKeyHandler {
+    fn name(&self) -> &'static str {
+        "library_rotate_key"
+    }
+
+    fn process(
+        &self,
+        tx: &TxMeta<'_>,
+        _execute: bool,
+        ctx: &HandlerCtx<'_>,
+        db_tx: &rusqlite::Transaction<'_>,
+    ) -> HandlerResult {
+        let (payload, _) = bincode::serde::decode_from_slice::<LibraryRotateKeyPayload, _>(
+            tx.payload,
+            bincode::config::standard(),
+        )
+        .map_err(|_| DatabaseError::InvalidPayload)?;
+        let user_id = tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
+        if !libraries::is_member(db_tx, &payload.library_id, user_id)? {
+            return Err(DatabaseError::AuthorizationError);
+        }
+        libraries::install_group_key(db_tx, &payload.library_id, &payload.group_key, ctx.height)
+    }
+}
+
+inventory::submit! { &LibraryRotateKeyHandler as &dyn TransactionHandler }
 
 // --- library_access_grant ---
 
@@ -1090,50 +1225,62 @@ impl TransactionHandler for LibraryAccessGrantHandler {
         )
         .map_err(|_| DatabaseError::InvalidPayload)?;
         let user_id = tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
+        let library_id = &payload.library_id;
 
-        if payload.entries.is_empty() && payload.blob_wraps.is_empty() {
-            return Err(DatabaseError::InvalidPayload);
-        }
-        if !libraries::is_member(db_tx, &payload.library_id, user_id)? {
-            return Err(DatabaseError::AuthorizationError);
-        }
-        // Target must be asserted: member or pending invitee. A grant to
-        // anyone else would be an access leak no read gate could catch
-        // for personal-library semantics.
-        let target = payload.user_id;
-        if !libraries::is_member(db_tx, &payload.library_id, target)?
-            && !libraries::is_invitee(db_tx, &payload.library_id, target)?
+        if payload.photos.is_empty() && payload.blobs.is_empty() && payload.library_keys.is_empty()
         {
-            return Err(DatabaseError::AuthorizationError);
-        }
-        // The recipient pubkey comes from consensus state, never the wire.
-        let target_keys = user_keys::kem_key_ids(db_tx, target)?;
-        if target_keys.is_empty() {
             return Err(DatabaseError::InvalidPayload);
         }
+        if !libraries::is_member(db_tx, library_id, user_id)? {
+            return Err(DatabaseError::AuthorizationError);
+        }
+        // A foreign id must not smuggle a photo into the library's reach. The
+        // trash counts: a photo there can be restored.
+        for entry in &payload.photos {
+            if !libraries::photo_in_library(db_tx, &entry.id, library_id)? {
+                return Err(DatabaseError::ValidationError);
+            }
+        }
+        for entry in &payload.blobs {
+            if !libraries::block_in_library(db_tx, &entry.id, library_id)? {
+                return Err(DatabaseError::ValidationError);
+            }
+        }
+        if payload.library_keys.iter().any(|e| e.id != *library_id) {
+            return Err(DatabaseError::ValidationError);
+        }
 
-        for grant in &payload.entries {
-            // Live photos of THIS library only — tombstoned photos are
-            // never granted (invitees don't inherit the recovery window),
-            // and a foreign photo id must not smuggle access.
-            if !libraries::photo_in_library_live(db_tx, &grant.photo_id, &payload.library_id)? {
-                return Err(DatabaseError::ValidationError);
+        let own_keys = user_keys::kem_key_ids(db_tx, user_id)?;
+        let mut gained = std::collections::BTreeSet::new();
+        for (held, entries) in [
+            (Held::PhotoMetadata, &payload.photos),
+            (Held::Blob, &payload.blobs),
+            (Held::LibraryKey, &payload.library_keys),
+        ] {
+            for entry in entries {
+                // To a key of this library that the member holds: they are
+                // giving up their own grant for it.
+                let to = entry.grant.recipient();
+                let holds = hopnet_storage::groups::grant_to(db_tx, &to, &own_keys)
+                    .map_err(|e| DatabaseError::of_storage(e, DatabaseError::RecallError))?;
+                if holds.is_none() || !libraries::is_group_key(db_tx, library_id, &to)? {
+                    return Err(DatabaseError::InvalidPayload);
+                }
+                if libraries::hand_over(db_tx, held, &own_keys, entry)?
+                    && held == Held::PhotoMetadata
+                {
+                    gained.extend(libraries::members_gaining(
+                        db_tx, library_id, &entry.id, &to, user_id,
+                    )?);
+                }
             }
-            if !target_keys.contains(&grant.grant.recipient()) {
-                return Err(DatabaseError::InvalidPayload);
-            }
-            libraries::insert_metadata_access_grant(db_tx, grant)?;
         }
-        for grant in &payload.blob_wraps {
-            if !libraries::block_in_library(db_tx, &grant.data_block_id, &payload.library_id)? {
-                return Err(DatabaseError::ValidationError);
-            }
-            libraries::insert_blob_access_grant(db_tx, grant, &target_keys)?;
+        // They re-backfill the library on this height bump. NO photo_changes
+        // writes: their view changed, not the photo.
+        for member in gained {
+            libraries::upsert_view_change(db_tx, member, library_id)?;
         }
-        // Late-grant signal: an already-accepted member re-backfills the
-        // library on this height bump. NO photo_changes writes — a grant
-        // changes the target's view, not the photo.
-        libraries::upsert_view_change(db_tx, target, &payload.library_id)
+        Ok(())
     }
 }
 
@@ -1200,14 +1347,14 @@ mod tests {
     use super::*;
     use crate::envelopes::tests::test_grant;
     use crate::envelopes::{
-        MetadataAccessEntry, PhotoAddEntry, PhotoCleanupExpiredPayload, PhotoDeleteEntry,
-        PhotoEditContentEntry, PhotoFavoriteEntry, PhotoResourceOp, PhotoRestoreEntry,
-        PhotoUnfavoriteEntry,
+        PhotoAddEntry, PhotoCleanupExpiredPayload, PhotoDeleteEntry, PhotoEditContentEntry,
+        PhotoFavoriteEntry, PhotoResourceOp, PhotoRestoreEntry, PhotoUnfavoriteEntry,
     };
     use hopnet_common::{Blake3Hash, CustomUUID};
     use hopnet_projection::Projection;
     use hopnet_projection::user_keys::test_support;
     use rusqlite::Connection;
+    use rusqlite::OptionalExtension;
 
     fn fixture() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -1303,10 +1450,7 @@ mod tests {
                     resource_type: 0,
                     op: make_blob_op(blob_id),
                 }],
-                metadata_access: vec![MetadataAccessEntry {
-                    user_id: uploaded_by,
-                    grant: test_grant(uploaded_by, 0x42, 0xFF),
-                }],
+                metadata_access: vec![test_grant(uploaded_by, 0x42, 0xFF)],
                 operation_id: op_id,
                 cloud_fingerprint: None,
             }],
@@ -1403,10 +1547,7 @@ mod tests {
                         resource_type: 0,
                         op,
                     }],
-                    metadata_access: vec![MetadataAccessEntry {
-                        user_id: 1,
-                        grant: test_grant(metadata_to, 0x42, 0xFF),
-                    }],
+                    metadata_access: vec![test_grant(metadata_to, 0x42, 0xFF)],
                     operation_id: CustomUUID::retention_cutoff(2),
                     cloud_fingerprint: None,
                 }],
@@ -2071,7 +2212,7 @@ mod tests {
         photo_id: CustomUUID,
         resources: Vec<PhotoResourceOp>,
         remove_resources: Vec<i32>,
-        metadata: Option<(Vec<u8>, Vec<MetadataAccessEntry>)>,
+        metadata: Option<(Vec<u8>, Vec<hopnet_crypto::Grant>)>,
         op_id: CustomUUID,
     ) -> Vec<u8> {
         let (encrypted_metadata, metadata_access) = match metadata {
@@ -2118,13 +2259,7 @@ mod tests {
                 op: make_blob_op(CustomUUID::retention_cutoff(3)),
             }],
             Vec::new(),
-            Some((
-                b"recropped_meta".to_vec(),
-                vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x99, 0xAB),
-                }],
-            )),
+            Some((b"recropped_meta".to_vec(), vec![test_grant(1, 0x99, 0xAB)])),
             CustomUUID::retention_cutoff(4),
         );
         apply(
@@ -2523,13 +2658,7 @@ mod tests {
                 op: make_blob_op(CustomUUID::retention_cutoff(3)),
             }],
             Vec::new(),
-            Some((
-                b"recropped_meta".to_vec(),
-                vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x99, 0xAB),
-                }],
-            )),
+            Some((b"recropped_meta".to_vec(), vec![test_grant(1, 0x99, 0xAB)])),
             CustomUUID::retention_cutoff(6),
         );
         let result = validate(
@@ -2557,10 +2686,7 @@ mod tests {
                 encrypted_metadata: b"refreshed_meta".to_vec(),
                 metadata_nonce: [0x44; 12],
                 operation_id: CustomUUID::retention_cutoff(7),
-                metadata_access: vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x77, 0xCD),
-                }],
+                metadata_access: vec![test_grant(1, 0x77, 0xCD)],
             }],
         };
         let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap();
@@ -2598,13 +2724,7 @@ mod tests {
                 op: make_blob_op(CustomUUID::retention_cutoff(3)),
             }],
             Vec::new(),
-            Some((
-                b"recropped_meta".to_vec(),
-                vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x99, 0xAB),
-                }],
-            )),
+            Some((b"recropped_meta".to_vec(), vec![test_grant(1, 0x99, 0xAB)])),
             CustomUUID::retention_cutoff(6),
         );
         apply(
@@ -2643,16 +2763,7 @@ mod tests {
             Vec::new(),
             Some((
                 b"recropped_meta".to_vec(),
-                vec![
-                    MetadataAccessEntry {
-                        user_id: 1,
-                        grant: test_grant(1, 0x99, 0xAB),
-                    },
-                    MetadataAccessEntry {
-                        user_id: 2,
-                        grant: test_grant(2, 0x9A, 0xAC),
-                    },
-                ],
+                vec![test_grant(1, 0x99, 0xAB), test_grant(2, 0x9A, 0xAC)],
             )),
             CustomUUID::retention_cutoff(6),
         );
@@ -2695,10 +2806,7 @@ mod tests {
                 encrypted_metadata: b"refreshed_meta".to_vec(),
                 metadata_nonce: [0x44; 12],
                 operation_id: CustomUUID::retention_cutoff(7),
-                metadata_access: vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x77, 0xCD),
-                }],
+                metadata_access: vec![test_grant(1, 0x77, 0xCD)],
             }],
         };
         let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap();
@@ -2864,10 +2972,7 @@ mod tests {
                     resource_type: 0,
                     op: make_blob_op(blob_id),
                 }],
-                metadata_access: vec![MetadataAccessEntry {
-                    user_id: 1,
-                    grant: test_grant(1, 0x42, 0xFF),
-                }],
+                metadata_access: vec![test_grant(1, 0x42, 0xFF)],
                 operation_id: op_id,
                 cloud_fingerprint: fingerprint,
             }],
@@ -3252,11 +3357,7 @@ mod tests {
             Some(2),
         );
 
-        let kick = enc(&LibraryRemoveMemberPayload {
-            library_id: lib.clone(),
-            user_id: 2,
-            operation_id: CustomUUID::retention_cutoff(0x341),
-        });
+        let kick = remove(&lib, 2, Some(group_key(1, &[1])));
         apply(
             &conn,
             &LibraryRemoveMemberHandler,
@@ -3276,9 +3377,10 @@ mod tests {
     // --- Shared-library membership lifecycle ---
 
     use crate::envelopes::{
-        CreateSharedLibraryPayload, LibraryAccessGrantPayload, LibraryAccessRevokePayload,
-        LibraryBlobGrant, LibraryInviteAcceptPayload, LibraryInviteDeclinePayload,
-        LibraryInvitePayload, LibraryKeyWrap, LibraryMetadataGrant, LibraryRemoveMemberPayload,
+        CreateSharedLibraryPayload, HandedOverGrant, LibraryAccessGrantPayload,
+        LibraryAccessRevokePayload, LibraryGroupKey, LibraryInviteAcceptPayload,
+        LibraryInviteDeclinePayload, LibraryInvitePayload, LibraryKeyWrap,
+        LibraryRemoveMemberPayload, LibraryRotateKeyPayload,
     };
 
     fn enc<T: serde::Serialize>(payload: &T) -> Vec<u8> {
@@ -3292,14 +3394,58 @@ mod tests {
         }
     }
 
+    /// Generation `generation` of a library's group key, granted to `members`.
+    fn group_key(generation: u32, members: &[i32]) -> LibraryGroupKey {
+        let key = 0xA0 + generation as i32;
+        LibraryGroupKey {
+            generation,
+            public_key: test_support::test_kem_key(key),
+            member_grants: members.iter().map(|m| test_grant(*m, 0x5A, 0xA5)).collect(),
+            library_key: test_grant(key, 0x5B, 0xB5),
+        }
+    }
+
+    /// The library's group keys, all granted to `user_id`.
+    fn group_grants(
+        conn: &Connection,
+        lib: &CustomUUID,
+        user_id: i32,
+    ) -> Vec<hopnet_storage::GroupGrant> {
+        let mut stmt = conn
+            .prepare("SELECT key_id FROM group_keys WHERE group_id = ?1")
+            .unwrap();
+        stmt.query_map([lib], |r| r.get(0))
+            .unwrap()
+            .map(|group_key| hopnet_storage::GroupGrant {
+                group_key: group_key.unwrap(),
+                grant: test_grant(user_id, 0x5A, 0xA5),
+            })
+            .collect()
+    }
+
+    /// `by` removes `user_id` from the library, or leaves it.
+    fn remove(lib: &CustomUUID, user_id: i32, group_key: Option<LibraryGroupKey>) -> Vec<u8> {
+        enc(&LibraryRemoveMemberPayload {
+            library_id: lib.clone(),
+            user_id,
+            group_key,
+            operation_id: CustomUUID::retention_cutoff(0x600),
+        })
+    }
+
     /// Apply create_shared_library for `creator`; returns the library id.
     fn create_library(conn: &Connection, creator: i32, seq: i64) -> CustomUUID {
         let lib = CustomUUID::retention_cutoff(seq);
+        // Each library has a key of its own.
+        let nth = count(conn, "SELECT COUNT(*) FROM shared_libraries") as i32;
+        let mut key = group_key(0, &[creator]);
+        key.public_key = test_support::test_kem_key(0xA0 + 0x10 * nth);
+        key.library_key = test_grant(0xA0 + 0x10 * nth, 0x5B, 0xB5);
         let bytes = enc(&CreateSharedLibraryPayload {
             library_id: lib.clone(),
             encrypted_name: vec![0xEE; 8],
             name_nonce: [0u8; 12],
-            creator_key: key_wrap(creator),
+            group_key: key,
             operation_id: CustomUUID::retention_cutoff(seq + 1),
         });
         apply(
@@ -3316,6 +3462,7 @@ mod tests {
         let bytes = enc(&LibraryInvitePayload {
             library_id: lib.clone(),
             invitee: key_wrap(invitee),
+            group_grants: group_grants(conn, lib, invitee),
             operation_id: CustomUUID::retention_cutoff(900),
         });
         apply(
@@ -3359,7 +3506,7 @@ mod tests {
             library_id: CustomUUID::retention_cutoff(0x100),
             encrypted_name: vec![0xEE; 8],
             name_nonce: [0u8; 12],
-            creator_key: misdirected(1),
+            group_key: group_key(0, &[3]),
             operation_id: CustomUUID::retention_cutoff(0x101),
         });
         assert!(matches!(
@@ -3370,13 +3517,14 @@ mod tests {
                 &create,
                 Some(1)
             ),
-            Err(DatabaseError::InvalidPayload)
+            Err(DatabaseError::ConflictError)
         ));
 
         let lib = create_library(&conn, 1, 0x200);
         let invite = enc(&LibraryInvitePayload {
-            library_id: lib,
+            library_id: lib.clone(),
             invitee: misdirected(2),
+            group_grants: group_grants(&conn, &lib, 2),
             operation_id: CustomUUID::retention_cutoff(0x202),
         });
         assert!(matches!(
@@ -3392,23 +3540,18 @@ mod tests {
     }
 
     // Should: create the library row, the creator's membership, and the
-    // creator's key wrap in one op.
-    // Should not: accept a creator wrap targeting another user.
-    // Impact: creation is the only path that mints a library — a foreign
-    // creator wrap would hand the library key namespace to a non-member.
+    // library's key in one op.
+    // Should not: grant the new library's group key to anyone else.
+    // Impact: creation is the only path that mints a library; everyone else
+    // must arrive by an invite they accept.
     #[test]
     fn create_shared_library_mints_row_member_and_key() {
         let conn = fixture();
-        let lib = create_library(&conn, 1, 0x100);
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM shared_libraries"), 1);
-        assert!(crate::db::libraries::is_member(&conn, &lib, 1).unwrap());
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM shared_library_keys"), 1);
-
         let foreign = enc(&CreateSharedLibraryPayload {
             library_id: CustomUUID::retention_cutoff(0x200),
             encrypted_name: vec![0xEE; 8],
             name_nonce: [0u8; 12],
-            creator_key: key_wrap(2), // wrap for someone else
+            group_key: group_key(0, &[1, 2]), // and someone else
             operation_id: CustomUUID::retention_cutoff(0x201),
         });
         assert!(matches!(
@@ -3419,8 +3562,13 @@ mod tests {
                 &foreign,
                 Some(1)
             ),
-            Err(DatabaseError::AuthorizationError)
+            Err(DatabaseError::ConflictError)
         ));
+
+        let lib = create_library(&conn, 1, 0x100);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM shared_libraries"), 1);
+        assert!(crate::db::libraries::is_member(&conn, &lib, 1).unwrap());
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM shared_library_keys"), 1);
     }
 
     // Should: let only members invite, refuse duplicate/self/member/unknown
@@ -3434,6 +3582,7 @@ mod tests {
         let by_stranger = enc(&LibraryInvitePayload {
             library_id: lib.clone(),
             invitee: key_wrap(2),
+            group_grants: group_grants(&conn, &lib, 2),
             operation_id: CustomUUID::retention_cutoff(0x300),
         });
         assert!(matches!(
@@ -3450,6 +3599,7 @@ mod tests {
         let self_invite = enc(&LibraryInvitePayload {
             library_id: lib.clone(),
             invitee: key_wrap(1),
+            group_grants: group_grants(&conn, &lib, 1),
             operation_id: CustomUUID::retention_cutoff(0x301),
         });
         assert!(matches!(
@@ -3466,6 +3616,7 @@ mod tests {
         let unknown = enc(&LibraryInvitePayload {
             library_id: lib.clone(),
             invitee: key_wrap(99),
+            group_grants: group_grants(&conn, &lib, 99),
             operation_id: CustomUUID::retention_cutoff(0x302),
         });
         assert!(matches!(
@@ -3485,6 +3636,7 @@ mod tests {
         let dup = enc(&LibraryInvitePayload {
             library_id: lib.clone(),
             invitee: key_wrap(2),
+            group_grants: group_grants(&conn, &lib, 2),
             operation_id: CustomUUID::retention_cutoff(0x303),
         });
         assert!(matches!(
@@ -3570,6 +3722,7 @@ mod tests {
         let bytes = enc(&LibraryInviteDeclinePayload {
             library_id: lib.clone(),
             invitee_user_id: 2,
+            group_key: None,
             operation_id: CustomUUID::retention_cutoff(0x500),
         });
         assert!(matches!(
@@ -3603,11 +3756,7 @@ mod tests {
         accept(&conn, &lib, 2);
 
         // Non-member cannot kick.
-        let by_stranger = enc(&LibraryRemoveMemberPayload {
-            library_id: lib.clone(),
-            user_id: 2,
-            operation_id: CustomUUID::retention_cutoff(0x600),
-        });
+        let by_stranger = remove(&lib, 2, Some(group_key(1, &[1])));
         assert!(matches!(
             validate(
                 &conn,
@@ -3620,11 +3769,7 @@ mod tests {
         ));
 
         // Member 2 kicks member 1 (equal standing).
-        let kick = enc(&LibraryRemoveMemberPayload {
-            library_id: lib.clone(),
-            user_id: 1,
-            operation_id: CustomUUID::retention_cutoff(0x601),
-        });
+        let kick = remove(&lib, 1, Some(group_key(1, &[2])));
         apply(
             &conn,
             &LibraryRemoveMemberHandler,
@@ -3655,24 +3800,326 @@ mod tests {
         ));
     }
 
-    // Should: grant metadata + blob wraps to a member or invitee, resolve
-    // the recipient pubkey from consensus state, and signal the target's
-    // view change.
-    // Should not: grant to a stranger, grant a tombstoned photo, grant a
-    // photo or block from another library, or accept an empty batch.
-    // Should not: install a blob wrap sealed to anyone but the target.
-    // Impact: the grant handler is the write gate for pre-staged invitee
-    // access — these rejections are what keeps 'access rows exist early'
-    // from ever meaning 'access leaked early'.
+    /// Whether `user_id` was granted generation `generation` of the library's
+    /// group key.
+    fn holds_generation(
+        conn: &Connection,
+        lib: &CustomUUID,
+        user_id: i32,
+        generation: u32,
+    ) -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM group_key_access a
+                            JOIN group_keys g ON g.key_id = a.group_key_id
+                            JOIN user_keys k ON k.key_id = a.recipient_key_id
+                            WHERE g.group_id = ?1 AND g.generation = ?2 AND k.user_id = ?3)",
+            rusqlite::params![lib, generation, user_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    // Impact: whoever is removed keeps every key they had. The library is only
+    // safe from them if its next photos go to a key they never got.
+    // Should: replace the group key with the removal, granted to exactly those
+    // who remain, and move the library's own key onto it.
+    // Should not: remove someone without a new key, with one that still
+    // reaches them or misses someone, or with one that is out of turn.
     #[test]
-    fn access_grant_validation_matrix() {
+    fn removing_someone_replaces_the_group_key() {
+        let conn = fixture();
+        let lib = create_library(&conn, 1, 0x100);
+        for user in [2, 3] {
+            invite(&conn, &lib, 1, user);
+        }
+        accept(&conn, &lib, 2);
+        let removal = |key: Option<LibraryGroupKey>| {
+            validate(
+                &conn,
+                &LibraryRemoveMemberHandler,
+                "library_remove_member",
+                &remove(&lib, 2, key),
+                Some(1),
+            )
+        };
+        assert_eq!(removal(None), Err(DatabaseError::InvalidPayload));
+        for (generation, members) in [(1, &[1, 2, 3][..]), (1, &[1]), (1, &[1, 2]), (0, &[1, 3])] {
+            let key = Some(group_key(generation, members));
+            assert_eq!(removal(key), Err(DatabaseError::ConflictError));
+        }
+
+        // The invitee, 3, belongs too.
+        let key = group_key(1, &[1, 3]);
+        apply(
+            &conn,
+            &LibraryRemoveMemberHandler,
+            "library_remove_member",
+            &remove(&lib, 2, Some(key.clone())),
+            Some(1),
+        );
+        let current = libraries::current_group_key(&conn, &lib).unwrap().unwrap();
+        assert_eq!(
+            (current.generation, &current.public_key),
+            (1, &key.public_key)
+        );
+        for (user, held) in [(1, [true, true]), (2, [false, false]), (3, [true, true])] {
+            assert_eq!([0, 1].map(|g| holds_generation(&conn, &lib, user, g)), held);
+        }
+        let to_groups = "SELECT COUNT(*) FROM shared_library_keys
+                         JOIN group_keys ON key_id = recipient_key_id";
+        assert_eq!(count(&conn, to_groups), 1);
+        assert_eq!(
+            count(&conn, &format!("{to_groups} WHERE generation = 1")),
+            1
+        );
+    }
+
+    // Impact: the one who leaves must not know the next key, so nobody can
+    // bring it in the same transaction.
+    // Should: leave the library without a key to seal to until a remaining
+    // member mints one, when someone leaves or declines their invite.
+    // Should not: take a key from who is leaving, or from a stranger.
+    #[test]
+    fn leaving_retires_the_group_key() {
         let conn = fixture();
         let lib = create_library(&conn, 1, 0x100);
         invite(&conn, &lib, 1, 2);
+        accept(&conn, &lib, 2);
+        let leave = |key| remove(&lib, 2, key);
+        let with_key = validate(
+            &conn,
+            &LibraryRemoveMemberHandler,
+            "library_remove_member",
+            &leave(Some(group_key(1, &[1]))),
+            Some(2),
+        );
+        assert_eq!(with_key, Err(DatabaseError::InvalidPayload));
+        apply(
+            &conn,
+            &LibraryRemoveMemberHandler,
+            "library_remove_member",
+            &leave(None),
+            Some(2),
+        );
+        assert_eq!(libraries::current_group_key(&conn, &lib).unwrap(), None);
+        assert!(!holds_generation(&conn, &lib, 2, 0));
 
-        // Member 1 adds a photo into the library (membership path).
-        let photo_id = CustomUUID::retention_cutoff(0x700);
-        let blob_id = CustomUUID::retention_cutoff(0x701);
+        let rotate = |generation| {
+            enc(&LibraryRotateKeyPayload {
+                library_id: lib.clone(),
+                group_key: group_key(generation, &[1]),
+                operation_id: CustomUUID::retention_cutoff(0x602),
+            })
+        };
+        let by_leaver = validate(
+            &conn,
+            &LibraryRotateKeyHandler,
+            "library_rotate_key",
+            &rotate(1),
+            Some(2),
+        );
+        assert_eq!(by_leaver, Err(DatabaseError::AuthorizationError));
+        let mint = |payload: &[u8]| {
+            apply(
+                &conn,
+                &LibraryRotateKeyHandler,
+                "library_rotate_key",
+                payload,
+                Some(1),
+            )
+        };
+        mint(&rotate(1));
+        // Of two members who mint at once, the second is told so.
+        let second = validate(
+            &conn,
+            &LibraryRotateKeyHandler,
+            "library_rotate_key",
+            &rotate(1),
+            Some(1),
+        );
+        assert_eq!(second, Err(DatabaseError::ConflictError));
+
+        let invited = enc(&LibraryInvitePayload {
+            library_id: lib.clone(),
+            invitee: key_wrap(3),
+            group_grants: group_grants(&conn, &lib, 3),
+            operation_id: CustomUUID::retention_cutoff(0x603),
+        });
+        apply(
+            &conn,
+            &LibraryInviteHandler,
+            "library_invite",
+            &invited,
+            Some(1),
+        );
+        let decline = enc(&LibraryInviteDeclinePayload {
+            library_id: lib.clone(),
+            invitee_user_id: 3,
+            group_key: None,
+            operation_id: CustomUUID::retention_cutoff(0x604),
+        });
+        apply(
+            &conn,
+            &LibraryInviteDeclineHandler,
+            "library_invite_decline",
+            &decline,
+            Some(3),
+        );
+        assert_eq!(libraries::current_group_key(&conn, &lib).unwrap(), None);
+        assert!(!holds_generation(&conn, &lib, 3, 1));
+    }
+
+    // Should not: take an invite that leaves the invitee without the newest
+    // group key, or that grants them a key which is not this library's.
+    #[test]
+    fn an_invite_brings_the_group_key() {
+        let conn = fixture();
+        let lib = create_library(&conn, 1, 0x100);
+        let invite_with = |group_grants| {
+            let invite = enc(&LibraryInvitePayload {
+                library_id: lib.clone(),
+                invitee: key_wrap(2),
+                group_grants,
+                operation_id: CustomUUID::retention_cutoff(0x300),
+            });
+            validate(
+                &conn,
+                &LibraryInviteHandler,
+                "library_invite",
+                &invite,
+                Some(1),
+            )
+        };
+        assert_eq!(invite_with(Vec::new()), Err(DatabaseError::ConflictError));
+        let mut foreign = group_grants(&conn, &lib, 2);
+        foreign.push(hopnet_storage::GroupGrant {
+            group_key: test_support::test_kem_key(0xB0).key_id(),
+            grant: test_grant(2, 0x5A, 0xA5),
+        });
+        assert_eq!(invite_with(foreign), Err(DatabaseError::InvalidPayload));
+        let elsewhere = group_grants(&conn, &lib, 3);
+        assert_eq!(invite_with(elsewhere), Err(DatabaseError::InvalidPayload));
+        assert_eq!(invite_with(group_grants(&conn, &lib, 2)), Ok(()));
+    }
+
+    // Impact: a photo sealed to a key its readers do not hold is lost to them,
+    // and one sealed to a key others hold is not private.
+    // Should: take a shared photo sealed to its library's group key, also one
+    // that was replaced a moment ago.
+    // Should not: take another library's group key, any group key for a
+    // personal photo, or a personal photo sealed to someone else.
+    #[test]
+    fn a_photo_is_sealed_to_its_own_readers() {
+        let conn = fixture();
+        let lib = create_library(&conn, 1, 0x100);
+        let group =
+            hopnet_storage::groups::GroupRef::photo_library(&CustomUUID::retention_cutoff(9));
+        let foreign = test_support::test_kem_key(0xB0);
+        hopnet_storage::groups::insert_key(&conn, &group, 0, &foreign, 1).unwrap();
+        let add = |library_id: Option<&CustomUUID>, sealed_to: i32| {
+            let add = enc(&PhotoAddPayload {
+                entries: vec![PhotoAddEntry {
+                    photo_id: CustomUUID::retention_cutoff(0x700),
+                    library_id: library_id.cloned(),
+                    uploaded_by: 1,
+                    encrypted_metadata: b"meta".to_vec(),
+                    metadata_nonce: [0; 12],
+                    resources: vec![PhotoResourceOp {
+                        resource_type: 0,
+                        op: make_blob_op(CustomUUID::retention_cutoff(0x701)),
+                    }],
+                    metadata_access: vec![test_grant(sealed_to, 0x11, 0x22)],
+                    operation_id: CustomUUID::retention_cutoff(0x702),
+                    cloud_fingerprint: None,
+                }],
+            });
+            validate(&conn, &PhotoAddHandler, "photo_add", &add, Some(1))
+        };
+        assert_eq!(add(Some(&lib), 0xA0), Ok(()));
+        assert_eq!(add(Some(&lib), 0xB0), Err(DatabaseError::InvalidPayload));
+        assert_eq!(add(None, 0xA0), Err(DatabaseError::InvalidPayload));
+        assert_eq!(add(None, 2), Err(DatabaseError::InvalidPayload));
+        assert_eq!(add(None, 1), Ok(()));
+
+        let rotate = enc(&LibraryRotateKeyPayload {
+            library_id: lib.clone(),
+            group_key: group_key(1, &[1]),
+            operation_id: CustomUUID::retention_cutoff(0x703),
+        });
+        apply(
+            &conn,
+            &LibraryRotateKeyHandler,
+            "library_rotate_key",
+            &rotate,
+            Some(1),
+        );
+        assert_eq!(add(Some(&lib), 0xA0), Ok(()));
+    }
+
+    // Should: count everyone the group key was granted to as covered by one
+    // grant to it.
+    #[test]
+    fn a_rekey_to_the_group_key_covers_its_members() {
+        let conn = fixture();
+        let photo_id = CustomUUID::retention_cutoff(0);
+        let lib = shared_photo_two_holders(&conn, &photo_id);
+        let edit = || {
+            let edit = edit_payload_bytes(
+                photo_id.clone(),
+                vec![PhotoResourceOp {
+                    resource_type: 1,
+                    op: make_blob_op(CustomUUID::retention_cutoff(3)),
+                }],
+                Vec::new(),
+                Some((b"meta".to_vec(), vec![test_grant(0xA0, 0x99, 0xAB)])),
+                CustomUUID::retention_cutoff(6),
+            );
+            validate(
+                &conn,
+                &PhotoEditContentHandler,
+                "photo_edit_content",
+                &edit,
+                Some(1),
+            )
+        };
+        let mint = |members| {
+            let tx = conn.unchecked_transaction().unwrap();
+            libraries::install_group_key(&tx, &lib, &group_key(0, members), 1).unwrap();
+            tx.commit().unwrap();
+        };
+        mint(&[1, 2]);
+        assert_eq!(edit(), Ok(()));
+        conn.execute(
+            "DELETE FROM group_key_access WHERE recipient_key_id = ?1",
+            [test_support::test_kem_key(2).key_id()],
+        )
+        .unwrap();
+        assert_eq!(edit(), Err(DatabaseError::ConflictError));
+    }
+
+    // Impact: a member's own grant is the only thing that still opens a photo
+    // from before group keys. It may go only for one that does the same.
+    // Should: put the library's grant in the place of the member's own, and
+    // tell members who gain the photo by it.
+    // Should: drop the member's own when they send back the grant the library
+    // already has.
+    // Should not: touch either if the library's is another one, or if the
+    // member's own has changed since.
+    // Should not: take photos or blobs of elsewhere, a grant to a key which is
+    // not the library's or that the member does not hold, or an empty batch.
+    #[test]
+    fn a_member_hands_over_only_their_own_access() {
+        let conn = fixture();
+        let lib = create_library(&conn, 1, 0x100);
+        for user in [2, 3] {
+            invite(&conn, &lib, 1, user);
+            accept(&conn, &lib, user);
+        }
+        conn.execute("DELETE FROM photo_view_changes", []).unwrap();
+        let (photo_id, blob_id) = (
+            CustomUUID::retention_cutoff(0x700),
+            CustomUUID::retention_cutoff(0x701),
+        );
         let add = add_payload_bytes(
             photo_id.clone(),
             1,
@@ -3681,124 +4128,119 @@ mod tests {
             Some(lib.clone()),
         );
         apply(&conn, &PhotoAddHandler, "photo_add", &add, Some(1));
-
-        // `sealed_to`: who the metadata grant and the blob grant open for.
-        let grant_to =
-            |target: i32, sealed_to: (i32, i32), photo: &CustomUUID, block: &CustomUUID| {
-                enc(&LibraryAccessGrantPayload {
-                    library_id: lib.clone(),
-                    user_id: target,
-                    entries: vec![LibraryMetadataGrant {
-                        photo_id: photo.clone(),
-                        grant: test_grant(sealed_to.0, 0x77, 0x88),
-                    }],
-                    blob_wraps: vec![LibraryBlobGrant {
-                        data_block_id: block.clone(),
-                        grant: test_grant(sealed_to.1, 0x99, 0xAA),
-                    }],
-                    operation_id: CustomUUID::retention_cutoff(0x703),
-                })
-            };
-        let grant = |target: i32, photo: &CustomUUID, block: &CustomUUID| {
-            grant_to(target, (target, target), photo, block)
+        // Members 1 and 2 hold the photo in their own names, 3 does not.
+        let own_grant = |user: i32| -> Option<hopnet_crypto::Grant> {
+            conn.query_row(
+                "SELECT grant FROM photo_metadata_access WHERE recipient_key_id = ?1",
+                [test_support::test_kem_key(user).key_id()],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
         };
-
-        // A metadata or blob grant sealed to someone other than the target
-        // rejected.
-        for sealed_to in [(3, 2), (2, 3)] {
-            assert!(matches!(
-                validate(
-                    &conn,
-                    &LibraryAccessGrantHandler,
-                    "library_access_grant",
-                    &grant_to(2, sealed_to, &photo_id, &blob_id),
-                    Some(1)
-                ),
-                Err(DatabaseError::InvalidPayload)
-            ));
+        conn.execute(
+            "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                photo_id,
+                test_support::test_kem_key(2).key_id(),
+                test_grant(2, 0x11, 0x22)
+            ],
+        )
+        .unwrap();
+        for user in [1, 2] {
+            conn.execute(
+                "INSERT INTO blob_access (blob_id, recipient_key_id, grant) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    blob_id,
+                    test_support::test_kem_key(user).key_id(),
+                    test_grant(user, 0x11, 0x22)
+                ],
+            )
+            .unwrap();
         }
-        // Stranger target rejected.
-        assert!(matches!(
-            validate(
-                &conn,
-                &LibraryAccessGrantHandler,
-                "library_access_grant",
-                &grant(3, &photo_id, &blob_id),
-                Some(1)
-            ),
-            Err(DatabaseError::AuthorizationError)
-        ));
-        // Foreign photo rejected.
-        assert!(matches!(
-            validate(
-                &conn,
-                &LibraryAccessGrantHandler,
-                "library_access_grant",
-                &grant(2, &CustomUUID::retention_cutoff(0x7FF), &blob_id),
-                Some(1)
-            ),
-            Err(DatabaseError::ValidationError)
-        ));
-        // Empty batch rejected.
-        let empty = enc(&LibraryAccessGrantPayload {
-            library_id: lib.clone(),
-            user_id: 2,
-            entries: vec![],
-            blob_wraps: vec![],
-            operation_id: CustomUUID::retention_cutoff(0x704),
-        });
-        assert!(matches!(
-            validate(
-                &conn,
-                &LibraryAccessGrantHandler,
-                "library_access_grant",
-                &empty,
-                Some(1)
-            ),
-            Err(DatabaseError::InvalidPayload)
-        ));
 
-        // Grant to the pending invitee succeeds and signals.
-        apply(
-            &conn,
-            &LibraryAccessGrantHandler,
-            "library_access_grant",
-            &grant(2, &photo_id, &blob_id),
-            Some(1),
-        );
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM photo_metadata_access JOIN user_keys k ON k.key_id = recipient_key_id WHERE k.user_id = 2"
-            ),
-            1
-        );
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM blob_access"), 1);
-        assert_eq!(
-            crate::db::libraries::read_view_changes(&conn, 2)
-                .unwrap()
-                .len(),
-            1
-        );
+        let entry = |id: &CustomUUID, was: &hopnet_crypto::Grant, grant| HandedOverGrant {
+            id: id.clone(),
+            was: was.digest(),
+            grant,
+        };
+        let payload = |photos, blobs| {
+            enc(&LibraryAccessGrantPayload {
+                library_id: lib.clone(),
+                photos,
+                blobs,
+                library_keys: Vec::new(),
+                operation_id: CustomUUID::retention_cutoff(0x703),
+            })
+        };
+        let name = "library_access_grant";
+        let refused = |bytes: &[u8], by: i32| {
+            validate(&conn, &LibraryAccessGrantHandler, name, bytes, Some(by)).unwrap_err()
+        };
+        let hand_over =
+            |bytes: &[u8], by: i32| apply(&conn, &LibraryAccessGrantHandler, name, bytes, Some(by));
 
-        // Tombstone the photo; a fresh grant of it must be rejected.
-        let del = enc(&PhotoDeletePayload {
-            entries: vec![PhotoDeleteEntry {
-                photo_id: photo_id.clone(),
-                operation_id: CustomUUID::new(None),
-            }],
-        });
-        apply(&conn, &PhotoDeleteHandler, "photo_delete", &del, Some(1));
-        assert!(matches!(
-            validate(
-                &conn,
-                &LibraryAccessGrantHandler,
-                "library_access_grant",
-                &grant(2, &photo_id, &blob_id),
-                Some(1)
-            ),
-            Err(DatabaseError::ValidationError)
-        ));
+        let first = own_grant(1).unwrap();
+        let shared = test_grant(0xA0, 0x77, 0x88);
+        let nowhere = CustomUUID::retention_cutoff(0x7FF);
+        assert_eq!(
+            refused(&payload(vec![], vec![]), 1),
+            DatabaseError::InvalidPayload
+        );
+        for bytes in [
+            payload(vec![entry(&nowhere, &first, shared.clone())], vec![]),
+            payload(vec![], vec![entry(&nowhere, &first, shared.clone())]),
+        ] {
+            assert_eq!(refused(&bytes, 1), DatabaseError::ValidationError);
+        }
+        let to_member = payload(vec![entry(&photo_id, &first, test_grant(3, 0, 0))], vec![]);
+        assert_eq!(refused(&to_member, 1), DatabaseError::InvalidPayload);
+        let good = payload(
+            vec![entry(&photo_id, &first, shared.clone())],
+            vec![entry(&blob_id, &test_grant(1, 0x11, 0x22), shared.clone())],
+        );
+        conn.execute("DELETE FROM shared_library_members WHERE user_id = 3", [])
+            .unwrap();
+        assert_eq!(refused(&good, 3), DatabaseError::AuthorizationError);
+        conn.execute(
+            "INSERT INTO shared_library_members (library_id, user_id) VALUES (?1, 3)",
+            [&lib],
+        )
+        .unwrap();
+
+        // Changed meanwhile: nothing happens.
+        let stale = payload(
+            vec![entry(&photo_id, &test_grant(1, 0, 0), shared.clone())],
+            vec![],
+        );
+        hand_over(&stale, 1);
+        assert_eq!((own_grant(1), own_grant(0xA0)), (Some(first), None));
+
+        hand_over(&good, 1);
+        assert_eq!(
+            (own_grant(1), own_grant(0xA0)),
+            (None, Some(shared.clone()))
+        );
+        let signalled = |user| libraries::read_view_changes(&conn, user).unwrap().len();
+        assert_eq!([1, 2, 3].map(signalled), [0, 0, 1]);
+        let blobs = "SELECT COUNT(*) FROM blob_access WHERE recipient_key_id IN
+                       (SELECT key_id FROM group_keys)";
+        assert_eq!(count(&conn, blobs), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM blob_access"), 2);
+
+        // Member 2 made one of their own: the library's stays, and so does
+        // theirs until they have looked at it.
+        let second = own_grant(2).unwrap();
+        let theirs = test_grant(0xA0, 0x99, 0xAA);
+        hand_over(&payload(vec![entry(&photo_id, &second, theirs)], vec![]), 2);
+        assert_eq!(own_grant(0xA0), Some(shared.clone()));
+        assert_eq!(own_grant(2), Some(second.clone()));
+        hand_over(
+            &payload(vec![entry(&photo_id, &second, shared.clone())], vec![]),
+            2,
+        );
+        assert_eq!((own_grant(2), own_grant(0xA0)), (None, Some(shared)));
     }
 
     // Should: revoke access rows only for a user who is neither member nor
@@ -3823,23 +4265,17 @@ mod tests {
             Some(lib.clone()),
         );
         apply(&conn, &PhotoAddHandler, "photo_add", &add, Some(1));
-        let grant = enc(&LibraryAccessGrantPayload {
-            library_id: lib.clone(),
-            user_id: 2,
-            entries: vec![LibraryMetadataGrant {
-                photo_id: photo_id.clone(),
-                grant: test_grant(2, 0x77, 0x88),
-            }],
-            blob_wraps: vec![],
-            operation_id: CustomUUID::retention_cutoff(0x803),
-        });
-        apply(
-            &conn,
-            &LibraryAccessGrantHandler,
-            "library_access_grant",
-            &grant,
-            Some(1),
-        );
+        // What user 2 still holds in their own name.
+        conn.execute(
+            "INSERT INTO photo_metadata_access (photo_id, recipient_key_id, grant)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                photo_id,
+                test_support::test_kem_key(2).key_id(),
+                test_grant(2, 0x77, 0x88)
+            ],
+        )
+        .unwrap();
 
         let revoke = enc(&LibraryAccessRevokePayload {
             library_id: lib.clone(),
@@ -3861,11 +4297,7 @@ mod tests {
         ));
 
         // Kick, then revoke converges.
-        let kick = enc(&LibraryRemoveMemberPayload {
-            library_id: lib.clone(),
-            user_id: 2,
-            operation_id: CustomUUID::retention_cutoff(0x805),
-        });
+        let kick = remove(&lib, 2, Some(group_key(1, &[1])));
         apply(
             &conn,
             &LibraryRemoveMemberHandler,

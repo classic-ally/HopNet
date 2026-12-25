@@ -55,7 +55,7 @@ and "Layered keys")
     but is never read
 - **No way to re-key**
   - re-encode is ciphertext-only by design (`hopnet-storage/src/engine/reencode.rs`)
-  - the library `Keys` lane is designed but not built (`src/photos/converge.rs:21-25`)
+  - a library key rotation is designed but not built
   - revocation is row deletion; a removed member's remembered keys stay valid
 - **Transaction signatures can be replayed**
   - they cover `RpcCall { function, payload }` only
@@ -446,17 +446,28 @@ Leans on I1, I2, I4, I6.
   - photo metadata keys and blob keys are sealed to the library's `KeyId`:
     one grant each, whatever the member count
   - fan-out goes from `M·(P(1+B)+1)` to `P(1+B) + M`
-  - a joining member costs one grant, written by any member's convergence
+  - a joining member costs one grant per generation, written with the
+    invite, so that accepting stays instant; the trash comes with it
+  - a library from before group keys gets generation 0 from the first
+    member's worker; each member then gives up only their own grants, after
+    checking that the library's opens to the same key
+    (`library_access_grant`)
   - the library's symmetric secrets (name key, fingerprint key) are
     carried forward under each generation, never re-derived (I5); the
     current library key is their generation 0
   - personal libraries keep grants to the user's own `KeyId`
 - **Removing a member rotates the library**
   - a removed member keeps the private key of every generation they held
-  - so removal mints a new generation, granted to the remaining members;
-    new grants go to it, existing ones are re-wrapped lazily (§Re-Key)
-  - this is `converge.rs`'s `Keys` lane (`src/photos/converge.rs:21-25`),
-    built, not deferred
+  - so removal mints a new generation, granted to the remaining members and
+    invitees; new grants go to it, existing ones are re-wrapped lazily
+    (§Re-Key)
+  - whoever removes someone brings the new key in the same transaction. One
+    who leaves must not know it: the old key retires, and the next
+    remaining member's worker mints (`library_rotate_key`, first wins). A
+    declined or withdrawn invite is a removal too
+  - until then new photos are sealed to the remaining members one by one;
+    a publish that crossed the rotation is accepted under the old key and
+    moved on
   - blobs the removed member could already open stay openable from
     their fragments unless re-keyed: same as today's accepted v1
 - **Drive shares**
@@ -488,13 +499,14 @@ marked (the format boundary).
 - **Photos**
   - `hopnet-photos-core/src/crypto.rs`: wrap, unwrap, and rewrap are
     thin domain-named wrappers over `seal` and `Custody`; since Phase 2
-    rows store `Grant`s, still keyed by `user_id` (photos step 2)
+    rows store `Grant`s, keyed by `KeyId` (photos step 2)
   - metadata and library names use `SymKey::encrypt`/`decrypt`
     (byte-identical to the old `encrypt_metadata`)
   - `SidecarDb` holds an `Arc<dyn Custody>`; the convergence worker
     shares it (no copied secret)
-  - thin-client DTOs (`dispatch.rs`), Phase 2: `LibraryMember` carries a
-    `PublicKeyBundle` (`kem_key`) and `EncryptedPhotoState` a `Grant`, as
+  - thin-client DTOs (`dispatch.rs`): `LibraryMembership` carries the
+    `PublicKeyBundle`s to seal to (a library's group key, or its members'
+    while it has none) and `EncryptedPhotoState` a `Grant`, as
     hex of their canonical bytes; a JSON change, so the RFC-023 client
     floor rises with it
   - a handler checks that each metadata grant and library key is
@@ -531,7 +543,7 @@ marked (the format boundary).
     carrying another blob's rows is refused
   - the dead `wrap_file_key_legacy` is deleted
 - **Envelopes**
-  - photos (`MetadataAccessEntry`, `LibraryKeyWrap`,
+  - photos (`metadata_access`, `LibraryKeyWrap`,
     `CreateSharedLibraryPayload`, the grant payloads) and drive
     (`ShareFilePayload`, `IncomingShareUpdate`) store `Grant`s
   - lands under the RFC-025 regime: at a regenesis boundary, golden
@@ -877,7 +889,7 @@ three consecutive releases.
   - rotating a passphrase (`POST /api/rekey/passphrase`, then `/confirm`),
     `create_root_generation`, `retire_root_generation`; the Mac app replaces
     its own device tokens, other devices are marked for pairing again [x]
-  - library group recipient and removal rotation [ ]
+  - library group recipient and removal rotation, sessions as `KeyRing`s [x]
   - compromise rotation: blob lane, path rewrite [ ]
 - **Phase 4: bridge (release N)**
   - `XWing768V1` writable; generations created at passphrase sessions

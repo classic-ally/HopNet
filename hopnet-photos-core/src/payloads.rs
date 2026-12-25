@@ -1,10 +1,9 @@
 use crate::error::PhotosCoreError;
 use hopnet_common::CustomUUID;
 use hopnet_photos::envelopes::{
-    MetadataAccessEntry, PhotoAddEntry, PhotoAddPayload, PhotoDeleteEntry, PhotoDeletePayload,
-    PhotoEditContentEntry, PhotoEditContentPayload, PhotoEditMetadataEntry,
-    PhotoEditMetadataPayload, PhotoFavoriteEntry, PhotoFavoritePayload, PhotoResourceOp,
-    PhotoRestoreEntry, PhotoRestorePayload,
+    PhotoAddEntry, PhotoAddPayload, PhotoDeleteEntry, PhotoDeletePayload, PhotoEditContentEntry,
+    PhotoEditContentPayload, PhotoEditMetadataEntry, PhotoEditMetadataPayload, PhotoFavoriteEntry,
+    PhotoFavoritePayload, PhotoResourceOp, PhotoRestoreEntry, PhotoRestorePayload,
 };
 use serde::Serialize;
 
@@ -15,7 +14,7 @@ pub struct PhotoAddDraft {
     pub encrypted_metadata: Vec<u8>,
     pub metadata_nonce: [u8; 12],
     pub resources: Vec<PhotoResourceOp>,
-    pub metadata_access: Vec<MetadataAccessEntry>,
+    pub metadata_access: Vec<hopnet_crypto::Grant>,
     pub operation_id: CustomUUID,
     /// Keyed HMAC of the asset's stable cross-device id (computed
     /// node-side via the resolve route). None = local-only asset.
@@ -51,7 +50,7 @@ pub struct PhotoEditContentDraft {
     pub resources: Vec<PhotoResourceOp>,
     pub encrypted_metadata: Option<Vec<u8>>,
     pub metadata_nonce: Option<[u8; 12]>,
-    pub metadata_access: Vec<MetadataAccessEntry>,
+    pub metadata_access: Vec<hopnet_crypto::Grant>,
     /// Wire values of the `ResourceKind`s to drop.
     pub remove_resources: Vec<i32>,
     pub operation_id: CustomUUID,
@@ -79,7 +78,7 @@ pub struct PhotoEditMetadataDraft {
     pub photo_id: CustomUUID,
     pub encrypted_metadata: Vec<u8>,
     pub metadata_nonce: [u8; 12],
-    pub metadata_access: Vec<MetadataAccessEntry>,
+    pub metadata_access: Vec<hopnet_crypto::Grant>,
     pub operation_id: CustomUUID,
 }
 
@@ -142,7 +141,6 @@ pub fn encode_payload<T: Serialize>(t: &T) -> Result<Vec<u8>, PhotosCoreError> {
 mod tests {
     use super::*;
     use hopnet_common::Blake3Hash;
-    use hopnet_photos::envelopes::MetadataAccessEntry;
 
     /// A placeholder grant to test user `user_id`, whose key is
     /// `[user_id; 32]`; `ephemeral` and `wrapped` tell grants apart.
@@ -169,10 +167,7 @@ mod tests {
                     access: vec![],
                 },
             }],
-            metadata_access: vec![MetadataAccessEntry {
-                user_id: 1,
-                grant: test_grant(1, 0x42, 0xFF),
-            }],
+            metadata_access: vec![test_grant(1, 0x42, 0xFF)],
             operation_id: CustomUUID::retention_cutoff(2),
             cloud_fingerprint: Some([0x5A; 32]),
         }
@@ -243,10 +238,7 @@ mod tests {
             resources: Vec::new(),
             encrypted_metadata: Some(b"meta".to_vec()),
             metadata_nonce: Some([0x11; 12]),
-            metadata_access: vec![MetadataAccessEntry {
-                user_id: 3,
-                grant: test_grant(3, 0x21, 0x31),
-            }],
+            metadata_access: vec![test_grant(3, 0x21, 0x31)],
             remove_resources: vec![1, 5],
             operation_id: CustomUUID::retention_cutoff(6),
         }]);
@@ -254,7 +246,10 @@ mod tests {
         let (decoded, _): (PhotoEditContentPayload, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(decoded.entries[0].remove_resources, vec![1, 5]);
-        assert_eq!(decoded.entries[0].metadata_access[0].user_id, 3);
+        assert_eq!(
+            decoded.entries[0].metadata_access,
+            [test_grant(3, 0x21, 0x31)]
+        );
     }
 
     // Should: round-trip a metadata-only edit's wraps.
@@ -264,16 +259,16 @@ mod tests {
             photo_id: CustomUUID::retention_cutoff(7),
             encrypted_metadata: b"refreshed".to_vec(),
             metadata_nonce: [0x41; 12],
-            metadata_access: vec![MetadataAccessEntry {
-                user_id: 4,
-                grant: test_grant(4, 0x51, 0x61),
-            }],
+            metadata_access: vec![test_grant(4, 0x51, 0x61)],
             operation_id: CustomUUID::retention_cutoff(8),
         }]);
         let encoded = encode_payload(&payload).unwrap();
         let (decoded, _): (PhotoEditMetadataPayload, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
-        assert_eq!(decoded.entries[0].metadata_access[0].user_id, 4);
+        assert_eq!(
+            decoded.entries[0].metadata_access,
+            [test_grant(4, 0x51, 0x61)]
+        );
         assert_eq!(decoded.entries[0].encrypted_metadata, b"refreshed".to_vec());
     }
 

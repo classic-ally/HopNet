@@ -17,6 +17,8 @@
 
 pub mod handlers;
 pub mod holders;
+#[cfg(test)]
+mod library_tests;
 pub mod passphrase;
 pub mod routes;
 #[cfg(test)]
@@ -26,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hopnet_crypto::{Custody, KeyId, KeyRing, PublicKeyBundle, UserCustody};
+use hopnet_crypto::{Custody, KeyId, KeyRing, PublicKeyBundle};
 use hopnet_photos_core::dispatch::PhotoDispatch;
 use hopnet_projection::rekey::{self, GrantHolder};
 use hopnet_projection::user_keys;
@@ -37,7 +39,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::AppState;
 use crate::db::DatabaseError;
 use crate::photos::dispatch_local::Submitter;
-use handlers::{GrantRewrapPayload, RewrappedRow, grant_digest};
+use handlers::{GrantRewrapPayload, RewrappedRow};
 
 /// Grants per transaction: about 90 KB of X25519 ones, 700 KB of hybrid ones.
 const BATCH: u32 = 500;
@@ -81,11 +83,7 @@ impl RekeyHost {
     /// The keys to work with. None = the session is gone, and with it this
     /// worker's place: both under one lock, so that a session opened meanwhile
     /// starts another.
-    async fn custody_or_leave(
-        &self,
-        app_state: &AppState,
-        user_id: i32,
-    ) -> Option<Arc<UserCustody>> {
+    async fn custody_or_leave(&self, app_state: &AppState, user_id: i32) -> Option<Arc<KeyRing>> {
         let mut workers = self.workers.lock().await;
         let custody = app_state
             .session_store
@@ -120,27 +118,41 @@ async fn worker(app_state: AppState, user_id: i32, wake: Arc<Notify>) {
     }
 }
 
+/// Bring the groups on `ring` in line with those granted to the user. Cheap
+/// when nothing changed, so every request can ask.
+pub fn refresh_groups(conn: &Connection, ring: &KeyRing) -> Result<(), DatabaseError> {
+    let recall = |e| DatabaseError::of_storage(e, DatabaseError::RecallError);
+    let user = &**ring.user();
+    let own = user.key_ids();
+    let granted = groups::granted_ids(conn, &own).map_err(recall)?;
+    let held = ring.key_ids();
+    let is_current = granted.iter().all(|id| held.contains(id))
+        && held
+            .iter()
+            .all(|id| own.contains(id) || granted.contains(id));
+    if !is_current {
+        ring.set_groups(groups::open_granted(conn, user).map_err(recall)?);
+    }
+    Ok(())
+}
+
 /// One turn of every lane. True = there is more to do right away.
 async fn pass(
     app_state: &AppState,
     user_id: i32,
-    custody: Arc<UserCustody>,
+    ring: Arc<KeyRing>,
     empty: &mut Option<(u32, Instant)>,
 ) -> Result<bool, String> {
-    let ring = Arc::new(KeyRing::new(custody));
     let moves = {
         let ring = ring.clone();
         blocking(app_state, move |conn| {
-            ring.set_groups(
-                groups::open_granted(conn, &**ring.user())
-                    .map_err(|e| DatabaseError::of_storage(e, DatabaseError::RecallError))?,
-            );
+            refresh_groups(conn, &ring)?;
             moves(conn, user_id, &ring)
         })
         .await?
     };
     let more = move_grants(app_state, user_id, &ring, moves).await?;
-    crate::photos::converge::converge(user_id, &*ring, app_state).await;
+    crate::photos::converge::converge(user_id, &ring, app_state).await;
     if !more {
         retire(app_state, user_id, empty).await?;
     }
@@ -218,6 +230,7 @@ fn moves(conn: &Connection, user_id: i32, ring: &KeyRing) -> Result<Vec<Move>, D
         let newest = groups::newest_key(conn, &key.group).map_err(recall)?;
         if let Some(newest) = newest
             && newest.generation > key.generation
+            && newest.retired_height.is_none()
             && ring.group(&newest.public_key.key_id()).is_some()
         {
             moves.push(Move {
@@ -248,7 +261,7 @@ fn next_batch(
         match ring.rewrap(&old.grant, &old.domain, &old.id, &step.to) {
             Ok(grant) => rows.push(RewrappedRow {
                 row: old.row,
-                was: grant_digest(&old.grant),
+                was: old.grant.digest(),
                 grant,
             }),
             Err(e) => tracing::warn!(

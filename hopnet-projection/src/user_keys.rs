@@ -161,14 +161,34 @@ pub fn openable_by(user: &str) -> String {
     )
 }
 
+/// The users who can open what is sealed to `key`: its owner, or whoever was
+/// granted it if it is a group's.
+pub fn readers_of(conn: &Connection, key: &KeyId) -> Result<Vec<i32>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT DISTINCT user_id FROM user_keys WHERE purpose = 'kem' AND (key_id = ?1
+           OR key_id IN (SELECT recipient_key_id FROM group_key_access
+                         WHERE group_key_id = ?1)) ORDER BY user_id",
+    )
+    .and_then(|mut stmt| stmt.query_map([key], |r| r.get(0))?.collect())
+    .map_err(|e| {
+        tracing::error!("readers of {key:?} failed: {e}");
+        DatabaseError::classified(&e, DatabaseError::RecallError)
+    })
+}
+
 /// A user's grant of a blob's key, under whichever of their keys it was
-/// sealed to, newest first. None = the user cannot read the blob.
+/// sealed to, newest first, or else a group's they were granted. None = the
+/// user cannot read the blob.
 pub fn blob_access(
     conn: &Connection,
     blob_id: &CustomUUID,
     user_id: i32,
 ) -> Result<Option<hopnet_storage::BlobAccess>, DatabaseError> {
-    for key in kem_key_ids(conn, user_id)? {
+    let mut keys = kem_key_ids(conn, user_id)?;
+    let groups = hopnet_storage::groups::granted_ids(conn, &keys)
+        .map_err(|e| DatabaseError::of_storage(e, DatabaseError::RecallError))?;
+    keys.extend(groups);
+    for key in keys {
         let access = hopnet_storage::store::get_blob_access(conn, blob_id, &key)
             .map_err(|_| DatabaseError::RecallError)?;
         if access.is_some() {
@@ -221,7 +241,9 @@ mod tests {
         create_table(&conn);
         conn.execute_batch(
             "CREATE TABLE blob_access (blob_id TEXT, recipient_key_id BLOB, grant BLOB,
-                                       PRIMARY KEY (blob_id, recipient_key_id));",
+                                       PRIMARY KEY (blob_id, recipient_key_id));
+             CREATE TABLE group_key_access (group_key_id BLOB, recipient_key_id BLOB, grant BLOB,
+                                            PRIMARY KEY (group_key_id, recipient_key_id));",
         )
         .unwrap();
         conn
@@ -254,7 +276,8 @@ mod tests {
     }
 
     // Should: find a blob grant sealed to an older key, and prefer the
-    // newest key's when there are several.
+    // newest key's when there are several; or one to a group they hold a key of,
+    // whose readers they then are.
     #[test]
     fn blob_access_is_found_under_any_generation() {
         let conn = conn();
@@ -278,5 +301,18 @@ mod tests {
         grant_to(2);
         assert_eq!(found(), Some(key(2).key_id()));
         assert!(blob_access(&conn, &blob, 8).unwrap().is_none());
+
+        add_kem_key(&conn, 8, 0, &key(8));
+        grant_to(9);
+        assert!(blob_access(&conn, &blob, 8).unwrap().is_none());
+        conn.execute(
+            "INSERT INTO group_key_access VALUES (?1, ?2, X'00')",
+            [key(9).key_id(), key(8).key_id()],
+        )
+        .unwrap();
+        let through_group = blob_access(&conn, &blob, 8).unwrap().unwrap();
+        assert_eq!(through_group.recipient(), key(9).key_id());
+        assert_eq!(readers_of(&conn, &key(9).key_id()).unwrap(), [8]);
+        assert_eq!(readers_of(&conn, &key(1).key_id()).unwrap(), [7]);
     }
 }

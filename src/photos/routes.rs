@@ -124,10 +124,10 @@ async fn post_sidecar_enable(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let recipient: std::sync::Arc<dyn hopnet_crypto::Custody> = session.custody.clone();
+    let ring = session.custody.clone();
     state
         .photos_host
-        .enable(uid, recipient, state.clone())
+        .enable(uid, ring, state.clone())
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(StatusCode::OK)
@@ -149,10 +149,10 @@ async fn post_sidecar_reinit(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    let recipient: std::sync::Arc<dyn hopnet_crypto::Custody> = session.custody.clone();
+    let ring = session.custody.clone();
     state
         .photos_host
-        .reinit(uid, recipient, state.clone())
+        .reinit(uid, ring, state.clone())
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(StatusCode::OK)
@@ -621,6 +621,24 @@ async fn submit_library_tx(
         })
 }
 
+/// Run `work` on a blocking thread with a connection of the pool.
+async fn with_conn<T: Send + 'static>(
+    state: &AppState,
+    work: impl FnOnce(&rusqlite::Connection) -> Result<T, (StatusCode, String)> + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get().map_err(internal)?;
+        work(&conn)
+    })
+    .await
+    .map_err(internal)?
+}
+
+fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
 async fn post_create_library(
     State(state): State<AppState>,
     Extension(uid): Extension<i32>,
@@ -635,21 +653,15 @@ async fn post_create_library(
     let (name_nonce, encrypted_name) = library_key
         .encrypt(body.name.as_bytes())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encrypt: {e}")))?;
-    let grant = hopnet_photos_core::crypto::wrap_library_key(
-        &library_id,
-        &session.custody.kem_key(),
-        &library_key,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("wrap: {e}")))?;
+    let creator = session.custody.kem_key();
+    let group_key = super::converge::new_group_key(&library_id, &library_key, 0, &[creator])
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("mint: {e}")))?;
 
     let payload = hopnet_photos::envelopes::CreateSharedLibraryPayload {
         library_id: library_id.clone(),
         encrypted_name,
         name_nonce,
-        creator_key: hopnet_photos::envelopes::LibraryKeyWrap {
-            user_id: uid,
-            grant,
-        },
+        group_key,
         operation_id: hopnet_common::CustomUUID::new(None),
     };
     let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
@@ -716,52 +728,101 @@ async fn post_library_invite(
         .get_session(uid)
         .await
         .map_err(|s| (s, "no session".into()))?;
-    // Friendly pre-checks; the handler re-validates deterministically.
-    let pool = state.db_pool.clone();
-    let lib = library_id.clone();
-    let own_wrap =
-        tokio::task::spawn_blocking(move || super::query::read_own_library_key(&pool, uid, &lib))
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .ok_or((
-                StatusCode::FORBIDDEN,
-                "not a member of this library".to_string(),
-            ))?;
-    let pool = state.db_pool.clone();
-    let invitee = body.user_id;
-    let invitee_key =
-        tokio::task::spawn_blocking(move || super::query::read_user_kem_key(&pool, invitee))
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .ok_or((StatusCode::NOT_FOUND, "unknown user".to_string()))?;
+    let payload = with_conn(&state, move |conn| {
+        build_invite(conn, uid, &session.custody, library_id, body.user_id)
+    })
+    .await?;
+    let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")))?;
+    submit_library_tx(&state, uid, "library_invite", bytes).await?;
 
-    // Rewrap the library key for the invitee AT INVITE TIME — accept must
-    // work with the inviter offline, and the invite listing must render
-    // the library name.
-    let library_key =
-        hopnet_photos_core::crypto::unwrap_library_key(&library_id, &own_wrap, &*session.custody)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("unwrap: {e}")))?;
+    // What the library still holds in members' own names, the invitee cannot
+    // read yet: see to it now rather than on the next 30 s tick.
+    state.rekey.poke(uid).await;
+    Ok(StatusCode::OK)
+}
+
+/// Seal the library's key and its group keys to the invitee AT INVITE TIME:
+/// accept must work with the inviter offline, and the invite listing must
+/// render the library name. The handler re-validates deterministically.
+fn build_invite(
+    conn: &rusqlite::Connection,
+    uid: i32,
+    ring: &hopnet_crypto::KeyRing,
+    library_id: hopnet_common::CustomUUID,
+    invitee: i32,
+) -> Result<hopnet_photos::envelopes::LibraryInvitePayload, (StatusCode, String)> {
+    let own = super::query::read_own_library_key(conn, uid, &library_id)
+        .map_err(internal)?
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "not a member of this library".to_string(),
+        ))?;
+    let invitee_key = hopnet_projection::user_keys::kem_key(conn, invitee)
+        .map_err(|e| internal(format!("kem key: {e:?}")))?
+        .ok_or((StatusCode::NOT_FOUND, "unknown user".to_string()))?;
+    let library_key = hopnet_photos_core::crypto::unwrap_library_key(&library_id, &own, ring)
+        .map_err(|e| internal(format!("unwrap: {e}")))?;
     let grant =
         hopnet_photos_core::crypto::wrap_library_key(&library_id, &invitee_key, &library_key)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("wrap: {e}")))?;
+            .map_err(|e| internal(format!("wrap: {e}")))?;
 
-    let payload = hopnet_photos::envelopes::LibraryInvitePayload {
+    let group = hopnet_storage::groups::GroupRef::photo_library(&library_id);
+    let mut group_grants = Vec::new();
+    for id in ring.key_ids() {
+        let of_library = hopnet_storage::groups::key(conn, &id)
+            .map_err(|e| internal(format!("group key: {e:?}")))?
+            .is_some_and(|key| key.group == group);
+        if of_library && let Some(held) = ring.group(&id) {
+            group_grants.push(hopnet_storage::GroupGrant {
+                group_key: id,
+                grant: held
+                    .grant_to(&invitee_key)
+                    .map_err(|e| internal(format!("grant: {e}")))?,
+            });
+        }
+    }
+    Ok(hopnet_photos::envelopes::LibraryInvitePayload {
         library_id,
         invitee: hopnet_photos::envelopes::LibraryKeyWrap {
             user_id: invitee,
             grant,
         },
+        group_grants,
         operation_id: hopnet_common::CustomUUID::new(None),
-    };
-    let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")))?;
-    submit_library_tx(&state, uid, "library_invite", bytes).await?;
+    })
+}
 
-    // Fire pre-staging now rather than on the next 30 s tick.
-    state.rekey.poke(uid).await;
-    Ok(StatusCode::OK)
+/// The group key a library goes on with once `target` is removed by `uid`.
+/// None = `uid` is the one leaving: a remaining member mints it.
+async fn next_group_key(
+    state: &AppState,
+    uid: i32,
+    library_id: &hopnet_common::CustomUUID,
+    target: i32,
+) -> Result<Option<hopnet_photos::envelopes::LibraryGroupKey>, (StatusCode, String)> {
+    if target == uid {
+        return Ok(None);
+    }
+    let session = state
+        .get_session(uid)
+        .await
+        .map_err(|s| (s, "no session".into()))?;
+    let library_id = library_id.clone();
+    with_conn(state, move |conn| {
+        let member = hopnet_photos::db::libraries::is_member(conn, &library_id, uid)
+            .map_err(|e| internal(format!("{e:?}")))?;
+        if !member {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "not a member of this library".to_string(),
+            ));
+        }
+        super::converge::mint_group_key(conn, uid, &session.custody, &library_id, Some(target))
+            .map(Some)
+            .map_err(internal)
+    })
+    .await
 }
 
 async fn post_library_accept(
@@ -786,9 +847,11 @@ async fn post_library_decline(
     body: Option<Json<MemberBody>>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let target = body.and_then(|Json(b)| b.user_id).unwrap_or(uid);
+    let group_key = next_group_key(&state, uid, &library_id, target).await?;
     let payload = hopnet_photos::envelopes::LibraryInviteDeclinePayload {
         library_id,
         invitee_user_id: target,
+        group_key,
         operation_id: hopnet_common::CustomUUID::new(None),
     };
     let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
@@ -805,15 +868,18 @@ async fn post_library_leave(
 ) -> Result<StatusCode, (StatusCode, String)> {
     // Self = leave; another member = kick (equal standing).
     let target = body.and_then(|Json(b)| b.user_id).unwrap_or(uid);
+    let group_key = next_group_key(&state, uid, &library_id, target).await?;
     let payload = hopnet_photos::envelopes::LibraryRemoveMemberPayload {
         library_id,
         user_id: target,
+        group_key,
         operation_id: hopnet_common::CustomUUID::new(None),
     };
     let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")))?;
     submit_library_tx(&state, uid, "library_remove_member", bytes).await?;
-    // The convergence worker revokes the departed user's wraps lazily.
+    // The worker moves the photos to the new key, and revokes what the departed
+    // user held in their own name.
     state.rekey.poke(uid).await;
     Ok(StatusCode::OK)
 }
@@ -1258,14 +1324,11 @@ async fn post_client_resolve(
             if !member {
                 return Err((StatusCode::FORBIDDEN, "library_not_member".into()));
             }
-            let key_pool = state.db_pool.clone();
-            let (key_uid, key_lib) = (uid, lib.clone());
-            let wrap = tokio::task::spawn_blocking(move || {
-                super::query::read_own_library_key(&key_pool, key_uid, &key_lib)
+            let key_lib = lib.clone();
+            let wrap = with_conn(&state, move |conn| {
+                super::query::read_own_library_key(conn, uid, &key_lib).map_err(internal)
             })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            .await?;
             // A member without a wrap is convergence lag (another
             // member's worker hasn't granted yet) — machine-parseable so
             // the daemon can back off distinctly from non-membership.

@@ -638,18 +638,19 @@ The photos module registers its own transaction handlers via the existing `inven
 | `photo_restore` | `PhotoRestoreHandler` | Restore soft-deleted photo within retention window (clear `deleted_at` / `deleted_by`) |
 | `photo_ingress_claim` | `PhotoIngressClaimHandler` | Claim/transfer ingress responsibility (upsert; device ownership validated against consensus-replicated `device_tokens`). JWT route only — excluded from `DEVICE_TX_FUNCTIONS`. |
 | `photo_undo` | `PhotoUndoHandler` | Revert most recent operation on a photo (content edit on a specific resource, or metadata edit) |
-| `create_shared_library` | `CreateSharedLibraryHandler` | Create library + creator membership + creator's library-key wrap |
-| `library_invite` | `LibraryInviteHandler` | Member-only; parks the invitee's library-key wrap on the invite row (accept works with the inviter offline) |
+| `create_shared_library` | `CreateSharedLibraryHandler` | Create library + creator membership + its first group key, granted to the creator |
+| `library_invite` | `LibraryInviteHandler` | Member-only; parks the invitee's library-key wrap on the invite row and grants them the group keys (accept works with the inviter offline). The newest group key must be among them |
 | `library_invite_accept` | `LibraryInviteAcceptHandler` | Invitee-signed consent: membership + wrap promotion + view-change signal. Re-delivery is a deterministic NotFound |
-| `library_invite_decline` | `LibraryInviteDeclineHandler` | Invitee refuses, or any member retracts |
-| `library_remove_member` | `LibraryRemoveMemberHandler` | Leave/kick (one equal-standing op): deletes membership, key wrap, pending invite, view signal. Access rows revoked lazily by convergence |
-| `library_access_grant` | `LibraryAccessGrantHandler` | Convergence batch: OR-IGNORE metadata + blob wraps for ONE member-or-invitee target; validates every photo is live and in-library, every block backs one; recipient pubkey resolved from consensus state, never the wire; signals the target's view change |
+| `library_invite_decline` | `LibraryInviteDeclineHandler` | Invitee refuses, or any member retracts. Changes the group key like a removal |
+| `library_remove_member` | `LibraryRemoveMemberHandler` | Leave/kick (one equal-standing op): deletes membership, key grants, pending invite, view signal. A kick must bring the next group key, granted to exactly those who remain; a leave retires the current one. The departed user's own access rows are revoked lazily by convergence |
+| `library_rotate_key` | `LibraryRotateKeyHandler` | Member-only; the next generation of the library's group key, granted to exactly members ∪ invitees, with the library key sealed to it. First wins |
+| `library_access_grant` | `LibraryAccessGrantHandler` | Convergence batch: the submitter's OWN metadata, blob and library-key grants give way to the library's. Dropped only if unchanged and if the library's grant is exactly the one sent; every photo and block must be in the library; signals members who gain a photo by it |
 | `library_access_revoke` | `LibraryAccessRevokeHandler` | Convergence batch: delete a departed user's wraps. Target must be NEITHER member nor invitee — the inversion prevents a stealth kick bypassing `library_remove_member` |
 | `album_create` | `AlbumCreateHandler` | Create album |
 | `album_add_photo` | `AlbumAddPhotoHandler` | Add photo to album, log operation |
 | `album_remove_photo` | `AlbumRemovePhotoHandler` | Remove photo from album, log operation |
 
-**Batch payloads**: The `photo_add` transaction accepts a `Vec<PhotoAddEntry>`, where each entry contains the photo metadata, thumbnail references, and per-member key wrappings. Single-photo upload submits a batch of one. This scales along both axes — multiple photos per transaction, and multiple transactions per consensus block.
+**Batch payloads**: The `photo_add` transaction accepts a `Vec<PhotoAddEntry>`, where each entry contains the photo metadata, thumbnail references, and key grants (one to the library's group key, or to the uploader). Single-photo upload submits a batch of one. This scales along both axes — multiple photos per transaction, and multiple transactions per consensus block.
 
 **Concurrent edit policy**: Last writer wins via consensus ordering. The `photo_edit_content` handler logs `prior_data_block_id` as the **current** value at execution time (looked up from `photo_resources` for the targeted `resource_type`), not the value claimed in the payload. This ensures the operation chain is contiguous even when edits race: if A's edit lands first (X → A_version) and B's lands second, B's log entry records (prior=A_version, new=B_version) regardless of what B's payload claimed. All versions are reachable by walking the operation log, and any superseded edit can be manually restored.
 
@@ -671,7 +672,7 @@ advisory by comparison. Enforced there, not only client-side:
   (members ∪ pending invitees, or the uploader for a personal photo).
   Upserting only the supplied rows leaves anyone omitted holding a wrap of
   the *superseded* key: their metadata stops decrypting, silently, at read
-  time, and the convergence worker cannot repair it — `missing_metadata_grants`
+  time, and the convergence worker cannot repair it: it
   looks for an absent row, not a stale one. Coverage is measured against
   current *holders* rather than membership so that a member with no wrap yet
   (the worker's own job) and a holder who has left the library (the revoke
@@ -695,8 +696,8 @@ Client-side:
   3. Generate thumbnails (small + medium) from the primary display resource
   4. Encrypt each resource's bytes → its own data_block
   5. Encrypt metadata blob with per-photo metadata key
-  6. Wrap metadata key for each library member (ECDH per member)
-  7. Wrap each resource's file key for each library member (file_access pattern)
+  6. Seal metadata key to the library's group key (personal: the uploader's)
+  7. Seal each resource's file key to the same recipient (file_access pattern)
   8. Upload all data_blocks + submit photo_add consensus transaction
 
 photo_add handler (all nodes):
@@ -748,40 +749,42 @@ computation and commit) unfixable handler-side, since validators hold no
 member key and cannot wrap.
 
 **The convergence worker** is a lane of the per-user re-key worker
-(it lives as long as the session: no session, no unwrapping). Each 30 s
-tick (or an immediate poke from the invite route), per library the user
-belongs to:
+(it lives as long as the session: no session, no unwrapping). A library's
+photos are sealed to its **group key** (RFC-028), one metadata grant per
+photo and one grant per blob, and the group key is granted to members ∪
+pending invitees. Each 30 s tick (or an immediate poke from the invite
+route), per library the user belongs to:
 
 ```
-assertion set  = members ∪ pending invitees
-For each target in the assertion set (≠ self):
-  delta = live library photos/blocks the target has no wrap for
-  unwrap own wraps → rewrap for target → library_access_grant (≤500/batch)
+No group key to seal to (a library from before group keys, or someone who
+knows the last one left):
+  mint the next one → library_rotate_key (first member wins)
+For each grant the user still holds in their OWN name (trash included):
+  the library has none     → rewrap for the group key
+  the library's opens to the same key → send that one back
+  library_access_grant (≤500/batch) replaces the user's own by it
 For each user holding wraps who is NEITHER member nor invitee:
   library_access_revoke for their rows
 Loop until a pass emits nothing (cap 200 rounds/tick).
 ```
 
-Grant handlers are OR IGNORE (first committed wrap wins), so any member's
-worker can cover any delta and racing workers are harmless. A rejected tx
-means state moved (kick/leave race) — the next tick re-derives; nothing
-retries a stale batch. The worker's loop iterates a `ConvergeLane` enum
-with a single `Access` variant: the future **`Keys` rotation lane**
-(re-encrypt blocks under fresh keys after a kick, so remembered keys stop
-decrypting new fetches) slots in without changing the tick or tx surface —
-designed, deliberately not built.
+Each member gives up only their own grants, and only for a library grant
+they made or have opened, so nobody can cut off another member and racing
+workers are harmless. A rejected tx means state moved (kick/leave race):
+the next tick re-derives; nothing retries a stale batch. Grants to an
+earlier group key are moved to the newest by the worker's grants lane.
 
 **Invite → accept flow:**
 
 ```
-Invite (any member): rewrap the LIBRARY key for the invitee, submit
-  library_invite (wrap parked on the invite row), poke convergence —
-  access pre-staging begins immediately. Pre-staged rows are inert:
-  reads gate on membership.
+Invite (any member): seal the LIBRARY key and its group keys to the
+  invitee, submit library_invite. The keys are inert until accept: reads
+  gate on membership.
 Accept (invitee-signed): insert membership + promote the library-key
   wrap + delete invite + write the invitee's photo_view_changes signal.
-  The invitee instantly sees everything pre-staged — even if the
-  inviter has been offline since the invite.
+  The invitee instantly sees everything the library holds, even if the
+  inviter has been offline since the invite. Photos still in members' own
+  names follow as those members sign in, each with a view signal.
 ```
 
 **Client-side rematerialization**: the sidecar sync worker's
@@ -790,16 +793,21 @@ membership-diff pre-phase reconciles against memberships +
 change): a new library or moved view signal triggers a paged,
 cursor-independent backfill of photos-with-my-wraps; a departed library
 purges its local rows (the client half of kick — the mesh read gate
-closed the instant the membership row died). Publish-time fan-out
-(`fetch_library_members`) returns members ∪ invitees, so new adds/edits
-cover pending invitees directly; the worker is backfill, not race repair.
+closed the instant the membership row died). A publish
+(`fetch_library_members`) seals to the group key, or to members ∪ invitees
+one by one while the library has none, so new adds/edits cover pending
+invitees directly.
 
-**Revocation semantics (v1)**: kick = instant API revocation (membership
-row deletion closes the read gate) + lazy wrap deletion by convergence.
-This is deliberately NOT cryptographic revocation — a departed member who
-dumped DB state beforehand retains keys for the bytes they already had
-access to; the accepted trade until the `Keys` rotation lane lands.
-Plaintext already downloaded is theirs forever under any scheme.
+**Revocation semantics**: kick = instant API revocation (membership row
+deletion closes the read gate) + a new group key in the same transaction,
+which the departed member never gets: photos added from then on do not open
+with anything they kept. Someone leaving by themself cannot bring the next
+key, so the old one retires and a remaining member's worker mints it; photos
+added meanwhile are sealed to the remaining members one by one. A declined or
+withdrawn invite counts as a departure. What a departed member could already
+open stays openable to them if they kept its key and can still fetch
+fragments; only re-encryption (RFC-028 §Re-Key) would change that. Plaintext
+already downloaded is theirs forever under any scheme.
 
 ## Retention Policy
 
@@ -990,7 +998,8 @@ If the module is not compiled, no photos tables are created, no handlers are reg
 - [x] Ingress daemon shared publish (2026-08-02 — **closes the iCloud shared-library cutover gate**): `mesh_library_id` binding on the ingress `libraries` table (`library set-mesh-id`, scope-bound-only invariant), has-publish-target claim predicate, scope-partitioned publish pass (per-scope resolve/responsibility/parking/attempt-burn; unreachable still parks whole pass), per-(user, library) ingress responsibility with membership-checked claims and kick dissolution, library-scoped fingerprint key on `POST /api/photos/client/resolve` (derived from the library key — cross-member dedup, `photos-ingress-shared` scenario proves adopt-not-reupload e2e)
 - [x] Ingress tombstone + restore propagation (2026-08-02): iCloud deletes and Recently-Deleted restores now reach the mesh. `photos.tombstone_published_at` (plus its own retry ledger) records what consensus has been told; disagreeing with `deleted_at` IS the queue, and the marker is deliberately resettable so a delete → restore → delete cycle converges. Rides the same scope-partitioned pass under the same holder gate, after publishing (a photo added and deleted between passes must reach consensus before it is tombstoned there); adopted photos propagate under `consensus_photo_id`. Hard delete holds a published tombstone past its cutoff until the mesh knows, so an offline daemon cannot strand a photo in HopNet forever. `photos-ingress-tombstone` proves both directions e2e with zero divergence
 - [x] Ingress edit + metadata propagation (2026-08-02): iCloud edits, reverts and metadata refreshes now reach the mesh. Value-keyed markers — `photo_resources.published_content_hash` for the bytes, `photos.published_asset_modified_at` for the metadata — each disagreeing with its live counterpart forming half the queue; per-photo edit ledger, since one transaction carries every diverged resource. A revert travels as a removal (no upsert expresses an absence) and the local row is retired to a marker until it propagates. **Both edit envelopes amended (pre-release, dev meshes wiped)** to carry `metadata_access`: they previously carried a ciphertext with no way to ship the wraps of its key, which only a writer holding a member private key could satisfy — the ingress daemon holds none, and replacing the ciphertext without new wraps makes a photo's metadata undecryptable for every member, silently. `photo_edit_content` also gained `remove_resources`, and its entry may now be removal-only. Publish and adoption stamp the markers in the same transaction; spool eviction spares bytes an edit still owes the mesh; the scope pass runs publish → restore → edit → delete because both edit handlers reject a tombstoned photo. `photos-ingress-edit` proves all three shapes e2e with zero divergence
-- [ ] `Keys` rotation lane (cryptographic revocation after kick) — designed into the convergence contract, not built
+- [x] Library group key and its rotation on removal (2026-12-25, RFC-028 Phase 3): one grant per photo and blob instead of one per member; replaces per-member pre-staging
+- [ ] Re-encryption of what a removed member could already open (RFC-028 blob lane)
 - [ ] Empty-library GC (last leaver strands the library row)
 
 ### Phase 4: Albums and Organization [ ]

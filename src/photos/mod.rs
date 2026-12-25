@@ -44,7 +44,7 @@ impl PhotosHost {
     pub async fn enable(
         &self,
         user_id: i32,
-        recipient: Arc<dyn hopnet_crypto::Custody>,
+        ring: Arc<hopnet_crypto::KeyRing>,
         app_state: crate::AppState,
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -52,7 +52,7 @@ impl PhotosHost {
         if states.contains_key(&user_id) {
             return Ok(());
         }
-        let state = open_sidecar_state(user_id, recipient, app_state)?;
+        let state = open_sidecar_state(user_id, ring, app_state)?;
         states.insert(user_id, state);
         Ok(())
     }
@@ -87,7 +87,7 @@ impl PhotosHost {
     pub async fn restart(
         &self,
         user_id: i32,
-        recipient: Arc<dyn hopnet_crypto::Custody>,
+        ring: Arc<hopnet_crypto::KeyRing>,
         app_state: crate::AppState,
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -95,7 +95,7 @@ impl PhotosHost {
             return Ok(());
         };
         stop_sidecar_state(state).await;
-        let state = open_sidecar_state(user_id, recipient, app_state)?;
+        let state = open_sidecar_state(user_id, ring, app_state)?;
         self.states.write().await.insert(user_id, state);
         Ok(())
     }
@@ -107,7 +107,7 @@ impl PhotosHost {
     pub async fn reinit(
         &self,
         user_id: i32,
-        recipient: Arc<dyn hopnet_crypto::Custody>,
+        ring: Arc<hopnet_crypto::KeyRing>,
         app_state: crate::AppState,
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -119,7 +119,7 @@ impl PhotosHost {
         if path.exists() {
             std::fs::remove_file(&path).map_err(|e| format!("remove: {e}"))?;
         }
-        let state = open_sidecar_state(user_id, recipient, app_state)?;
+        let state = open_sidecar_state(user_id, ring, app_state)?;
         self.states.write().await.insert(user_id, state);
         Ok(())
     }
@@ -127,7 +127,7 @@ impl PhotosHost {
 
 fn open_sidecar_state(
     user_id: i32,
-    recipient: Arc<dyn hopnet_crypto::Custody>,
+    ring: Arc<hopnet_crypto::KeyRing>,
     app_state: crate::AppState,
 ) -> Result<UserSidecarState, String> {
     let path = sidecar_db_path(user_id);
@@ -135,7 +135,7 @@ fn open_sidecar_state(
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
 
-    let db = SidecarDb::open(&path, recipient.clone()).map_err(|e| format!("sidecar open: {e}"))?;
+    let db = SidecarDb::open(&path, ring.clone()).map_err(|e| format!("sidecar open: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -147,12 +147,22 @@ fn open_sidecar_state(
     let db_pool = app_state.db_pool.clone();
     let db = Arc::new(tokio::sync::Mutex::new(db));
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(sync_worker(user_id, db.clone(), db_pool, shutdown_rx));
+    let handle = tokio::spawn(sync_worker(user_id, ring, db.clone(), db_pool, shutdown_rx));
     Ok(UserSidecarState {
         db,
         shutdown,
         handle,
     })
+}
+
+/// Hold the group keys the rows just read may be sealed to. After reading them:
+/// a photo that does not open is not tried again until it changes.
+fn refresh_ring(
+    db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    ring: &hopnet_crypto::KeyRing,
+) -> Result<(), String> {
+    let conn = db_pool.get().map_err(|e| format!("pool: {e}"))?;
+    crate::rekey::refresh_groups(&conn, ring).map_err(|e| format!("group keys: {e:?}"))
 }
 
 async fn stop_sidecar_state(state: UserSidecarState) {
@@ -167,13 +177,14 @@ async fn stop_sidecar_state(state: UserSidecarState) {
 
 async fn sync_worker(
     user_id: i32,
+    ring: Arc<hopnet_crypto::KeyRing>,
     db: Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
     // First sync: immediate — don't make the user wait 30 s after enable.
-    membership_sync(user_id, &db, &db_pool).await;
-    if drain_sync(user_id, &db, &db_pool, &mut shutdown).await {
+    membership_sync(user_id, &ring, &db, &db_pool).await;
+    if drain_sync(user_id, &ring, &db, &db_pool, &mut shutdown).await {
         return;
     }
 
@@ -185,8 +196,8 @@ async fn sync_worker(
         tokio::select! {
             _ = &mut shutdown => return,
             _ = interval.tick() => {
-                membership_sync(user_id, &db, &db_pool).await;
-                if do_sync(user_id, &db, &db_pool, &mut shutdown).await {
+                membership_sync(user_id, &ring, &db, &db_pool).await;
+                if do_sync(user_id, &ring, &db, &db_pool, &mut shutdown).await {
                     return;
                 }
             }
@@ -203,6 +214,7 @@ async fn sync_worker(
 /// (the client half of kick; the mesh read gate already closed).
 async fn membership_sync(
     user_id: i32,
+    ring: &Arc<hopnet_crypto::KeyRing>,
     db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 ) {
@@ -275,9 +287,15 @@ async fn membership_sync(
         for _ in 0..200 {
             let page = tokio::task::spawn_blocking({
                 let db_pool = db_pool.clone();
+                let ring = ring.clone();
                 let lib = lib.clone();
                 let after = after.clone();
-                move || query::read_library_backfill(&db_pool, user_id, &lib, after.as_ref())
+                move || {
+                    let page =
+                        query::read_library_backfill(&db_pool, user_id, &lib, after.as_ref())?;
+                    refresh_ring(&db_pool, &ring)?;
+                    Ok::<_, String>(page)
+                }
             })
             .await;
             let (changes, last) = match page {
@@ -333,6 +351,7 @@ async fn membership_sync(
 /// enable time so the gallery is fully populated before the first 30 s tick.
 async fn drain_sync(
     user_id: i32,
+    ring: &Arc<hopnet_crypto::KeyRing>,
     db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
@@ -348,7 +367,7 @@ async fn drain_sync(
                 .await
                 .unwrap_or(0)
         };
-        match run_one_sync(user_id, db, db_pool, cursor).await {
+        match run_one_sync(user_id, ring, db, db_pool, cursor).await {
             Ok(false) => return false, // batch was empty or sub-capacity — done
             Ok(true) => continue,      // batch was full — more backlog
             Err(()) => return false,   // error logged inside
@@ -363,6 +382,7 @@ async fn drain_sync(
 /// if it was empty or under the cap, `Err(())` on any error.
 async fn do_sync(
     user_id: i32,
+    ring: &Arc<hopnet_crypto::KeyRing>,
     db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
@@ -373,11 +393,11 @@ async fn do_sync(
             .await
             .unwrap_or(0)
     };
-    match run_one_sync(user_id, db, db_pool, cursor).await {
+    match run_one_sync(user_id, ring, db, db_pool, cursor).await {
         Ok(true) => {
             // Batch was truncated — more backlog pending. Don't wait 30 s;
             // drain the remaining backlog in the same wakeup.
-            return drain_sync(user_id, db, db_pool, shutdown).await;
+            return drain_sync(user_id, ring, db, db_pool, shutdown).await;
         }
         _ => false,
     }
@@ -385,13 +405,19 @@ async fn do_sync(
 
 async fn run_one_sync(
     user_id: i32,
+    ring: &Arc<hopnet_crypto::KeyRing>,
     db: &Arc<tokio::sync::Mutex<SidecarDb>>,
     db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     cursor: u64,
 ) -> Result<bool, ()> {
     let batch = match tokio::task::spawn_blocking({
         let db_pool = db_pool.clone();
-        move || query::read_photo_changes(&db_pool, user_id, cursor)
+        let ring = ring.clone();
+        move || {
+            let batch = query::read_photo_changes(&db_pool, user_id, cursor)?;
+            refresh_ring(&db_pool, &ring)?;
+            Ok::<_, String>(batch)
+        }
     })
     .await
     {
