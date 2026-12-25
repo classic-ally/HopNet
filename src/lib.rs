@@ -35,6 +35,7 @@ pub mod photos_host;
 pub mod projections;
 pub mod reference_providers;
 pub mod regenesis;
+pub mod rekey;
 pub mod seed_guard;
 pub mod setup;
 pub mod shares;
@@ -131,6 +132,8 @@ pub struct AppState {
     /// each must be able to rejoin independently.
     pub epoch_join_inflight: Arc<std::sync::atomic::AtomicBool>,
     pub photos_host: Arc<photos::PhotosHost>,
+    /// The per-user re-key workers (RFC-028 Phase 3).
+    pub rekey: Arc<rekey::RekeyHost>,
     /// The MAIN multi-thread runtime's handle, captured at startup.
     /// Host-side background work scheduled from consensus apply
     /// (`HostWorkScheduler`) spawns here — apply runs on the consensus
@@ -199,6 +202,12 @@ impl AppState {
         Ok(entry)
     }
 
+    /// Give a user a session, and start the re-key worker it feeds.
+    pub async fn open_session(&self, user_id: i32, session: auth::SessionEntry) {
+        self.session_store.write().await.insert(user_id, session);
+        self.rekey.start(self, user_id).await;
+    }
+
     /// Drop a user's session, and the photos workers holding its keys, unless
     /// a session of generation `newest` replaced it meanwhile.
     pub(crate) async fn drop_stale_session(&self, user_id: i32, newest: u32) {
@@ -210,6 +219,7 @@ impl AppState {
             store.remove(&user_id);
             drop(store);
             self.photos_host.shutdown(user_id).await;
+            self.rekey.poke(user_id).await;
         }
     }
 }
@@ -241,10 +251,23 @@ pub fn assert_projection_registrations() {
             );
         }
     }
-    for f in crate::storage_host::handlers::TX_FUNCTIONS {
+    for f in crate::storage_host::handlers::TX_FUNCTIONS
+        .iter()
+        .chain(crate::rekey::handlers::TX_FUNCTIONS)
+    {
         assert!(
             DISPATCH_TABLE.contains_key(f),
-            "storage handler '{f}' missing from dispatch table — inventory registration dropped at link time"
+            "host handler '{f}' missing from dispatch table — inventory registration dropped at link time"
+        );
+    }
+    let grant_holders = crate::projections::manifests()
+        .iter()
+        .flat_map(|p| p.grant_holders())
+        .chain(crate::rekey::holders::GRANT_HOLDERS);
+    for holder in grant_holders {
+        assert!(
+            hopnet_projection::rekey::holder(holder).is_some(),
+            "grant holder '{holder}' missing: a key could retire while its grants still need it"
         );
     }
     let providers =

@@ -760,7 +760,7 @@ async fn post_library_invite(
     submit_library_tx(&state, uid, "library_invite", bytes).await?;
 
     // Fire pre-staging now rather than on the next 30 s tick.
-    state.photos_host.poke_converge(uid).await;
+    state.rekey.poke(uid).await;
     Ok(StatusCode::OK)
 }
 
@@ -814,7 +814,7 @@ async fn post_library_leave(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")))?;
     submit_library_tx(&state, uid, "library_remove_member", bytes).await?;
     // The convergence worker revokes the departed user's wraps lazily.
-    state.photos_host.poke_converge(uid).await;
+    state.rekey.poke(uid).await;
     Ok(StatusCode::OK)
 }
 

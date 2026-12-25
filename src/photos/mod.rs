@@ -16,9 +16,6 @@ pub struct UserSidecarState {
     pub db: Arc<tokio::sync::Mutex<SidecarDb>>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     handle: tokio::task::JoinHandle<()>,
-    converge_shutdown: tokio::sync::oneshot::Sender<()>,
-    converge_handle: tokio::task::JoinHandle<()>,
-    converge_notify: Arc<tokio::sync::Notify>,
 }
 
 pub struct PhotosHost {
@@ -58,14 +55,6 @@ impl PhotosHost {
         let state = open_sidecar_state(user_id, recipient, app_state)?;
         states.insert(user_id, state);
         Ok(())
-    }
-
-    /// Wake the user's convergence worker immediately (e.g. right after an
-    /// invite, so pre-staging doesn't wait for the next 30 s tick).
-    pub async fn poke_converge(&self, user_id: i32) {
-        if let Some(state) = self.states.read().await.get(&user_id) {
-            state.converge_notify.notify_one();
-        }
     }
 
     pub async fn disable(&self, user_id: i32) {
@@ -141,24 +130,10 @@ fn open_sidecar_state(
     let db = Arc::new(tokio::sync::Mutex::new(db));
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(sync_worker(user_id, db.clone(), db_pool, shutdown_rx));
-    // The convergence worker shares the session-key lifetime with the sync
-    // worker: both die on sign-out/disable via stop_sidecar_state.
-    let converge_notify = Arc::new(tokio::sync::Notify::new());
-    let (converge_shutdown, converge_shutdown_rx) = tokio::sync::oneshot::channel();
-    let converge_handle = tokio::spawn(converge::converge_worker(
-        user_id,
-        recipient,
-        app_state,
-        converge_notify.clone(),
-        converge_shutdown_rx,
-    ));
     Ok(UserSidecarState {
         db,
         shutdown,
         handle,
-        converge_shutdown,
-        converge_handle,
-        converge_notify,
     })
 }
 
@@ -167,14 +142,9 @@ async fn stop_sidecar_state(state: UserSidecarState) {
         db: _,
         shutdown,
         handle,
-        converge_shutdown,
-        converge_handle,
-        converge_notify: _,
     } = state;
     let _ = shutdown.send(());
-    let _ = converge_shutdown.send(());
     let _ = handle.await;
-    let _ = converge_handle.await;
 }
 
 async fn sync_worker(

@@ -21,6 +21,7 @@ pub mod http;
 pub mod model;
 pub mod paths;
 pub mod reference_provider;
+pub mod rekey;
 pub mod upload;
 
 pub use error::FileError;
@@ -37,6 +38,10 @@ impl hopnet_projection::Projection for DriveProjection {
 
     fn tx_functions(&self) -> &'static [&'static str] {
         handlers::TX_FUNCTIONS
+    }
+
+    fn grant_holders(&self) -> &'static [&'static str] {
+        rekey::GRANT_HOLDERS
     }
 
     fn snapshot_section(&self) -> Option<&'static hopnet_common::SectionSpec> {

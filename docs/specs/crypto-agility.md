@@ -688,10 +688,19 @@ Leans on I3, I5, I6, I8.
   - convergence-style: each pass diffs desired against actual state,
     submits idempotent batches (first wins), and resumes after a crash
     by diffing again; no persisted cursor
-  - generalises `converge.rs`'s `ConvergeLane` into host-wide lanes
+  - one worker per signed-in user (`src/rekey/`), started and ended with
+    their session; photos' access convergence is one of its lanes
 - **Wrap lane: same key, new recipient**
   - `open` the old grant, `seal` to the new `KeyId`, submit
     `grant_rewrap`; the old row is deleted in the same transaction
+  - every place that stores grants registers a `GrantHolder`
+    (`hopnet-projection/src/rekey.rs`), which lists, replaces and counts
+    its rows; the boot tripwire refuses to start without one, since a
+    key retires once nothing is counted under it
+  - each row names the grant it was made from, so a row whose content
+    changed meanwhile is left alone
+  - validators check who may move what where, not that the new grant
+    holds the same key: no one but the holder can
   - triggered by a new user, mesh, or library generation, and by a
     suite becoming writable
   - metadata only; bounds what a future harvester finds in live state
@@ -862,7 +871,8 @@ three consecutive releases.
     `device_tokens.root_generation`), reads and signature checks under any
     live key, sessions, tokens and devices tied to a generation [x]
   - group keys in storage, the mesh key moved in as generation 0 [x]
-  - `grant_rewrap` and its worker [ ]
+  - `grant_rewrap` and its worker, over storage's and the drive's grants [x];
+    over photos' [ ]
   - rotating a passphrase, retirement, devices [ ]
   - library group recipient and removal rotation [ ]
   - compromise rotation: blob lane, path rewrite [ ]

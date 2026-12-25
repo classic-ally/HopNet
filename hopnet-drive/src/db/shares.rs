@@ -142,17 +142,16 @@ pub fn get_incoming_share_count(
 }
 
 pub fn get_incoming_share_by_id(
-    db_tx: &rusqlite::Transaction,
+    conn: &rusqlite::Connection,
     share_id: &CustomUUID,
 ) -> Result<Option<IncomingShareRow>, DatabaseError> {
-    db_tx
-        .query_row(
-            &format!("SELECT {INCOMING_SHARE_COLUMNS} FROM incoming_shares WHERE id = ?"),
-            params![share_id],
-            incoming_share_from_row,
-        )
-        .optional()
-        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
+    conn.query_row(
+        &format!("SELECT {INCOMING_SHARE_COLUMNS} FROM incoming_shares WHERE id = ?"),
+        params![share_id],
+        incoming_share_from_row,
+    )
+    .optional()
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
 pub fn delete_incoming_share(
@@ -242,6 +241,52 @@ pub fn get_sharers_for_data_block(
     data_block_id: &CustomUUID,
 ) -> Result<Vec<i32>, DatabaseError> {
     get_sharers_for_data_block_conn(db_tx, data_block_id)
+}
+
+/// Every share waiting for `recipient_id`, oldest first.
+pub fn pending_shares_to(
+    conn: &rusqlite::Connection,
+    recipient_id: i32,
+) -> Result<Vec<IncomingShareRow>, DatabaseError> {
+    conn.prepare_cached(&format!(
+        "SELECT {INCOMING_SHARE_COLUMNS} FROM incoming_shares WHERE recipient_id = ? ORDER BY id"
+    ))
+    .and_then(|mut stmt| {
+        stmt.query_map([recipient_id], incoming_share_from_row)?
+            .collect()
+    })
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
+}
+
+/// Replace a pending share's file access with one to another of its
+/// recipient's keys.
+pub fn set_file_access(
+    db_tx: &rusqlite::Transaction,
+    share_id: &CustomUUID,
+    access: &hopnet_storage::BlobAccess,
+) -> Result<(), DatabaseError> {
+    db_tx
+        .execute(
+            "UPDATE incoming_shares SET file_access = ? WHERE id = ?",
+            params![encode_file_access(access)?, share_id],
+        )
+        .map(|_| ())
+        .map_err(|e| DatabaseError::classified(&e, DatabaseError::ProcessingError))
+}
+
+/// The same for its display name's grant.
+pub fn set_display_name_grant(
+    db_tx: &rusqlite::Transaction,
+    share_id: &CustomUUID,
+    grant: &hopnet_crypto::Grant,
+) -> Result<(), DatabaseError> {
+    db_tx
+        .execute(
+            "UPDATE incoming_shares SET display_name_grant = ? WHERE id = ?",
+            params![grant, share_id],
+        )
+        .map(|_| ())
+        .map_err(|e| DatabaseError::classified(&e, DatabaseError::ProcessingError))
 }
 
 /// Get pending incoming_shares for a data_block.

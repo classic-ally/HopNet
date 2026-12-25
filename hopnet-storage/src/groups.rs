@@ -152,6 +152,37 @@ pub fn grant_to(
     Ok(None)
 }
 
+/// The group keys granted to `recipient`, with their grants.
+pub fn grants_to(
+    conn: &Connection,
+    recipient: &KeyId,
+) -> Result<Vec<(GroupKey, Grant)>, StorageError> {
+    conn.prepare_cached(
+        "SELECT k.kind, k.group_id, k.generation, k.public_key, k.retired_height, a.grant
+         FROM group_key_access a JOIN group_keys k ON k.key_id = a.group_key_id
+         WHERE a.recipient_key_id = ?1 ORDER BY a.rowid",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([recipient], |r| Ok((group_key_row(r)?, r.get(5)?)))?
+            .collect()
+    })
+    .map_err(db_err("group grants"))
+}
+
+/// Take back the grant of `group_key` to `recipient`.
+pub fn remove_grant(
+    conn: &Connection,
+    group_key: &KeyId,
+    recipient: &KeyId,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM group_key_access WHERE group_key_id = ?1 AND recipient_key_id = ?2",
+        [group_key, recipient],
+    )
+    .map(|_| ())
+    .map_err(db_err("remove group grant"))
+}
+
 /// Every group key granted to one of `member`'s keys, opened. A grant that
 /// does not open is left out: it is another grant's loss, not this one's.
 pub fn open_granted(

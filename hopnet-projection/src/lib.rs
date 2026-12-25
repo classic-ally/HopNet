@@ -15,6 +15,7 @@
 pub mod barriers;
 pub mod dbstats;
 pub mod host;
+pub mod rekey;
 pub mod user_keys;
 
 pub use host::{
@@ -402,6 +403,14 @@ pub trait Projection: Send + Sync {
     /// S2 removed the per-projection installer.)
     /// Default: empty (a projection with no consensus tables).
     fn tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The [`rekey::GrantHolder`]s this projection registers via inventory:
+    /// one for each place it stores grants. The boot tripwire asserts each
+    /// is present, because a key whose grants go uncounted would retire
+    /// while they still need it. Default: no grants.
+    fn grant_holders(&self) -> &'static [&'static str] {
         &[]
     }
 

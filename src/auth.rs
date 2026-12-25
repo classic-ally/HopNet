@@ -243,11 +243,7 @@ pub async fn sign_in(
     #[cfg(all(target_os = "macos", feature = "gui", not(debug_assertions)))]
     let keychain_secret = session.custody.keychain_secret();
 
-    // Insert into session store
-    {
-        let mut store = app_state.session_store.write().await;
-        store.insert(db_user.user_id, session);
-    }
+    app_state.open_session(db_user.user_id, session).await;
 
     // Resume any stranded import owned by this node for this user.
     tokio::spawn(hopnet_takeout::jobs::maybe_resume_for_user(
@@ -354,6 +350,7 @@ pub async fn sign_out(
 
     app_state.session_store.write().await.remove(&uid);
     app_state.photos_host.shutdown(uid).await;
+    app_state.rekey.poke(uid).await;
     StatusCode::OK
 }
 

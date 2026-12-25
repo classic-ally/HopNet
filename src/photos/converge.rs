@@ -1,9 +1,8 @@
-//! Shared-library access convergence worker (RFC-011 Phase 3).
+//! Shared-library access convergence (RFC-011 Phase 3): a lane of the re-key
+//! worker ([`crate::rekey`]), which every signed-in user has.
 //!
-//! One per signed-in user, spawned beside the sidecar sync worker and
-//! sharing its lifetime (the session key is the capability — no session,
-//! no unwrapping). Each pass computes, per library the user belongs to,
-//! the delta between the ASSERTED access set (members ∪ pending
+//! Each pass computes, per library the user belongs to, the delta between
+//! the ASSERTED access set (members ∪ pending
 //! invitees) and the access rows that actually exist, then converges:
 //!
 //! - missing wraps → unwrap own, rewrap for the target, submit
@@ -17,12 +16,6 @@
 //! makes the first pass immediate. A rejected tx means consensus state
 //! moved under the pass — log and let the next tick re-derive, never
 //! retry the same batch.
-//!
-//! The loop iterates [`ConvergeLane`]s. Today there is only `Access`
-//! (row convergence). A future `Keys` lane — rotate file keys after a
-//! kick so remembered keys stop decrypting new fetches — slots in here
-//! without changing the tick, batch, or tx shape. Deliberately designed,
-//! deliberately not built (rewrap-only revocation is the accepted v1).
 
 use std::sync::Arc;
 
@@ -34,63 +27,28 @@ use hopnet_photos_core::dispatch::PhotoDispatch;
 
 use super::dispatch_local::Submitter;
 
-/// The convergence dimensions. `Access` converges rows toward the
-/// assertion; a future `Keys` variant converges key generations.
-enum ConvergeLane {
-    Access,
-}
-
-const LANES: &[ConvergeLane] = &[ConvergeLane::Access];
-
 /// Grant batch cap per tx — mirrors the sync batch limit.
 const GRANT_BATCH: u32 = 500;
 /// Full-pass cap per tick: a pass that still finds work after this many
 /// rounds yields to the next tick (drain_sync precedent).
 const MAX_ROUNDS: usize = 200;
 
-pub(super) async fn converge_worker(
-    user_id: i32,
-    recipient: Arc<dyn hopnet_crypto::Custody>,
-    app_state: crate::AppState,
-    notify: Arc<tokio::sync::Notify>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
-) {
-    // Immediate first pass — a fresh enable may already owe grants.
-    run_passes(user_id, &*recipient, &app_state).await;
-
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval.tick().await;
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => return,
-            _ = notify.notified() => run_passes(user_id, &*recipient, &app_state).await,
-            _ = interval.tick() => run_passes(user_id, &*recipient, &app_state).await,
-        }
-    }
-}
-
-async fn run_passes(
+/// Bring the access rows of the user's libraries in line with who belongs to
+/// them.
+pub(crate) async fn converge(
     user_id: i32,
     recipient: &dyn hopnet_crypto::Custody,
     app_state: &crate::AppState,
 ) {
-    for lane in LANES {
-        match lane {
-            ConvergeLane::Access => {
-                for round in 0..MAX_ROUNDS {
-                    match access_pass(user_id, recipient, app_state).await {
-                        Ok(true) => continue, // submitted work — re-derive
-                        Ok(false) => break,   // converged
-                        Err(e) => {
-                            // State moved (kick/leave race) or transient DB
-                            // trouble — next tick re-derives from scratch.
-                            tracing::debug!(%user_id, round, "photos converge pass: {e}");
-                            break;
-                        }
-                    }
-                }
+    for round in 0..MAX_ROUNDS {
+        match access_pass(user_id, recipient, app_state).await {
+            Ok(true) => continue, // submitted work: re-derive
+            Ok(false) => break,   // converged
+            Err(e) => {
+                // State moved (kick/leave race) or transient DB trouble:
+                // the next tick re-derives from scratch.
+                tracing::debug!(%user_id, round, "photos converge pass: {e}");
+                break;
             }
         }
     }

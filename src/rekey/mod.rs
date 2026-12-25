@@ -1,0 +1,276 @@
+//! Re-keying (RFC-028 §Re-Key): one background worker per signed-in user,
+//! moving what they can open to where it should be sealed.
+//!
+//! Only a session holds the keys, so the worker lives as long as the user has
+//! one: it is started with the session, takes its keys from the session store
+//! on every pass, and ends when the session is gone. Each pass derives its
+//! work from the database and nothing is remembered between passes, so a
+//! crash, a rejected transaction, or the same user signed in on another node
+//! costs a repeated batch at most.
+//!
+//! Lanes:
+//! - **Grants** to a key that has a newer generation move to the newest, in
+//!   every [`hopnet_projection::rekey::GrantHolder`].
+//! - **Photo library access** follows membership ([`crate::photos::converge`]).
+
+pub mod handlers;
+pub mod holders;
+pub mod routes;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hopnet_crypto::{Custody, KeyId, KeyRing, PublicKeyBundle, UserCustody};
+use hopnet_photos_core::dispatch::PhotoDispatch;
+use hopnet_projection::rekey::{self, GrantHolder};
+use hopnet_projection::user_keys;
+use hopnet_storage::groups;
+use rusqlite::Connection;
+use tokio::sync::{Mutex, Notify};
+
+use crate::AppState;
+use crate::db::DatabaseError;
+use crate::photos::dispatch_local::Submitter;
+use handlers::{GrantRewrapPayload, RewrappedRow, grant_digest};
+
+/// Grants per transaction: about 90 KB of X25519 ones, 700 KB of hybrid ones.
+const BATCH: u32 = 500;
+/// Batches before a pass gives the other lanes a turn.
+const MAX_BATCHES: usize = 200;
+const TICK: Duration = Duration::from_secs(30);
+
+/// The running workers, by user, each with its wake-up.
+#[derive(Default)]
+pub struct RekeyHost {
+    workers: Mutex<HashMap<i32, Arc<Notify>>>,
+}
+
+impl RekeyHost {
+    /// Run a worker for a user who has just been given a session, or wake the
+    /// one they have.
+    pub async fn start(&self, app_state: &AppState, user_id: i32) {
+        let mut workers = self.workers.lock().await;
+        if let Some(wake) = workers.get(&user_id) {
+            wake.notify_one();
+            return;
+        }
+        let wake = Arc::new(Notify::new());
+        workers.insert(user_id, wake.clone());
+        app_state
+            .runtime
+            .spawn(worker(app_state.clone(), user_id, wake));
+    }
+
+    /// Wake the user's worker: there is work, or their session ended.
+    pub async fn poke(&self, user_id: i32) {
+        if let Some(wake) = self.workers.lock().await.get(&user_id) {
+            wake.notify_one();
+        }
+    }
+
+    /// The keys to work with. None = the session is gone, and with it this
+    /// worker's place: both under one lock, so that a session opened meanwhile
+    /// starts another.
+    async fn custody_or_leave(
+        &self,
+        app_state: &AppState,
+        user_id: i32,
+    ) -> Option<Arc<UserCustody>> {
+        let mut workers = self.workers.lock().await;
+        let custody = app_state
+            .session_store
+            .read()
+            .await
+            .get(&user_id)
+            .filter(|session| session.expires_at > chrono::Utc::now())
+            .map(|session| session.custody.clone());
+        if custody.is_none() {
+            workers.remove(&user_id);
+        }
+        custody
+    }
+}
+
+async fn worker(app_state: AppState, user_id: i32, wake: Arc<Notify>) {
+    while let Some(custody) = app_state.rekey.custody_or_leave(&app_state, user_id).await {
+        let more = match pass(&app_state, user_id, custody).await {
+            Ok(more) => more,
+            Err(e) => {
+                // The state moved under the pass, or the mesh is not taking
+                // transactions. The next one starts from what is there then.
+                tracing::debug!(%user_id, "re-key pass: {e}");
+                false
+            }
+        };
+        if !more {
+            // Either way it is time to look again.
+            let _ = tokio::time::timeout(TICK, wake.notified()).await;
+        }
+    }
+}
+
+/// One turn of every lane. True = there is more to do right away.
+async fn pass(
+    app_state: &AppState,
+    user_id: i32,
+    custody: Arc<UserCustody>,
+) -> Result<bool, String> {
+    let ring = Arc::new(KeyRing::new(custody));
+    let moves = {
+        let ring = ring.clone();
+        blocking(app_state, move |conn| {
+            ring.set_groups(
+                groups::open_granted(conn, &**ring.user())
+                    .map_err(|e| DatabaseError::of_storage(e, DatabaseError::RecallError))?,
+            );
+            moves(conn, user_id, &ring)
+        })
+        .await?
+    };
+    let more = move_grants(app_state, user_id, &ring, moves).await?;
+    crate::photos::converge::converge(user_id, &*ring, app_state).await;
+    Ok(more)
+}
+
+/// A key to empty, and the newer one its grants go to.
+#[derive(Debug, Clone, PartialEq)]
+struct Move {
+    from: KeyId,
+    to: PublicKeyBundle,
+}
+
+/// Every older key `ring` can open, of the user and of their groups.
+fn moves(conn: &Connection, user_id: i32, ring: &KeyRing) -> Result<Vec<Move>, DatabaseError> {
+    let recall = |e| DatabaseError::of_storage(e, DatabaseError::RecallError);
+    let held = ring.key_ids();
+    let mut moves = Vec::new();
+
+    let keys = user_keys::kem_keys(conn, user_id)?;
+    if let Some((newest, older)) = keys.split_first() {
+        moves.extend(
+            older
+                .iter()
+                .map(|key| key.public_key.key_id())
+                .filter(|id| held.contains(id))
+                .map(|from| Move {
+                    from,
+                    to: newest.public_key.clone(),
+                }),
+        );
+    }
+
+    for from in held {
+        let Some(key) = groups::key(conn, &from).map_err(recall)? else {
+            continue; // a key of the user's own
+        };
+        let newest = groups::newest_key(conn, &key.group).map_err(recall)?;
+        if let Some(newest) = newest
+            && newest.generation > key.generation
+            && ring.group(&newest.public_key.key_id()).is_some()
+        {
+            moves.push(Move {
+                from,
+                to: newest.public_key,
+            });
+        }
+    }
+    Ok(moves)
+}
+
+/// The next transaction of one move, and how many of the rows it looked at do
+/// not open. None = the holder has nothing more.
+fn next_batch(
+    conn: &Connection,
+    holder: &dyn GrantHolder,
+    ring: &KeyRing,
+    step: &Move,
+    skip: u32,
+) -> Result<Option<(GrantRewrapPayload, u32)>, DatabaseError> {
+    let held = holder.list(conn, &step.from, BATCH, skip)?;
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let looked_at = held.len();
+    let mut rows = Vec::with_capacity(looked_at);
+    for old in held {
+        match ring.rewrap(&old.grant, &old.domain, &old.id, &step.to) {
+            Ok(grant) => rows.push(RewrappedRow {
+                row: old.row,
+                was: grant_digest(&old.grant),
+                grant,
+            }),
+            Err(e) => tracing::warn!(
+                "{} grant {} to {:?} does not open: {e}",
+                holder.name(),
+                hex::encode(&old.row),
+                step.from
+            ),
+        }
+    }
+    let unreadable = (looked_at - rows.len()) as u32;
+    let payload = GrantRewrapPayload {
+        holder: holder.name().to_string(),
+        from: step.from,
+        to: step.to.key_id(),
+        rows,
+    };
+    Ok(Some((payload, unreadable)))
+}
+
+async fn move_grants(
+    app_state: &AppState,
+    user_id: i32,
+    ring: &Arc<KeyRing>,
+    moves: Vec<Move>,
+) -> Result<bool, String> {
+    let submitter = Submitter::new(Arc::new(app_state.clone()), user_id);
+    let mut batches = 0;
+    for step in moves {
+        for holder in rekey::holders() {
+            // Grants that do not open stay where they are, and stay counted.
+            let mut skip = 0;
+            loop {
+                if batches == MAX_BATCHES {
+                    return Ok(true);
+                }
+                let (ring, step) = (ring.clone(), step.clone());
+                let batch = blocking(app_state, move |conn| {
+                    next_batch(conn, holder, &ring, &step, skip)
+                })
+                .await?;
+                let Some((payload, unreadable)) = batch else {
+                    break;
+                };
+                skip += unreadable;
+                if payload.rows.is_empty() {
+                    continue;
+                }
+                let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
+                    .map_err(|e| format!("encode: {e}"))?;
+                submitter
+                    .submit_transaction("grant_rewrap", bytes)
+                    .await
+                    .map_err(|e| format!("{} batch refused: {e}", holder.name()))?;
+                batches += 1;
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Run `work` on a blocking thread with a connection of the pool.
+async fn blocking<T: Send + 'static>(
+    app_state: &AppState,
+    work: impl FnOnce(&Connection) -> Result<T, DatabaseError> + Send + 'static,
+) -> Result<T, String> {
+    let pool = app_state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| format!("pool: {e}"))?;
+        work(&conn).map_err(|e| format!("{e:?}"))
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?
+}

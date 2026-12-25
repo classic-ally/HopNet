@@ -71,6 +71,49 @@ pub fn holds_kem_key(conn: &Connection, user_id: i32, key: &KeyId) -> Result<boo
     Ok(kem_key_ids(conn, user_id)?.contains(key))
 }
 
+/// One of a user's `kem` keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KemKey {
+    pub generation: u32,
+    pub public_key: PublicKeyBundle,
+    /// Not revoked: new grants to it are accepted.
+    pub live: bool,
+}
+
+/// Every `kem` key `user_id` ever had, newest first.
+pub fn kem_keys(conn: &Connection, user_id: i32) -> Result<Vec<KemKey>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT generation, public_key, revoked_height IS NULL FROM user_keys
+         WHERE user_id = ?1 AND purpose = 'kem' ORDER BY generation DESC",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([user_id], |r| {
+            Ok(KemKey {
+                generation: r.get(0)?,
+                public_key: r.get(1)?,
+                live: r.get(2)?,
+            })
+        })?
+        .collect()
+    })
+    .map_err(|e| recall("kem keys", user_id, &e))
+}
+
+/// Whose `kem` key `key` is, and of which generation.
+pub fn kem_key_owner(conn: &Connection, key: &KeyId) -> Result<Option<(i32, u32)>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT user_id, generation FROM user_keys WHERE key_id = ?1 AND purpose = 'kem'",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    })
+    .map_err(|e| {
+        tracing::error!("owner of {key:?} failed: {e}");
+        DatabaseError::classified(&e, DatabaseError::RecallError)
+    })
+}
+
 /// A user's grant of a blob's key, under whichever of their keys it was
 /// sealed to, newest first. None = the user cannot read the blob.
 pub fn blob_access(

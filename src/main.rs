@@ -596,6 +596,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 runtime: tokio::runtime::Handle::current(),
                 change_tx: tokio::sync::broadcast::channel(16).0,
                 photos_host: Arc::new(photos::PhotosHost::new()),
+                rekey: Arc::default(),
             };
 
             // Epoch identity + restart listener (RFC-019 S6). The pool
@@ -678,11 +679,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                                 .ok()
                             });
                         if let Some(session) = session {
-                            app_state
-                                .session_store
-                                .write()
-                                .await
-                                .insert(kc_user_id, session);
+                            app_state.open_session(kc_user_id, session).await;
                             tracing::info!("Loaded owner session from keychain (auto-login ready)");
                             tokio::spawn(hopnet_takeout::jobs::maybe_resume_for_user(
                                 takeout_host::takeout_state(&app_state),
@@ -1013,6 +1010,7 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 .merge(photos::routes::router(app_state.clone()))
                 .nest("/admin", admin::routes::admin_routes())
                 .nest("/views", views::routes::router())
+                .nest("/rekey", hopnet::rekey::routes::router())
                 .route("/logout", post(auth::sign_out))
                 // Registered BEFORE the auth layer on purpose: axum's
                 // `Router::layer` only wraps routes added before the call,

@@ -1456,6 +1456,44 @@ pub fn get_blob_access(
     .map_err(db_err("query blob access"))
 }
 
+/// Up to `limit` wraps addressed to `recipient`, oldest row first, passing
+/// over the first `skip`.
+pub fn blob_access_to(
+    conn: &rusqlite::Connection,
+    recipient: &KeyId,
+    limit: u32,
+    skip: u32,
+) -> Result<Vec<BlobAccess>, StorageError> {
+    conn.prepare_cached(
+        "SELECT blob_id, grant FROM blob_access WHERE recipient_key_id = ?
+         ORDER BY rowid LIMIT ? OFFSET ?",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map(params![recipient, limit, skip], |row| {
+            Ok(BlobAccess {
+                blob_id: row.get(0)?,
+                grant: row.get(1)?,
+            })
+        })?
+        .collect()
+    })
+    .map_err(db_err("blob access by recipient"))
+}
+
+/// How many blobs are wrapped to `recipient`.
+pub fn count_blob_access_to(
+    conn: &rusqlite::Connection,
+    recipient: &KeyId,
+) -> Result<u64, StorageError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM blob_access WHERE recipient_key_id = ?",
+        [recipient],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count.max(0) as u64)
+    .map_err(db_err("count blob access by recipient"))
+}
+
 /// Blobs never confirmed (`placement_height IS NULL`), ignoring any drain
 /// limit — the operator drain's backlog figure and the pane's unplaced
 /// count.

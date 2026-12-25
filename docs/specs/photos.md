@@ -749,8 +749,8 @@ thousand photos and made the join race (photos added between wrap
 computation and commit) unfixable handler-side, since validators hold no
 member key and cannot wrap.
 
-**The convergence worker** runs per signed-in user beside the sidecar sync
-worker (same session-key lifetime — no session, no unwrapping). Each 30 s
+**The convergence worker** is a lane of the per-user re-key worker
+(it lives as long as the session: no session, no unwrapping). Each 30 s
 tick (or an immediate poke from the invite route), per library the user
 belongs to:
 

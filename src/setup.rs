@@ -335,13 +335,7 @@ pub async fn post_setup(
                 chrono::Utc::now() + chrono::Duration::hours(876000),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            {
-                app_state
-                    .session_store
-                    .write()
-                    .await
-                    .insert(user_id, session);
-            }
+            app_state.open_session(user_id, session).await;
 
             // Mark setup complete — the peer directory switches to strict mode
             app_state

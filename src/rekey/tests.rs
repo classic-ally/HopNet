@@ -1,0 +1,413 @@
+use hopnet_common::CustomUUID;
+use hopnet_crypto::{Grant, GroupCustody, GroupKind, SymKey, UserCustody, WrapDomain, seal};
+use hopnet_projection::{NullNotifier, NullScheduler};
+use hopnet_storage::groups::GroupRef;
+use hopnet_storage::{BlobAccess, GroupGrant, store};
+use rusqlite::params;
+
+use super::routes::status;
+use super::*;
+use crate::consensus::tests::{create_test_app_state, insert_test_user};
+use crate::db::roots;
+use crate::db::roots::tests::{IDENTITY, insert_user, rotate, rotated_custody};
+use crate::handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
+
+const SENDER: i32 = 99;
+
+fn submit(conn: &mut Connection, user_id: i32, payload: &GrantRewrapPayload) -> HandlerResult {
+    let payload = bincode::serde::encode_to_vec(payload, bincode::config::standard()).unwrap();
+    let meta = TxMeta {
+        function: "grant_rewrap",
+        payload: &payload,
+        submitter_node: 1,
+        user_id: Some(user_id),
+    };
+    let ctx = HandlerCtx {
+        fragments_dir: "",
+        node_id: Some(1),
+        height: 10,
+        notifier: &NullNotifier,
+        work: &NullScheduler,
+    };
+    let tx = conn.transaction().unwrap();
+    handlers::GrantRewrapHandler.process(&meta, true, &ctx, &tx)?;
+    tx.commit().unwrap();
+    Ok(())
+}
+
+/// What the worker does, with each batch applied as soon as it is made.
+fn run_worker(conn: &mut Connection, user_id: i32, custody: UserCustody) {
+    let ring = ring(conn, custody);
+    for step in moves(conn, user_id, &ring).unwrap() {
+        for holder in rekey::holders() {
+            let mut skip = 0;
+            while let Some((payload, unreadable)) =
+                next_batch(conn, holder, &ring, &step, skip).unwrap()
+            {
+                skip += unreadable;
+                submit(conn, user_id, &payload).unwrap();
+            }
+        }
+    }
+}
+
+fn ring(conn: &Connection, custody: UserCustody) -> KeyRing {
+    let ring = KeyRing::new(Arc::new(custody));
+    ring.set_groups(groups::open_granted(conn, &**ring.user()).unwrap());
+    ring
+}
+
+/// A blob whose key is granted to `to`.
+fn add_blob(conn: &mut Connection, key: &SymKey, to: &PublicKeyBundle) -> CustomUUID {
+    let id = CustomUUID::new(None);
+    conn.execute(
+        "INSERT INTO data_blocks (id, file_hash, fragment_count, added_bytes, file_size)
+         VALUES (?1, X'00', 1, 0, 1)",
+        [&id],
+    )
+    .unwrap();
+    let grant = seal(&WrapDomain::BLOB, id.as_bytes(), key, to).unwrap();
+    let tx = conn.transaction().unwrap();
+    let access = BlobAccess {
+        blob_id: id.clone(),
+        grant,
+    };
+    store::apply_blob_access_add(&tx, &[access]).unwrap();
+    tx.commit().unwrap();
+    id
+}
+
+fn blob_grant(conn: &Connection, blob: &CustomUUID, to: &PublicKeyBundle) -> Option<Grant> {
+    store::get_blob_access(conn, blob, &to.key_id())
+        .unwrap()
+        .map(|access| access.grant)
+}
+
+fn add_group(conn: &Connection, generation: u32, member: &PublicKeyBundle) -> GroupCustody {
+    let group = GroupCustody::generate(GroupKind::Mesh);
+    groups::insert_key(conn, &GroupRef::mesh(), generation, &group.public_key(), 1).unwrap();
+    let grant = GroupGrant {
+        group_key: group.public_key().key_id(),
+        grant: group.grant_to(member).unwrap(),
+    };
+    groups::insert_grant(conn, &grant).unwrap();
+    group
+}
+
+/// A share of `blob` waiting for `recipient`, as `share_file` stores it.
+fn add_share(
+    conn: &mut Connection,
+    blob: &CustomUUID,
+    key: &SymKey,
+    recipient: i32,
+    to: &PublicKeyBundle,
+) -> CustomUUID {
+    let id = CustomUUID::new(None);
+    let (display_name_grant, encrypted_display_name) =
+        hopnet_drive::display_name::seal("notes.txt", &id, to).unwrap();
+    let share = hopnet_drive::envelopes::ShareFilePayload {
+        id: id.clone(),
+        data_block_id: blob.clone(),
+        sender_id: SENDER,
+        recipient_id: recipient,
+        file_access: BlobAccess {
+            blob_id: blob.clone(),
+            grant: seal(&WrapDomain::BLOB, blob.as_bytes(), key, to).unwrap(),
+        },
+        display_name_grant,
+        encrypted_display_name,
+    };
+    let tx = conn.transaction().unwrap();
+    hopnet_drive::db::shares::insert_incoming_share(&tx, &share).unwrap();
+    tx.commit().unwrap();
+    id
+}
+
+// Impact: the older root is destroyed once nothing is counted under it, so
+// whatever this leaves behind uncounted is lost.
+// Should: move every grant of the user's to their newest key, each still
+// opening to the key it held, and report nothing left.
+// Should not: touch another user's grants.
+#[test]
+fn everything_moves_to_the_newest_key() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let old = UserCustody::from_keychain(&IDENTITY).kem_key();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    insert_test_user(&conn, SENDER);
+    let stranger = user_keys::kem_key(&conn, SENDER).unwrap().unwrap();
+
+    let (key, shared_key) = (SymKey::generate(), SymKey::generate());
+    let blob = add_blob(&mut conn, &key, &old);
+    let shared = add_blob(&mut conn, &shared_key, &stranger);
+    let share = add_share(&mut conn, &shared, &shared_key, user, &old);
+    let mesh = add_group(&conn, 0, &old);
+    rotate(&mut conn, user);
+    let before = status(&conn, user).unwrap();
+    let left = serde_json::to_value(&before).unwrap();
+    assert_eq!(
+        left,
+        serde_json::json!({"generation": 1, "older": [{"generation": 0, "remaining":
+            {"blob": 1, "drive_share": 1, "drive_share_name": 1, "group_key": 1}}]})
+    );
+
+    run_worker(&mut conn, user, rotated_custody());
+
+    let left = serde_json::to_value(status(&conn, user).unwrap()).unwrap();
+    assert_eq!(left["older"][0]["remaining"], serde_json::json!({}));
+    let custody = rotated_custody();
+    let new = custody.kem_key();
+    let moved = blob_grant(&conn, &blob, &new).unwrap();
+    let opened = custody.open(&moved, &WrapDomain::BLOB, blob.as_bytes());
+    assert_eq!(opened.unwrap().expose_bytes(), key.expose_bytes());
+
+    let row = hopnet_drive::db::shares::get_incoming_share_by_id(&conn, &share)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.file_access.recipient(), new.key_id());
+    let opened = custody.open(&row.file_access.grant, &WrapDomain::BLOB, shared.as_bytes());
+    assert_eq!(opened.unwrap().expose_bytes(), shared_key.expose_bytes());
+    let name = hopnet_drive::display_name::open(&row.display_name, &share, &custody);
+    assert_eq!(name.unwrap(), "notes.txt");
+
+    let ring = ring(&conn, custody);
+    assert!(ring.group(&mesh.public_key().key_id()).is_some());
+    assert!(blob_grant(&conn, &shared, &stranger).is_some());
+}
+
+// Impact: a name sealed before RFC-028 has no grant to move, and only
+// generation 0's key reads it.
+// Should: keep generation 0 counted while such a share is pending.
+#[test]
+fn an_old_display_name_holds_generation_0() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let identity = UserCustody::from_keychain(&IDENTITY);
+    let old = identity.kem_key();
+    let user = insert_user(&mut conn, &identity);
+    insert_test_user(&conn, SENDER);
+    let key = SymKey::generate();
+    let blob = add_blob(&mut conn, &key, &old);
+    let share = add_share(&mut conn, &blob, &key, user, &old);
+    conn.execute(
+        "UPDATE incoming_shares SET display_name_grant = NULL, display_ephemeral_pubkey = X'01'
+         WHERE id = ?1",
+        [&share],
+    )
+    .unwrap();
+    rotate(&mut conn, user);
+
+    run_worker(&mut conn, user, rotated_custody());
+
+    let left = serde_json::to_value(status(&conn, user).unwrap()).unwrap();
+    assert_eq!(
+        left["older"][0]["remaining"],
+        serde_json::json!({"drive_share_name": 1})
+    );
+}
+
+// Impact: the batch is made from what a node saw a moment ago; the grant it
+// would write over may by now be for other content, with another key.
+// Should: leave a row alone whose grant changed since, and accept the batch.
+#[test]
+fn a_row_that_changed_meanwhile_is_left_alone() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let old = UserCustody::from_keychain(&IDENTITY).kem_key();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    let blob = add_blob(&mut conn, &SymKey::generate(), &old);
+    rotate(&mut conn, user);
+    let ring = ring(&conn, rotated_custody());
+    let step = moves(&conn, user, &ring).unwrap().remove(0);
+    let holder = rekey::holder("blob").unwrap();
+    let (payload, _) = next_batch(&conn, holder, &ring, &step, 0).unwrap().unwrap();
+
+    let newer = seal(
+        &WrapDomain::BLOB,
+        blob.as_bytes(),
+        &SymKey::generate(),
+        &old,
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE blob_access SET grant = ?1 WHERE blob_id = ?2",
+        params![newer, blob],
+    )
+    .unwrap();
+    submit(&mut conn, user, &payload).unwrap();
+
+    assert_eq!(blob_grant(&conn, &blob, &old), Some(newer));
+    assert_eq!(blob_grant(&conn, &blob, &ring.kem_key()), None);
+}
+
+// Impact: without these checks anyone could swap a user's grants for ones
+// that open to nothing.
+// Should: refuse a move by another user, to an older key, to a revoked key,
+// with a grant to some other key, or in a holder nobody knows.
+#[test]
+fn a_move_that_is_not_the_users_to_make_is_refused() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let old = UserCustody::from_keychain(&IDENTITY).kem_key();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    insert_test_user(&conn, SENDER);
+    let stranger = user_keys::kem_key(&conn, SENDER).unwrap().unwrap();
+    let blob = add_blob(&mut conn, &SymKey::generate(), &old);
+    rotate(&mut conn, user);
+    let ring = ring(&conn, rotated_custody());
+    let step = moves(&conn, user, &ring).unwrap().remove(0);
+    let holder = rekey::holder("blob").unwrap();
+    let (good, _) = next_batch(&conn, holder, &ring, &step, 0).unwrap().unwrap();
+
+    let refused = Err(DatabaseError::AuthorizationError);
+    assert_eq!(submit(&mut conn, SENDER, &good), refused);
+    let backwards = GrantRewrapPayload {
+        from: good.to,
+        to: good.from,
+        ..good.clone()
+    };
+    assert_eq!(submit(&mut conn, user, &backwards), refused);
+    let to_stranger = GrantRewrapPayload {
+        to: stranger.key_id(),
+        ..good.clone()
+    };
+    assert_eq!(submit(&mut conn, user, &to_stranger), refused);
+
+    let invalid = Err(DatabaseError::InvalidPayload);
+    let mut misaddressed = good.clone();
+    let key = SymKey::generate();
+    misaddressed.rows[0].grant = seal(&WrapDomain::BLOB, blob.as_bytes(), &key, &stranger).unwrap();
+    assert_eq!(submit(&mut conn, user, &misaddressed), invalid);
+    let unknown = GrantRewrapPayload {
+        holder: "attic".into(),
+        ..good.clone()
+    };
+    assert_eq!(submit(&mut conn, user, &unknown), invalid);
+
+    conn.execute(
+        "UPDATE user_keys SET revoked_height = 5 WHERE user_id = ?1 AND generation = 1",
+        [user],
+    )
+    .unwrap();
+    assert_eq!(submit(&mut conn, user, &good), refused);
+    assert!(blob_grant(&conn, &blob, &old).is_some());
+}
+
+// Impact: a removed member keeps the old group key; what moves to the new
+// one must come from someone who was given it.
+// Should: let a member who holds the new group key move the group's grants
+// to it, and refuse one who does not.
+#[test]
+fn a_groups_grants_move_by_a_member_of_its_new_key() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let member = UserCustody::from_keychain(&IDENTITY).kem_key();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    let removed = UserCustody::generate();
+    let removed_id = {
+        let conn: &mut Connection = &mut conn;
+        conn.execute("UPDATE users SET username = 'first'", [])
+            .unwrap();
+        insert_user(conn, &removed)
+    };
+    let first = add_group(&conn, 0, &member);
+    let grant = GroupGrant {
+        group_key: first.public_key().key_id(),
+        grant: first.grant_to(&removed.kem_key()).unwrap(),
+    };
+    groups::insert_grant(&conn, &grant).unwrap();
+    let key = SymKey::generate();
+    let blob = add_blob(&mut conn, &key, &first.public_key());
+    let second = add_group(&conn, 1, &member);
+
+    let removed_ring = ring(&conn, removed);
+    assert_eq!(moves(&conn, removed_id, &removed_ring).unwrap(), []);
+    let step = Move {
+        from: first.public_key().key_id(),
+        to: second.public_key(),
+    };
+    let holder = rekey::holder("blob").unwrap();
+    let (forged, _) = next_batch(&conn, holder, &removed_ring, &step, 0)
+        .unwrap()
+        .unwrap();
+    let refused = Err(DatabaseError::AuthorizationError);
+    assert_eq!(submit(&mut conn, removed_id, &forged), refused);
+
+    run_worker(&mut conn, user, UserCustody::from_keychain(&IDENTITY));
+    assert_eq!(blob_grant(&conn, &blob, &first.public_key()), None);
+    let moved = blob_grant(&conn, &blob, &second.public_key()).unwrap();
+    let ring = ring(&conn, UserCustody::from_keychain(&IDENTITY));
+    let opened = ring.open(&moved, &WrapDomain::BLOB, blob.as_bytes());
+    assert_eq!(opened.unwrap().expose_bytes(), key.expose_bytes());
+}
+
+// Should: skip a grant that does not open, move the ones behind it, and keep
+// counting the one that stayed.
+#[test]
+fn an_unreadable_grant_does_not_hold_up_the_rest() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let old = UserCustody::from_keychain(&IDENTITY).kem_key();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    let key = SymKey::generate();
+    let broken = add_blob(&mut conn, &key, &old);
+    let whole = add_blob(&mut conn, &key, &old);
+    let elsewhere = seal(&WrapDomain::BLOB, whole.as_bytes(), &key, &old).unwrap();
+    conn.execute(
+        "UPDATE blob_access SET grant = ?1 WHERE blob_id = ?2",
+        params![elsewhere, broken],
+    )
+    .unwrap();
+    rotate(&mut conn, user);
+
+    run_worker(&mut conn, user, rotated_custody());
+
+    let new = rotated_custody().kem_key();
+    assert!(blob_grant(&conn, &whole, &new).is_some());
+    assert!(blob_grant(&conn, &broken, &old).is_some());
+    let left = serde_json::to_value(status(&conn, user).unwrap()).unwrap();
+    assert_eq!(
+        left["older"][0]["remaining"],
+        serde_json::json!({"blob": 1})
+    );
+}
+
+// Impact: only a session holds the keys, so a worker that outlived it would
+// keep them in memory, and one that died with it must come back.
+// Should: run one worker per user while they have a session, end it when the
+// session is gone, and start another with the next session.
+#[test]
+fn a_worker_lives_as_long_as_the_session() {
+    let state = create_test_app_state();
+    let user = insert_user(
+        &mut state.db_pool.get().unwrap(),
+        &UserCustody::from_keychain(&IDENTITY),
+    );
+    let session = || {
+        let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
+        crate::auth::SessionEntry::new(UserCustody::from_keychain(&IDENTITY), expires_at).unwrap()
+    };
+    let running = || async { state.rekey.workers.lock().await.len() };
+    state.runtime.block_on(async {
+        for _ in 0..2 {
+            state.open_session(user, session()).await;
+            state.open_session(user, session()).await;
+            assert_eq!(running().await, 1);
+
+            state.session_store.write().await.remove(&user);
+            state.rekey.poke(user).await;
+            let ended = async {
+                while running().await > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), ended)
+                .await
+                .expect("the worker ends with the session");
+        }
+    });
+    assert_eq!(
+        roots::newest_generation(&state.db_pool.get().unwrap(), user).unwrap(),
+        0
+    );
+}

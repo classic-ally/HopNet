@@ -532,6 +532,7 @@ fn create_test_app_state_on_manager(
         runtime: test_iroh_rt().handle().clone(),
         change_tx: tokio::sync::broadcast::channel(16).0,
         photos_host: Arc::new(crate::photos::PhotosHost::new()),
+        rekey: Arc::default(),
     };
     // Same scope map as production (build_registry keeps them from
     // drifting); comms spawns the accept loop on its net runtime.

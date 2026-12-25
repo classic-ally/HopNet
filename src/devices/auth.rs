@@ -162,6 +162,7 @@ pub async fn device_token_auth_middleware(
             }
         };
         if inserted {
+            app_state.rekey.start(&app_state, device.user_id).await;
             tokio::spawn(hopnet_takeout::jobs::maybe_resume_for_user(
                 crate::takeout_host::takeout_state(&app_state),
                 device.user_id,
