@@ -239,8 +239,9 @@ Leans on I1, I2, I3, I4.
     before, until Phase 7
   - implementations: `UserCustody` (today: the node's session; generation
     0, unlocked from the passphrase wrap, a device wrap, or the keychain),
-    `MeshCustody`; `LibraryCustody` arrives in Phase 3, when libraries get
-    a keypair; RFC-027 adds a client-side one
+    `GroupCustody` (the mesh key, and from Phase 3 a library's keypair),
+    `KeyRing` (a user's custody plus the group keys granted to them);
+    RFC-027 adds a client-side one
   - `PathCipher` and `FingerprintKey` are opaque handles: encrypt a
     segment, decrypt it, hash an id; never the key bytes
 - **Suite 0 is today's data**
@@ -435,7 +436,7 @@ Leans on I1, I2, I4, I6.
   - `mesh_key.key_version` becomes the mesh generation
   - activation mints an X-Wing mesh keypair, wraps it to every member
     with a hybrid `kem` key (I9), and re-wraps mesh grants to it
-    (`MeshCustody`, §Re-Key)
+    (`GroupCustody`, §Re-Key)
 - **Library group recipient** (takes over RFC-027's "Layered keys" follow-up)
   - each shared library has, per generation, an X-Wing keypair whose
     private key is granted to each member's `KeyId`, under a suite at
@@ -515,7 +516,7 @@ marked (the format boundary).
   - user transaction signatures go through `Custody::sign`
     (`RpcCall::sign_as_user`, one chokepoint in
     `consensus/dispatch.rs::create_signed_user_transaction`)
-  - mesh-key grants: genesis mints with `MeshCustody::generate_with_grant`,
+  - mesh-key grants: genesis mints with `GroupCustody::generate`,
     new members get `Custody::rewrap` of the creator's grant
   - `XPubKey` is a `[u8; 32]` newtype (same bincode and JSON,
     golden-pinned)
@@ -849,10 +850,18 @@ three consecutive releases.
   - `node_keys`, bundles in `seated` and `JoinInfo`,
     `transport_endpoint_id` [x]
   - node commitments moved to Phase 4
-- **Phase 3: rotation, still classical**
+- **Phase 3: rotation, still classical** [~]
   - root generations, the lanes (§Re-Key), the library group recipient
     and its removal rotation, mesh generations
   - proven with `X25519V1` keys before a second suite exists
+  - `hopnet-crypto` [x]: generations in `UserCustody` (carried path and
+    fingerprint keys, previous roots, self-describing passphrase wraps),
+    `GroupCustody`, `KeyRing`
+  - identity tables and reads by `KeyId` [ ]
+  - group keys, `grant_rewrap` and its worker [ ]
+  - rotating a passphrase, retirement, devices [ ]
+  - library group recipient and removal rotation [ ]
+  - compromise rotation: blob lane, path rewrite [ ]
 - **Phase 4: bridge (release N)**
   - `XWing768V1` writable; generations created at passphrase sessions
     over hybrid channels; user and node commitments; the mesh lane

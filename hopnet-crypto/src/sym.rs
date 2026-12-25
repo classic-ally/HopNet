@@ -125,6 +125,13 @@ impl WrapDomain {
         nonce_context: "hopnet-drive display_name_nonce v1",
     };
 
+    /// Private keys of groups ([`crate::GroupCustody`]); the wrap id is
+    /// derived from the group's public key. The mesh key predates it.
+    pub const GROUP_KEY: WrapDomain = WrapDomain {
+        key_context: "hopnet-crypto group_key wrap v1",
+        nonce_context: "hopnet-crypto group_key nonce v1",
+    };
+
     pub(crate) fn key_context(&self) -> &'static str {
         self.key_context
     }

@@ -217,8 +217,8 @@ fn grant_mesh_key(
 ) -> Result<hopnet_storage::MeshKeyGrant, hopnet_crypto::CryptoError> {
     let grant = creator.rewrap(
         &creator_grant.grant,
-        &hopnet_crypto::WrapDomain::BLOB,
-        &hopnet_crypto::mesh_grant_id(mesh_pubkey),
+        &hopnet_crypto::GroupKind::Mesh.domain(),
+        &hopnet_crypto::GroupKind::Mesh.grant_id(mesh_pubkey),
         member,
     )?;
     Ok(hopnet_storage::MeshKeyGrant { grant })

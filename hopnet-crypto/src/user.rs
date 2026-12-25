@@ -1,151 +1,181 @@
-//! A user's custody, generation 0 (RFC-028 §Root Generations): today's
-//! Ed25519 identity key and everything derived from it, byte for byte as
-//! `src/auth.rs` derives them. Generation ≥ 1 arrives in Phase 3.
+//! A user's custody (RFC-028 §Root Generations): the newest root's keys, the
+//! older roots grants may still be addressed to, and the path and
+//! fingerprint keys that index the user's data.
 
-use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::ChaCha20Poly1305;
-use chacha20poly1305::aead::{Aead, KeyInit};
-use ed25519_dalek::SigningKey;
-use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::custody::{Custody, FingerprintScope};
 use crate::grant::{open_display_name, open_x25519};
+use crate::root::{Carried, Root, RootKeys, passphrase_kib};
 use crate::{
-    CryptoError, FingerprintKey, Grant, PathCipher, PublicKeyBundle, Sig, SymKey, WrapDomain,
+    CryptoError, FingerprintKey, Grant, KeyId, PassphraseWrap, PathCipher, PublicKeyBundle,
+    RootRecord, Sig, SymKey, WrapDomain,
 };
 
-const X25519_CONTEXT: &str = "hopnet x25519_secret";
-const SIV_KEY_CONTEXT: &str = "hopnet file_path siv_key";
-const SIV_NONCE_CONTEXT: &str = "hopnet file_path siv_nonce";
-const PHOTO_FINGERPRINT_CONTEXT: &str = "hopnet photos cloud fingerprint v1";
-const DEVICE_WRAP_CONTEXT: &str = "hopnet-device-key-wrap-v1";
-
-/// Argon2id for passphrase wraps: 1 GiB, 2 passes, 1 lane (FORMAT-FROZEN:
-/// the parameters are not stored beside today's wraps).
-const PASSPHRASE_KIB: u32 = 1_048_576;
-const PASSPHRASE_PASSES: u32 = 2;
-const NONCE_LEN: usize = 12;
-
-/// A passphrase wrap of the identity key, as stored in
-/// `users.encrypted_privkey` (`nonce ‖ ciphertext`) and `users.key_salt`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PassphraseWrap {
-    /// `nonce (12) ‖ ciphertext (48)`.
-    pub encrypted: Vec<u8>,
-    /// The 16-byte Argon2 salt.
-    pub salt: Vec<u8>,
+/// A user's keys: one generation or several.
+pub struct UserCustody {
+    root: Root,
+    /// Newest first; never empty. Each with the id of its KEM key.
+    keys: Vec<(KeyId, RootKeys)>,
+    carried: Carried,
 }
 
-/// A user's keys, generation 0.
-pub struct UserCustody {
-    signing: SigningKey,
-    x25519: StaticSecret,
-    path: PathCipher,
-    photos_fingerprint: FingerprintKey,
+/// A generation minted by [`UserCustody::rotate`]: what its transaction
+/// stores, and the custody it unlocks to.
+pub struct NewGeneration {
+    /// The user's custody from this generation on. Still opens what was
+    /// sealed to the older ones.
+    pub custody: UserCustody,
+    /// The new root under the new passphrase.
+    pub passphrase_wrap: Vec<u8>,
+    /// The new generation's record.
+    pub record: RootRecord,
 }
 
 impl UserCustody {
     /// A new user: a fresh identity key.
     pub fn generate() -> Self {
-        Self::from_secret(Zeroizing::new(crate::rng::random_bytes()))
+        Self::from_identity(Root::identity())
     }
 
-    fn from_secret(secret: Zeroizing<[u8; 32]>) -> Self {
-        let derive = |context: &str, out: &mut [u8]| {
-            let mut hasher = blake3::Hasher::new_derive_key(context);
-            hasher.update(secret.as_slice());
-            hasher.finalize_xof().fill(out);
-        };
-        let mut x25519 = Zeroizing::new([0u8; 32]);
-        derive(X25519_CONTEXT, x25519.as_mut_slice());
-        let mut siv_key = [0u8; 64];
-        derive(SIV_KEY_CONTEXT, &mut siv_key);
-        let mut siv_nonce = [0u8; 16];
-        derive(SIV_NONCE_CONTEXT, &mut siv_nonce);
-        let mut fingerprint = [0u8; 32];
-        derive(PHOTO_FINGERPRINT_CONTEXT, &mut fingerprint);
-
+    fn from_identity(root: Root) -> Self {
+        let keys = root.keys();
         UserCustody {
-            signing: SigningKey::from_bytes(&secret),
-            x25519: StaticSecret::from(*x25519),
-            path: PathCipher::new(siv_key, siv_nonce),
-            photos_fingerprint: FingerprintKey::new(fingerprint),
+            keys: vec![(keys.kem_key().key_id(), keys)],
+            carried: root.identity_carried(),
+            root,
         }
     }
 
-    /// Unlock with the user's passphrase (`users.encrypted_privkey`,
-    /// `users.key_salt`).
+    /// Turn an unlocked root into the user's custody. `records` holds the
+    /// record of every generation from 1 to the root's own, in any order;
+    /// generation 0 needs none. Roots that retired stay out of reach.
+    pub fn unlock(root: Root, records: &[RootRecord]) -> Result<Self, CryptoError> {
+        if root.generation == 0 {
+            return Ok(Self::from_identity(root));
+        }
+        let record = |generation: u32| {
+            records
+                .iter()
+                .find(|r| r.generation == generation)
+                .ok_or(CryptoError::Malformed("root record"))
+        };
+        let carried = root.open_carried(&record(root.generation)?.carried)?;
+        let newest = root.keys();
+        let mut keys = vec![(newest.kem_key().key_id(), newest)];
+        let mut sealed = record(root.generation)?.previous_root.as_deref();
+        let mut previous: Option<Root> = None;
+        while let Some(bytes) = sealed {
+            let older = previous.as_ref().unwrap_or(&root).open_previous(bytes)?;
+            let pair = older.keys();
+            keys.push((pair.kem_key().key_id(), pair));
+            sealed = match older.generation {
+                0 => None,
+                g => record(g)?.previous_root.as_deref(),
+            };
+            previous = Some(older);
+        }
+        Ok(UserCustody {
+            root,
+            keys,
+            carried,
+        })
+    }
+
+    /// Unlock generation 0 with the user's passphrase
+    /// (`users.encrypted_privkey`, `users.key_salt`).
     pub fn from_passphrase(
         encrypted: &[u8],
         salt: &[u8],
         passphrase: &str,
     ) -> Result<Self, CryptoError> {
-        Self::from_passphrase_with(encrypted, salt, passphrase, PASSPHRASE_KIB)
+        Root::from_identity_passphrase(encrypted, salt, passphrase).map(Self::from_identity)
     }
 
-    fn from_passphrase_with(
-        encrypted: &[u8],
-        salt: &[u8],
-        passphrase: &str,
-        kib: u32,
-    ) -> Result<Self, CryptoError> {
-        let kek = passphrase_kek(passphrase, salt, kib)?;
-        Ok(Self::from_secret(open_secret(&kek, encrypted)?))
-    }
-
-    /// Wrap the identity key under a passphrase, with a fresh salt.
+    /// Wrap the identity key under a passphrase, with a fresh salt. A new
+    /// user only: a later generation is wrapped as it is minted
+    /// ([`UserCustody::rotate`]).
     pub fn wrap_for_passphrase(&self, passphrase: &str) -> Result<PassphraseWrap, CryptoError> {
-        self.wrap_for_passphrase_with(passphrase, PASSPHRASE_KIB)
+        if self.root.generation != 0 {
+            return Err(CryptoError::NotAvailable("an identity key wrap"));
+        }
+        self.root
+            .wrap_identity_for_passphrase(passphrase, passphrase_kib())
     }
 
-    fn wrap_for_passphrase_with(
-        &self,
-        passphrase: &str,
-        kib: u32,
-    ) -> Result<PassphraseWrap, CryptoError> {
-        let salt: [u8; 16] = crate::rng::random_bytes();
-        let kek = passphrase_kek(passphrase, &salt, kib)?;
-        Ok(PassphraseWrap {
-            encrypted: seal_secret(&kek, &self.signing.to_bytes())?,
-            salt: salt.to_vec(),
+    /// Mint the next generation under `passphrase` (RFC-028 I5). Nothing
+    /// about this custody changes; the caller switches to the new one once
+    /// its transaction has committed.
+    pub fn rotate(&self, passphrase: &str) -> Result<NewGeneration, CryptoError> {
+        self.rotate_with(passphrase, passphrase_kib())
+    }
+
+    fn rotate_with(&self, passphrase: &str, kib: u32) -> Result<NewGeneration, CryptoError> {
+        let generation = self
+            .root
+            .generation
+            .checked_add(1)
+            .ok_or(CryptoError::Malformed("root generation"))?;
+        let root = Root::fresh(generation);
+        let record = RootRecord {
+            generation,
+            carried: root.seal_carried(&self.carried)?,
+            previous_root: Some(root.seal_previous(&self.root)?),
+        };
+        let newest = root.keys();
+        let mut keys = vec![(newest.kem_key().key_id(), newest)];
+        keys.extend(self.keys.iter().cloned());
+        Ok(NewGeneration {
+            passphrase_wrap: root.wrap_for_passphrase(passphrase, kib)?,
+            record,
+            custody: UserCustody {
+                root,
+                keys,
+                carried: self.carried.clone(),
+            },
         })
     }
 
-    /// Unlock with a device secret (`device_tokens.wrapped_user_key`).
-    pub fn from_device_wrap(device_secret: &[u8], wrapped: &[u8]) -> Result<Self, CryptoError> {
-        Ok(Self::from_secret(open_secret(
-            &device_kek(device_secret),
-            wrapped,
-        )?))
+    /// The newest generation this custody holds.
+    pub fn generation(&self) -> u32 {
+        self.root.generation
     }
 
-    /// Wrap the identity key for a device: `nonce (12) ‖ ciphertext (48)`.
+    /// Wrap the newest root for a device: `nonce (12) ‖ ciphertext (48)`,
+    /// stored with [`UserCustody::generation`].
     pub fn wrap_for_device(&self, device_secret: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        seal_secret(&device_kek(device_secret), &self.signing.to_bytes())
+        self.root.wrap_for_device(device_secret)
     }
 
-    /// Restore from the macOS keychain's copy (GUI auto-login).
+    /// Generation 0 from its identity key.
     pub fn from_keychain(secret: &[u8; 32]) -> Self {
-        Self::from_secret(Zeroizing::new(*secret))
+        Self::from_identity(Root::from_keychain(0, secret))
     }
 
-    /// The identity key, for the macOS keychain: the one sanctioned exit
-    /// (RFC-028 I3), until generation ≥ 1 moves the keychain onto a wrap.
+    /// The newest root, for the macOS keychain, stored with
+    /// [`UserCustody::generation`]: the one sanctioned exit (RFC-028 I3).
     pub fn keychain_secret(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.signing.to_bytes())
+        self.root.secret.clone()
     }
 
-    /// The key signatures verify under (`users.pubkey`).
+    /// The key signatures verify under.
     pub fn sig_key(&self) -> PublicKeyBundle {
-        PublicKeyBundle::ed25519_v1(self.signing.verifying_key().to_bytes())
+        self.newest().sig_key()
+    }
+
+    fn newest(&self) -> &RootKeys {
+        &self.keys[0].1
     }
 }
 
 impl Custody for UserCustody {
-    /// `users.x25519_pubkey`.
+    /// The newest generation's: new grants go to it.
     fn kem_key(&self) -> PublicKeyBundle {
-        PublicKeyBundle::x25519_v1(*X25519Public::from(&self.x25519).as_bytes())
+        self.newest().kem_key()
+    }
+
+    fn key_ids(&self) -> Vec<KeyId> {
+        self.keys.iter().map(|(id, _)| *id).collect()
     }
 
     fn open(
@@ -154,11 +184,16 @@ impl Custody for UserCustody {
         domain: &WrapDomain,
         id: &[u8; 16],
     ) -> Result<SymKey, CryptoError> {
-        open_x25519(&self.x25519, grant, domain, id)
+        let (_, pair) = self
+            .keys
+            .iter()
+            .find(|(key_id, _)| *key_id == grant.recipient())
+            .ok_or(CryptoError::WrongRecipient)?;
+        open_x25519(&pair.x25519, grant, domain, id)
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Sig, CryptoError> {
-        Ok(crate::sig::sign_ed25519(&self.signing, msg))
+        Ok(crate::sig::sign_ed25519(&self.newest().signing, msg))
     }
 
     fn sig_key(&self) -> Result<PublicKeyBundle, CryptoError> {
@@ -166,71 +201,37 @@ impl Custody for UserCustody {
     }
 
     fn path_cipher(&self) -> Result<PathCipher, CryptoError> {
-        Ok(self.path.clone())
+        Ok(self.carried.path_cipher())
     }
 
     fn fingerprint(&self, scope: FingerprintScope) -> Result<FingerprintKey, CryptoError> {
         match scope {
-            FingerprintScope::PhotosPersonal => Ok(self.photos_fingerprint.clone()),
+            FingerprintScope::PhotosPersonal => Ok(self.carried.photos_fingerprint()),
         }
     }
 
+    /// v0 names do not say which key they were sealed to, so every held one
+    /// is tried.
     fn open_display_name_v0(&self, ephemeral: &[u8], ct: &[u8]) -> Result<String, CryptoError> {
-        open_display_name(&self.x25519, ephemeral, ct)
+        let mut last = CryptoError::WrongRecipient;
+        for (_, pair) in &self.keys {
+            match open_display_name(&pair.x25519, ephemeral, ct) {
+                Err(CryptoError::Decrypt) => last = CryptoError::Decrypt,
+                other => return other,
+            }
+        }
+        Err(last)
     }
 }
 
 impl std::fmt::Debug for UserCustody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "UserCustody({:?})", self.kem_key().key_id())
+        write!(
+            f,
+            "UserCustody(generation {}, {:?})",
+            self.root.generation, self.keys[0].0
+        )
     }
-}
-
-fn passphrase_kek(
-    passphrase: &str,
-    salt: &[u8],
-    kib: u32,
-) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
-    let params =
-        Params::new(kib, PASSPHRASE_PASSES, 1, Some(32)).map_err(|_| CryptoError::KeyDerivation)?;
-    let mut kek = Zeroizing::new([0u8; 32]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase.as_bytes(), salt, kek.as_mut_slice())
-        .map_err(|_| CryptoError::KeyDerivation)?;
-    Ok(kek)
-}
-
-fn device_kek(device_secret: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut kek = Zeroizing::new([0u8; 32]);
-    let mut hasher = blake3::Hasher::new_derive_key(DEVICE_WRAP_CONTEXT);
-    hasher.update(device_secret);
-    hasher.finalize_xof().fill(kek.as_mut_slice());
-    kek
-}
-
-/// `nonce (12, random) ‖ ChaCha20-Poly1305(kek, nonce, secret)`.
-fn seal_secret(kek: &[u8; 32], secret: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {
-    let nonce: [u8; NONCE_LEN] = crate::rng::random_bytes();
-    let ct = ChaCha20Poly1305::new(kek.into())
-        .encrypt(&nonce.into(), secret.as_slice())
-        .map_err(|_| CryptoError::Encrypt)?;
-    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-fn open_secret(kek: &[u8; 32], sealed: &[u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
-    let (nonce, ct) = sealed
-        .split_first_chunk::<NONCE_LEN>()
-        .ok_or(CryptoError::Malformed("wrapped identity key"))?;
-    let pt = Zeroizing::new(
-        ChaCha20Poly1305::new(kek.into())
-            .decrypt(nonce.into(), ct)
-            .map_err(|_| CryptoError::Decrypt)?,
-    );
-    let secret: [u8; 32] = pt.as_slice().try_into().map_err(|_| CryptoError::Decrypt)?;
-    Ok(Zeroizing::new(secret))
 }
 
 #[cfg(test)]
@@ -279,15 +280,19 @@ mod tests {
     #[test]
     fn passphrase_wrap_round_trip() {
         let u = user();
-        let wrap = u.wrap_for_passphrase_with("correct horse", 64).unwrap();
+        let wrap = u
+            .root
+            .wrap_identity_for_passphrase("correct horse", 64)
+            .unwrap();
         assert_eq!(wrap.encrypted.len(), 60);
         assert_eq!(wrap.salt.len(), 16);
         let back =
-            UserCustody::from_passphrase_with(&wrap.encrypted, &wrap.salt, "correct horse", 64)
+            Root::from_identity_passphrase_with(&wrap.encrypted, &wrap.salt, "correct horse", 64)
+                .map(UserCustody::from_identity)
                 .unwrap();
         assert_eq!(back.sig_key(), u.sig_key());
         assert_eq!(
-            UserCustody::from_passphrase_with(&wrap.encrypted, &wrap.salt, "wrong", 64)
+            Root::from_identity_passphrase_with(&wrap.encrypted, &wrap.salt, "wrong", 64)
                 .unwrap_err(),
             CryptoError::Decrypt
         );
@@ -301,17 +306,18 @@ mod tests {
         let wrapped = u.wrap_for_device(&[7; 32]).unwrap();
         assert_eq!(wrapped.len(), 60);
         assert_eq!(
-            UserCustody::from_device_wrap(&[7; 32], &wrapped)
+            Root::from_device_wrap(0, &[7; 32], &wrapped)
+                .map(UserCustody::from_identity)
                 .unwrap()
                 .sig_key(),
             u.sig_key()
         );
         assert_eq!(
-            UserCustody::from_device_wrap(&[8; 32], &wrapped).unwrap_err(),
+            Root::from_device_wrap(0, &[8; 32], &wrapped).unwrap_err(),
             CryptoError::Decrypt
         );
         assert_eq!(
-            UserCustody::from_device_wrap(&[7; 32], &wrapped[..11]).unwrap_err(),
+            Root::from_device_wrap(0, &[7; 32], &wrapped[..11]).unwrap_err(),
             CryptoError::Malformed("wrapped identity key")
         );
     }
@@ -371,6 +377,178 @@ mod tests {
         assert_eq!(
             u.open_display_name_v0(&ephemeral, &ct).unwrap(),
             "notes.txt"
+        );
+    }
+
+    /// `custody` rotated to `passphrase`, with cheap Argon2.
+    fn rotated(custody: &UserCustody, passphrase: &str) -> NewGeneration {
+        custody.rotate_with(passphrase, 64).unwrap()
+    }
+
+    fn sealed_to(custody: &UserCustody, key: &SymKey) -> Grant {
+        seal(&WrapDomain::BLOB, &[1; 16], key, &custody.kem_key()).unwrap()
+    }
+
+    // Impact: a rotation that lost an older key would lose everything still
+    // sealed to it.
+    // Should: open, from the new passphrase and the stored records alone,
+    // what was sealed to every generation, and seal and sign with the newest.
+    // Should: keep the paths and fingerprints of generation 0.
+    #[test]
+    fn a_new_generation_opens_everything_older() {
+        let zero = user();
+        let one = rotated(&zero, "one");
+        let two = rotated(&one.custody, "two");
+        let records = [one.record.clone(), two.record.clone()];
+        let back = UserCustody::unlock(
+            Root::from_passphrase(2, &two.passphrase_wrap, "two").unwrap(),
+            &records,
+        )
+        .unwrap();
+
+        assert_eq!(back.generation(), 2);
+        assert_eq!(back.kem_key(), two.custody.kem_key());
+        assert_eq!(back.sig_key(), two.custody.sig_key());
+        assert_eq!(
+            back.key_ids(),
+            [&two.custody, &one.custody, &zero].map(|c| c.kem_key().key_id())
+        );
+        for custody in [&zero, &one.custody, &two.custody] {
+            let key = SymKey::generate();
+            let grant = sealed_to(custody, &key);
+            assert_eq!(back.open(&grant, &WrapDomain::BLOB, &[1; 16]).unwrap(), key);
+        }
+        let segment = |c: &UserCustody| c.path_cipher().unwrap().encrypt_segment("a").unwrap();
+        assert_eq!(segment(&back), segment(&zero));
+        let print = |c: &UserCustody| {
+            c.fingerprint(FingerprintScope::PhotosPersonal)
+                .unwrap()
+                .hash(b"id")
+        };
+        assert_eq!(print(&back), print(&zero));
+        let (ephemeral, ct) = crate::seal_display_name_v0("notes.txt", &zero.kem_key()).unwrap();
+        assert_eq!(
+            back.open_display_name_v0(&ephemeral, &ct).unwrap(),
+            "notes.txt"
+        );
+    }
+
+    // Impact: I5. Whoever holds an old passphrase or device secret must gain
+    // nothing from the rows a rotation adds.
+    // Should not: open the new generation with an older root, passphrase or
+    // device wrap, or derive its keys from an older root.
+    #[test]
+    fn an_older_secret_opens_nothing_newer() {
+        let zero = user();
+        let one = rotated(&zero, "one");
+        let device = zero.wrap_for_device(&[7; 32]).unwrap();
+        for old in [
+            Root::from_keychain(0, &zero.keychain_secret()),
+            Root::from_device_wrap(0, &[7; 32], &device).unwrap(),
+        ] {
+            let mut claimed = old;
+            claimed.generation = 1;
+            assert_eq!(
+                UserCustody::unlock(claimed, std::slice::from_ref(&one.record)).unwrap_err(),
+                CryptoError::Decrypt
+            );
+        }
+        assert_eq!(
+            Root::from_passphrase(1, &one.passphrase_wrap, "correct horse").unwrap_err(),
+            CryptoError::Decrypt
+        );
+        let grant = sealed_to(&one.custody, &SymKey::generate());
+        assert_eq!(
+            zero.open(&grant, &WrapDomain::BLOB, &[1; 16]),
+            Err(CryptoError::WrongRecipient)
+        );
+    }
+
+    // Should: leave a retired root out of the custody and still unlock.
+    #[test]
+    fn a_retired_root_is_out_of_reach() {
+        let zero = user();
+        let one = rotated(&zero, "one");
+        let mut record = one.record;
+        record.previous_root = None;
+        let back = UserCustody::unlock(
+            Root::from_passphrase(1, &one.passphrase_wrap, "one").unwrap(),
+            &[record],
+        )
+        .unwrap();
+        assert_eq!(back.key_ids(), [one.custody.kem_key().key_id()]);
+        assert!(
+            back.open(
+                &sealed_to(&zero, &SymKey::generate()),
+                &WrapDomain::BLOB,
+                &[1; 16]
+            )
+            .is_err()
+        );
+    }
+
+    // Should not: accept a record of another generation, its two sealed
+    // values swapped, a missing record, or a wrap claimed for another
+    // generation.
+    #[test]
+    fn records_are_bound_to_their_generation_and_role() {
+        let zero = user();
+        let one = rotated(&zero, "one");
+        let two = rotated(&one.custody, "two");
+        let root = |generation| Root::from_passphrase(generation, &two.passphrase_wrap, "two");
+        assert_eq!(root(1).unwrap_err(), CryptoError::Decrypt);
+
+        let unlock = |records: &[RootRecord]| UserCustody::unlock(root(2).unwrap(), records);
+        assert!(unlock(&[one.record.clone(), two.record.clone()]).is_ok());
+        assert!(unlock(std::slice::from_ref(&two.record)).is_err());
+        let mut swapped = two.record.clone();
+        swapped.previous_root = Some(std::mem::take(&mut swapped.carried));
+        swapped.carried = two.record.previous_root.clone().unwrap();
+        assert!(unlock(&[one.record.clone(), swapped]).is_err());
+        let mut foreign = one.record.clone();
+        foreign.generation = 2;
+        assert!(unlock(&[one.record, foreign]).is_err());
+    }
+
+    // Impact: the row picks the cost of its own derivation; a node must not
+    // be made to allocate whatever a row asks for.
+    // Should not: accept a wrap with an unknown format, a wrong length, or
+    // parameters past the bounds.
+    #[test]
+    fn passphrase_wrap_header_is_checked() {
+        let wrap = rotated(&user(), "one").passphrase_wrap;
+        assert_eq!(wrap.len(), 89);
+        assert_eq!(wrap[0], 1);
+        let refused = |wrap: &[u8]| Root::from_passphrase(1, wrap, "one").unwrap_err();
+        let malformed = CryptoError::Malformed("passphrase wrap");
+        assert_eq!(refused(&wrap[..88]), malformed);
+        let with = |at: usize, value: u8| {
+            let mut w = wrap.clone();
+            w[at] = value;
+            w
+        };
+        assert_eq!(refused(&with(0, 2)), malformed);
+        assert_eq!(refused(&with(1, 0xFF)), malformed);
+        assert_eq!(refused(&with(5, 0xFF)), malformed);
+        assert_eq!(refused(&with(9, 0xFF)), malformed);
+        // Within bounds but not what it was sealed with.
+        assert_eq!(refused(&with(4, 65)), CryptoError::Decrypt);
+    }
+
+    // Impact: every key a rotated user holds derives under these contexts.
+    // Should: derive the frozen public keys from a fixed later root.
+    #[test]
+    fn later_generation_derivations_golden() {
+        let keys = Root::from_keychain(1, &[42; 32]).keys();
+        assert_eq!(
+            [
+                hex::encode(keys.kem_key().as_legacy_bytes().unwrap()),
+                hex::encode(keys.sig_key().as_legacy_bytes().unwrap()),
+            ],
+            [
+                "62da229df8f7d8b8026469d34a167cb5b5dacb10c682d114de64f126cbf43975",
+                "fa05778c975f707d81a3df1335db0e6e3a156984092b77f98eb03f0990923a34"
+            ]
         );
     }
 }

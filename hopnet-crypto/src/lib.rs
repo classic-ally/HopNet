@@ -5,10 +5,8 @@
 //! [`Sig`], [`SymKey`]), and every secret is reached through a [`Custody`]
 //! implementation (RFC-028 I1, I3). No primitive crate is re-exported.
 //!
-//! Phase 1 runs on suite 0 only (`X25519V1`, `Ed25519V1`): every operation
-//! here is byte-identical to the code it replaces, and nothing persists the
-//! canonical encodings yet. Those become the on-disk and wire formats at the
-//! Phase 2 format boundary.
+//! Every key is still suite 0 (`X25519V1`, `Ed25519V1`), and generation 0
+//! of a user's keys is byte-identical to the code this crate replaced.
 
 #![forbid(unsafe_code)]
 // The one crate keyed BLAKE3 belongs in (clippy.toml, RFC-028 tripwire).
@@ -19,11 +17,13 @@ mod custody;
 mod error;
 mod fingerprint;
 mod grant;
+mod group;
 mod keys;
-mod mesh;
 mod path;
 mod persist;
+mod ring;
 mod rng;
+mod root;
 mod sig;
 mod suite;
 mod sym;
@@ -42,10 +42,12 @@ pub use custody::{Custody, FingerprintScope};
 pub use error::CryptoError;
 pub use fingerprint::FingerprintKey;
 pub use grant::{Grant, seal, seal_display_name_v0};
+pub use group::{GroupCustody, GroupKind};
 pub use keys::{KeyId, PublicKeyBundle};
-pub use mesh::{MeshCustody, mesh_grant_id};
 pub use path::PathCipher;
+pub use ring::KeyRing;
+pub use root::{PassphraseWrap, Root, RootRecord};
 pub use sig::{Sig, verify};
 pub use suite::{KemSuite, SigSuite, Suite};
 pub use sym::{SymKey, WrapDomain};
-pub use user::{PassphraseWrap, UserCustody};
+pub use user::{NewGeneration, UserCustody};

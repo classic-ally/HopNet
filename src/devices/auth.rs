@@ -119,7 +119,8 @@ pub async fn device_token_auth_middleware(
             status_code: StatusCode::UNAUTHORIZED,
         };
         let custody =
-            hopnet_crypto::UserCustody::from_device_wrap(&secret_bytes, &device.wrapped_user_key)
+            hopnet_crypto::Root::from_device_wrap(0, &secret_bytes, &device.wrapped_user_key)
+                .and_then(|root| hopnet_crypto::UserCustody::unlock(root, &[]))
                 .map_err(unwrap_failed)?;
 
         let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);

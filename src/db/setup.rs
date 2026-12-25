@@ -55,9 +55,9 @@ pub(crate) fn genesis_mesh_key(
     (hopnet_crypto::PublicKeyBundle, hopnet_storage::MeshKeyGrant),
     hopnet_crypto::CryptoError,
 > {
-    let (_, mesh_pubkey, grant) =
-        hopnet_crypto::MeshCustody::generate_with_grant(&founder.kem_key())?;
-    Ok((mesh_pubkey, hopnet_storage::MeshKeyGrant { grant }))
+    let mesh = hopnet_crypto::GroupCustody::generate(hopnet_crypto::GroupKind::Mesh);
+    let grant = mesh.grant_to(&founder.kem_key())?;
+    Ok((mesh.public_key(), hopnet_storage::MeshKeyGrant { grant }))
 }
 
 /// Initialize a new HopNet network: create the genesis transaction, apply it

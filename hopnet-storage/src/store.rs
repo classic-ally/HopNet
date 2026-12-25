@@ -1764,15 +1764,17 @@ mod tests {
     // Should: rewrite the mesh public key as its bundle bytes.
     #[test]
     fn step_0008_converts_raw_wraps_into_grants() {
-        use hopnet_crypto::{Custody, MeshCustody, PublicKeyBundle, SymKey, UserCustody};
+        use hopnet_crypto::{
+            Custody, GroupCustody, GroupKind, PublicKeyBundle, SymKey, UserCustody,
+        };
 
         let member = UserCustody::from_keychain(&[1; 32]);
         let blob_id = BlobId::from_str("01890a5d-ac96-774b-b9aa-9f8b24f0c9a1").unwrap();
         let blob_key = SymKey::from_bytes([0x42; 32]);
         let sealed = crate::crypto::wrap_blob_key(&blob_id, &member.kem_key(), &blob_key).unwrap();
         let (blob_eph, blob_ct) = sealed.grant.to_x25519_v1().unwrap();
-        let (_mesh, mesh_pub, mesh_grant) =
-            MeshCustody::generate_with_grant(&member.kem_key()).unwrap();
+        let mesh = GroupCustody::generate(GroupKind::Mesh);
+        let (mesh_pub, mesh_grant) = (mesh.public_key(), mesh.grant_to(&member.kem_key()).unwrap());
         let (mesh_eph, mesh_ct) = mesh_grant.to_x25519_v1().unwrap();
         let member_x = *member.kem_key().as_legacy_bytes().unwrap();
 
@@ -1824,7 +1826,7 @@ mod tests {
             .query_row("SELECT pubkey FROM mesh_key", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored_pub, mesh_pub);
-        assert!(MeshCustody::open(&member, &grant, &stored_pub).is_ok());
+        assert!(GroupCustody::open(GroupKind::Mesh, &member, &grant, &stored_pub).is_ok());
     }
 
     // Should not: let a wrap that is not a 48-byte wrapped key cross;
