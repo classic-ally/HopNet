@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
+use crate::db::DatabaseError;
 use crate::types::Blake3Hash;
 
 /// Async-aware gate that gives consensus writers priority over background tasks.
@@ -113,35 +114,149 @@ pub async fn drain_local_state_queue(
             classify(item);
         }
 
-        // Wait for consensus to finish before touching the DB
-        write_gate.wait_for_open().await;
-
-        if !mark_local.is_empty()
-            && let Err(e) =
-                super::files::mark_fragments_local_state_batch(db_pool.get(), &mark_local, true)
-        {
-            tracing::warn!(
-                "Failed to batch-mark {} fragments as local: {:?}",
-                mark_local.len(),
-                e
-            );
-        }
-
-        if !mark_remote.is_empty()
-            && let Err(e) =
-                super::files::mark_fragments_local_state_batch(db_pool.get(), &mark_remote, false)
-        {
-            tracing::warn!(
-                "Failed to batch-mark {} fragments as remote: {:?}",
-                mark_remote.len(),
-                e
-            );
-        }
+        mark_batch(&db_pool, &write_gate, &mark_local, true).await;
+        mark_batch(&db_pool, &write_gate, &mark_remote, false).await;
 
         // Acknowledge the batch (a dropped receiver is a caller that
         // stopped waiting — fine).
         for done in acks {
             let _ = done.send(());
         }
+    }
+}
+
+/// Waits between attempts at a batch that met a busy database. A lost mark
+/// makes the node forget a fragment it has until the sweep finds the file.
+const MARK_RETRY_WAITS: [std::time::Duration; 5] = [
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+];
+
+/// Write one batch of marks, retrying while the database is only busy. Each
+/// attempt waits for consensus to finish first.
+async fn mark_batch(
+    db_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    write_gate: &WriteGate,
+    hashes: &[Blake3Hash],
+    stored_locally: bool,
+) {
+    if hashes.is_empty() {
+        return;
+    }
+    let mut waits = MARK_RETRY_WAITS.iter();
+    loop {
+        write_gate.wait_for_open().await;
+        let Err(e) =
+            super::files::mark_fragments_local_state_batch(db_pool.get(), hashes, stored_locally)
+        else {
+            return;
+        };
+        let busy = matches!(e, DatabaseError::Transient(_) | DatabaseError::LockError);
+        match waits.next().filter(|_| busy) {
+            Some(wait) => tokio::time::sleep(*wait).await,
+            None => {
+                tracing::warn!(
+                    "Failed to batch-mark {} fragments as {}: {e:?}",
+                    hashes.len(),
+                    if stored_locally { "local" } else { "remote" },
+                );
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    /// A database holding one unmarked fragment, a pool that gives up on a
+    /// lock quickly, and the fragment's hash.
+    fn one_fragment(
+        dir: &std::path::Path,
+    ) -> (
+        std::path::PathBuf,
+        r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+        Blake3Hash,
+    ) {
+        let path = dir.join("marks.db");
+        let hash = Blake3Hash::new(blake3::hash(b"fragment"));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE fragment_hashes (fragment_hash BLOB, stored_locally BOOLEAN);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO fragment_hashes VALUES (?, 0)", [&hash])
+            .unwrap();
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(&path)
+            .with_init(|c| c.execute_batch("PRAGMA busy_timeout = 5"));
+        let pool = r2d2::Pool::builder().max_size(1).build(manager).unwrap();
+        (path, pool, hash)
+    }
+
+    fn marked(path: &std::path::Path) -> bool {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT stored_locally FROM fragment_hashes", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    // Impact: the Synology's first join (2026-12-25) dropped 14 batches of
+    // marks to "database is locked", so it forgot fragments it had just
+    // fetched until a sweep found the files.
+    // Should: write a mark that met a locked database once the lock clears,
+    // and acknowledge it only then.
+    #[tokio::test(start_paused = true)]
+    async fn a_mark_that_meets_a_locked_database_lands_once_it_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, pool, hash) = one_fragment(dir.path());
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(drain_local_state_queue(
+            rx,
+            pool,
+            Arc::new(WriteGate::new()),
+        ));
+
+        let locker = Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (done, mut acked) = tokio::sync::oneshot::channel();
+        tx.send(LocalStateUpdate::MarkLocal {
+            fragment_hash: hash,
+            done: Some(done),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(acked.try_recv().is_err(), "still locked: not acknowledged");
+
+        locker.execute_batch("ROLLBACK").unwrap();
+        acked.await.unwrap();
+        assert!(marked(&path));
+    }
+
+    // Should: give up on a database that stays locked and release the
+    // caller, so the queue behind it moves.
+    #[tokio::test(start_paused = true)]
+    async fn a_database_that_stays_locked_does_not_hold_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, pool, hash) = one_fragment(dir.path());
+        let gate = WriteGate::new();
+        let locker = Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            mark_batch(&pool, &gate, &[hash], true),
+        )
+        .await
+        .expect("gave up");
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert!(!marked(&path));
     }
 }

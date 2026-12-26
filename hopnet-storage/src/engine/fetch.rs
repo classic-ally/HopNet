@@ -8,10 +8,12 @@
 //!
 //! - window: blobs admitted at once (`HOPNET_PULL_WINDOW`, default 64);
 //! - global: fetches in flight across all blobs (`HOPNET_PULL_FETCH_GLOBAL`,
-//!   default 24), less `HOPNET_PULL_URGENT_RESERVE` (default 4) held back
-//!   for urgent re-encode, which runs beside the window;
+//!   default 24), of which `HOPNET_PULL_URGENT_RESERVE` (default 4, never
+//!   below 1) belong to repair, which runs in its own lane beside the
+//!   window ([`Lane`]);
 //! - per peer: fetches in flight from one source (`HOPNET_PULL_FETCH_PER_PEER`,
-//!   default 8), so one slow peer cannot take the global budget;
+//!   default 8), so one slow peer cannot take the global budget; repair has
+//!   one slot per source of its own on top;
 //! - per blob: at most a quarter of the global cap, so one many-class blob
 //!   cannot either.
 //!
@@ -122,16 +124,36 @@ impl PullLimits {
         }
     }
 
-    /// Fetch permits pulls may use: the global cap less the urgent reserve,
-    /// never below one.
+    /// Fetch permits pulls may use: the global cap less repair's, never
+    /// below one.
     pub fn pull_permits(&self) -> usize {
-        self.fetch_global.saturating_sub(self.urgent_reserve).max(1)
+        self.fetch_global
+            .saturating_sub(self.repair_permits())
+            .max(1)
+    }
+
+    /// Fetch permits of the repair lane: the urgent reserve, never below
+    /// one (a lane without a slot would never progress).
+    pub fn repair_permits(&self) -> usize {
+        self.urgent_reserve.max(1)
     }
 
     /// Fetches one blob may hold at once: a quarter of the global cap.
     pub fn per_blob(&self) -> usize {
         self.fetch_global.div_ceil(4).max(1)
     }
+}
+
+/// Which of the engine's two lanes a fetch belongs to. Each has its own
+/// slots, globally and per source peer, so neither can be starved by the
+/// other however long its queue (FETCH-PROGRESS and REPAIR-PROGRESS,
+/// `spec/engine_lanes.qnt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// Owed classes, and the rebuilds a pull falls back to.
+    Pull,
+    /// Re-encode repair, urgent and lazy.
+    Repair,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -168,6 +190,8 @@ struct BlobPark {
 pub struct SchedulerStats {
     pub window_used: usize,
     pub fetches_in_flight: usize,
+    /// Fetches in flight in the repair lane, beside the pulls' above.
+    pub repair_fetches_in_flight: usize,
     pub per_peer_in_flight: Vec<(i32, usize)>,
     pub parked_peers: Vec<ParkedPeer>,
     pub parked_blobs: usize,
@@ -188,9 +212,13 @@ pub struct FetchScheduler {
     pub limits: PullLimits,
     pub window: Arc<Semaphore>,
     global: Arc<Semaphore>,
+    /// The repair lane's fetch slots (`PullLimits::repair_permits`).
+    repair_global: Arc<Semaphore>,
     /// Pull-path rebuilds in flight (`PullLimits::rebuilds`).
     pub rebuild: Arc<Semaphore>,
     per_peer: Mutex<HashMap<i32, Arc<Semaphore>>>,
+    /// The repair lane's one slot per source peer.
+    repair_per_peer: Mutex<HashMap<i32, Arc<Semaphore>>>,
     /// One-permit gates for peers marked slow.
     slow_gates: Mutex<HashMap<i32, Arc<Semaphore>>>,
     /// Storage-view member ids, cached for `MEMBERS_TTL`.
@@ -217,8 +245,10 @@ impl FetchScheduler {
             space,
             window: Arc::new(Semaphore::new(limits.window.max(1))),
             global: Arc::new(Semaphore::new(limits.pull_permits())),
+            repair_global: Arc::new(Semaphore::new(limits.repair_permits())),
             rebuild: Arc::new(Semaphore::new(limits.rebuilds.max(1))),
             per_peer: Mutex::new(HashMap::new()),
+            repair_per_peer: Mutex::new(HashMap::new()),
             slow_gates: Mutex::new(HashMap::new()),
             members: Mutex::new(None),
             members_refreshing: std::sync::atomic::AtomicBool::new(false),
@@ -237,18 +267,30 @@ impl FetchScheduler {
             .clone()
     }
 
-    fn peer_semaphore(&self, node_id: i32) -> Arc<Semaphore> {
-        self.per_peer
+    /// The lane's fetch slots across all peers.
+    fn global(&self, lane: Lane) -> Arc<Semaphore> {
+        match lane {
+            Lane::Pull => self.global.clone(),
+            Lane::Repair => self.repair_global.clone(),
+        }
+    }
+
+    fn peer_semaphore(&self, lane: Lane, node_id: i32) -> Arc<Semaphore> {
+        let (peers, permits) = match lane {
+            Lane::Pull => (&self.per_peer, self.limits.fetch_per_peer.max(1)),
+            Lane::Repair => (&self.repair_per_peer, 1),
+        };
+        peers
             .lock()
             .unwrap()
             .entry(node_id)
-            .or_insert_with(|| Arc::new(Semaphore::new(self.limits.fetch_per_peer.max(1))))
+            .or_insert_with(|| Arc::new(Semaphore::new(permits)))
             .clone()
     }
 
     /// Free per-peer permits, for picking the least loaded source.
-    fn peer_free(&self, node_id: i32) -> usize {
-        self.peer_semaphore(node_id).available_permits()
+    fn peer_free(&self, lane: Lane, node_id: i32) -> usize {
+        self.peer_semaphore(lane, node_id).available_permits()
     }
 
     pub fn peer_parked(&self, node_id: i32, now: Instant) -> bool {
@@ -529,6 +571,8 @@ impl FetchScheduler {
         SchedulerStats {
             window_used: self.limits.window.max(1) - self.window.available_permits(),
             fetches_in_flight: self.limits.pull_permits() - self.global.available_permits(),
+            repair_fetches_in_flight: self.limits.repair_permits()
+                - self.repair_global.available_permits(),
             per_peer_in_flight: per_peer,
             parked_peers,
             parked_blobs,
@@ -566,12 +610,13 @@ pub struct Fetched {
 }
 
 /// Fetch one class: attested holders first, least-loaded first, each
-/// under the global and per-peer caps and the fetch deadline; the bytes
-/// are verified against the manifest hash. Then reactive discovery over
-/// the other reachable peers.
+/// under the lane's global and per-peer caps and the fetch deadline; the
+/// bytes are verified against the manifest hash. Then reactive discovery
+/// over the other reachable peers.
 pub async fn fetch_class<T: Transport + 'static>(
     transport: &Arc<T>,
     sched: &FetchScheduler,
+    lane: Lane,
     hash: &Blake3Hash,
     attested: &[PeerRef],
     others: &[PeerRef],
@@ -582,7 +627,7 @@ pub async fn fetch_class<T: Transport + 'static>(
         .copied()
         .filter(|p| !sched.peer_parked(p.node_id, now))
         .collect();
-    holders.sort_by_key(|p| std::cmp::Reverse(sched.peer_free(p.node_id)));
+    holders.sort_by_key(|p| std::cmp::Reverse(sched.peer_free(lane, p.node_id)));
     let mut any_answer = false;
     // A holder we could not get a slot with (busy, or a slow peer's gate)
     // has not answered: the class is retried later, never rebuilt for it.
@@ -590,15 +635,16 @@ pub async fn fetch_class<T: Transport + 'static>(
     for peer in &holders {
         // The peer's slot first, so a global slot never idles behind a
         // busy peer.
-        let peer_sem = sched.peer_semaphore(peer.node_id);
+        let peer_sem = sched.peer_semaphore(lane, peer.node_id);
         let Ok(Ok(_slot)) =
             tokio::time::timeout(sched.limits.fetch_timeout, peer_sem.acquire()).await
         else {
             busy = true;
             continue;
         };
-        // A slow peer serves one fetch at a time.
-        let _slow = if sched.peer_slow(peer.node_id, Instant::now()) {
+        // A slow peer serves one pull at a time. Repair already asks each
+        // peer for one thing at a time, and must not queue behind pulls.
+        let _slow = if lane == Lane::Pull && sched.peer_slow(peer.node_id, Instant::now()) {
             let gate = sched.slow_gate(peer.node_id);
             match tokio::time::timeout(sched.limits.fetch_timeout, gate.acquire_owned()).await {
                 Ok(Ok(permit)) => Some(permit),
@@ -610,7 +656,7 @@ pub async fn fetch_class<T: Transport + 'static>(
         } else {
             None
         };
-        let Ok(global) = sched.global.clone().acquire_owned().await else {
+        let Ok(global) = sched.global(lane).acquire_owned().await else {
             return Err(FetchMiss::NotServed);
         };
         match tokio::time::timeout(
@@ -655,7 +701,7 @@ pub async fn fetch_class<T: Transport + 'static>(
         .filter(|p| !sched.peer_parked(p.node_id, now))
         .collect();
     if !rest.is_empty() {
-        let Ok(global) = sched.global.clone().acquire_owned().await else {
+        let Ok(global) = sched.global(lane).acquire_owned().await else {
             return Err(FetchMiss::NotServed);
         };
         if let Ok(Some(data)) = tokio::time::timeout(
@@ -826,8 +872,8 @@ mod tests {
 
     // Should: read each knob from its env var, keeping the default for an
     // unset, empty or non-positive value; the reserve may be zero.
-    // Should: give pulls the global cap less the urgent reserve, and each
-    // blob a quarter of the global cap.
+    // Should: give repair the urgent reserve but never less than one slot,
+    // pulls the rest of the global cap, and each blob a quarter of the cap.
     #[test]
     fn pull_limits_read_overrides_and_derive_shares() {
         let env: HashMap<&str, &str> = [
@@ -843,7 +889,12 @@ mod tests {
             (l.window, l.fetch_global, l.fetch_per_peer, l.urgent_reserve),
             (16, 6, 8, 2)
         );
-        assert_eq!(l.pull_permits(), 4);
+        assert_eq!((l.pull_permits(), l.repair_permits()), (4, 2));
+        let none = PullLimits {
+            urgent_reserve: 0,
+            ..l
+        };
+        assert_eq!((none.pull_permits(), none.repair_permits()), (5, 1));
         assert_eq!(l.per_blob(), 2);
         assert_eq!(l.rebuilds, 1);
         assert_eq!(PullLimits::default().rebuilds, 2);
@@ -867,7 +918,9 @@ mod tests {
         for n in 0..40 {
             let hash = register(1000 + n);
             let (net, sched, holders) = (net.clone(), sched.clone(), holders.clone());
-            tasks.spawn(async move { fetch_class(&net, &sched, &hash, &holders, &[]).await });
+            tasks.spawn(async move {
+                fetch_class(&net, &sched, Lane::Pull, &hash, &holders, &[]).await
+            });
         }
         while let Some(r) = tasks.join_next().await {
             assert!(r.unwrap().is_ok());
@@ -894,7 +947,7 @@ mod tests {
         for n in 0..3 {
             let hash = register(2000 + n);
             assert_eq!(
-                fetch_class(&net, &sched, &hash, &[peer(2)], &[])
+                fetch_class(&net, &sched, Lane::Pull, &hash, &[peer(2)], &[])
                     .await
                     .err(),
                 Some(FetchMiss::Unreachable)
@@ -902,9 +955,11 @@ mod tests {
         }
         assert!(sched.peer_parked(2, Instant::now()));
         let live = register(2100);
-        assert!(fetch_class(&net, &sched, &live, &[peer(3)], &[])
-            .await
-            .is_ok());
+        assert!(
+            fetch_class(&net, &sched, Lane::Pull, &live, &[peer(3)], &[])
+                .await
+                .is_ok()
+        );
         assert!(!sched.peer_parked(3, Instant::now()));
     }
 
@@ -1058,7 +1113,7 @@ mod tests {
         let net = Net::new(&[(3, Peer::Serves)], 1);
         let sched = FetchScheduler::new(limits(4, 2, 1_000));
         let hash = register(4000);
-        let fetched = fetch_class(&net, &sched, &hash, &[peer(3)], &[])
+        let fetched = fetch_class(&net, &sched, Lane::Pull, &hash, &[peer(3)], &[])
             .await
             .ok()
             .unwrap();
@@ -1084,7 +1139,7 @@ mod tests {
         assert!(sched.peer_slow(2, Instant::now()));
         let _held = sched.slow_gate(2).acquire_owned().await.unwrap();
         let hash = register(5000);
-        let got = fetch_class(&net, &sched, &hash, &[peer(2)], &[]).await;
+        let got = fetch_class(&net, &sched, Lane::Pull, &hash, &[peer(2)], &[]).await;
         assert_eq!(got.err(), Some(FetchMiss::Unreachable));
 
         assert_eq!(
@@ -1118,7 +1173,7 @@ mod tests {
         let sched = FetchScheduler::new(limits(4, 2, 50));
         let hash = register(3000);
         let started = Instant::now();
-        let got = fetch_class(&net, &sched, &hash, &[peer(2)], &[]).await;
+        let got = fetch_class(&net, &sched, Lane::Pull, &hash, &[peer(2)], &[]).await;
         assert_eq!(got.err(), Some(FetchMiss::Unreachable));
         assert!(started.elapsed() < Duration::from_secs(2));
         let stats = sched.stats(Instant::now());

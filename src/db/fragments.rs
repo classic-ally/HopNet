@@ -87,7 +87,12 @@ pub fn mark_fragments_local_state_batch(
                 hopnet_storage::store::mark_local_state_batch(&tx, fragment_hashes, stored_locally)
                     .map_err(|e| {
                         tracing::error!("mark_local_state_batch failed: {e}");
-                        DatabaseError::ProcessingError
+                        match e {
+                            hopnet_storage::StorageError::Transient(code) => {
+                                DatabaseError::Transient(code)
+                            }
+                            _ => DatabaseError::ProcessingError,
+                        }
                     })?;
             crate::db::shared::commit_timed(tx).map_err(|e| {
                 tracing::error!("Failed to commit batch fragment update: {:?}", e);

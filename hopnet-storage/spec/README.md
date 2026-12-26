@@ -47,6 +47,38 @@ wins.
 - `full` — real parameters (K=10, 30 classes, 10 nodes) for deep
   random simulation.
 
+## The lanes model
+
+`engine_lanes.qnt` is a separate, small model of what `storage_policy.qnt`
+cannot see by construction: one chunk's work holding up another's. A node
+has a queue of fetches and a queue of repairs, both refilled at will by the
+environment, transfers that may take their full deadline, and a space pause.
+
+- `fetchProgress` (FETCH-PROGRESS): while a fetch waits and the node is not
+  held back for space, one starts within a deadline, however long the repair
+  queue.
+- `repairProgress` (REPAIR-PROGRESS): while a repair waits, one starts within
+  the time of the one running, however long the fetch queue.
+- `inductive` implies both and is preserved by every step, so the check
+  covers runs of any length (for the config's sizes).
+- `lanes` is the engine; `single_loop_neg` is the loop it replaced and must
+  violate `fetchProgress`.
+
+Progress means the work gets its turn, not that it succeeds.
+
+```sh
+quint test spec/engine_lanes.qnt --main lanes
+quint test spec/engine_lanes.qnt --main single_loop_neg --match starves
+# Apalache, under a minute:
+quint verify spec/engine_lanes.qnt --main lanes \
+  --invariant progress --inductive-invariant inductive
+# must find a counterexample:
+quint verify spec/engine_lanes.qnt --main single_loop_neg \
+  --invariant fetchProgress --max-steps 5
+```
+
+The engine tests of the same names are in `src/engine/mod.rs`.
+
 ## Invariants and the checking regime (RFC-STORAGE-003)
 
 - `safety` (INV-DURABLE) and `evictSafe` (INV-EVICT-SAFE): exhaustive

@@ -22,6 +22,7 @@ mod documentprovider_write;
 mod eviction;
 pub(crate) mod evidence_observe;
 mod evidence_voteout;
+mod fetch_beside_repairs;
 mod file_upload;
 mod fileprovider_device_token;
 mod fragment_distribution;
@@ -357,6 +358,14 @@ pub fn mesh_creation_env(test_name: &str) -> Vec<(&'static str, String)> {
             // AUTO (default) is majority at v=3: 2 of 3 alive keeps
             // committing metrics/self-check txs.
         ],
+        // No repair grace: a node that just booted repairs at once.
+        // A short availability bucket, so the stopped nodes count as offline
+        // after one round of metrics (the default is 10 minutes); the tiers
+        // keep their defaults, so they stay members.
+        "fetch-beside-repairs" => vec![
+            ("HOPNET_GENESIS_STORAGE_POLICY", "availability_step_secs=10"),
+            ("HOPNET_REPAIR_GRACE_SECS", "0"),
+        ],
         // Both planes on one kill: consensus knobs match vote-out (fast
         // vote-out); storage cold tier = 90s (second-largest) — larger than
         // the vote-out budget, so the decoupling snapshot is race-immune even
@@ -393,6 +402,9 @@ pub fn preferred_auto_nodes(test_name: &str) -> Option<u32> {
         // 6 nodes: forms in the majority region (seats 5 + pooled spare, or
         // 6); the test adds the 7th itself to watch the seam get crossed.
         "auto-seam" => Some(6),
+        // Two stop: 3 of 5 still decide, and the files drop below the
+        // watermark (losing one node of a small mesh does not get there).
+        "fetch-beside-repairs" => Some(5),
         // The mixed-version gate holds one of three seats out of the
         // locked class; majority (AUTO at v=3) keeps the pair deciding.
         "mixed-version-mesh" => Some(3),
@@ -517,6 +529,11 @@ pub async fn run_test_by_name(
         }
         "eviction-under-pressure" => {
             eviction::EvictionUnderPressure
+                .run(mesh_id, nodes, flags)
+                .await
+        }
+        "fetch-beside-repairs" => {
+            fetch_beside_repairs::FetchBesideRepairs
                 .run(mesh_id, nodes, flags)
                 .await
         }
@@ -838,6 +855,7 @@ pub fn list_test_names() -> Vec<&'static str> {
         "tier-membership",
         "eviction-under-pressure",
         "re-encode-after-departure",
+        "fetch-beside-repairs",
         "multi-user-isolation",
         "multi-user-sharing",
         "multi-user-sharing-live-link",
