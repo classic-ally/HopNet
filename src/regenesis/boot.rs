@@ -147,6 +147,10 @@ pub fn write_awaiting_marker(db_path: &str, required: u32) {
     }
 }
 
+pub fn clear_awaiting_marker(db_path: &str) {
+    let _ = std::fs::remove_file(awaiting_upgrade_path(db_path));
+}
+
 pub fn agreed_version_path(db_path: &str) -> PathBuf {
     Path::new(db_path)
         .parent()
@@ -802,7 +806,7 @@ fn rollback_transition(db_path: &str, running_code: u32) -> Option<BootOutcome> 
     // restored database too (it only ever adds flags).
     crate::regenesis::join::clear_staging(&crate::regenesis::join::staging_path(db_path));
     remove_with_sidecars(&next_path(db_path));
-    let _ = std::fs::remove_file(awaiting_upgrade_path(db_path));
+    clear_awaiting_marker(db_path);
 
     let epoch = read_epoch_of(db_path).unwrap_or(1);
     // A rollback is a version transition BACKWARDS: rewrite the
@@ -873,7 +877,7 @@ fn checkpoint_and_swap(db_path: &str, conn: rusqlite::Connection) -> Result<(), 
             next.display()
         )));
     }
-    let _ = std::fs::remove_file(awaiting_upgrade_path(db_path));
+    clear_awaiting_marker(db_path);
     Ok(())
 }
 

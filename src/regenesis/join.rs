@@ -144,10 +144,14 @@ pub fn join_state() -> Option<String> {
     JOIN_STATE.lock().ok().and_then(|g| g.clone())
 }
 
+/// Logged when it changes: a node that stays behind is triggered, and says
+/// the same thing, every probe.
 fn set_state(s: impl Into<String>) {
     let s = s.into();
-    tracing::info!("epoch join: {s}");
     if let Ok(mut slot) = JOIN_STATE.lock() {
+        if slot.as_ref() != Some(&s) {
+            tracing::info!("epoch join: {s}");
+        }
         *slot = Some(s);
     }
 }
@@ -244,17 +248,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// The whole online side: fetch, verify, stage, request restart. Never
 /// touches the live database.
 ///
-/// `Ok(())` means staging is complete — either the restart was signalled
-/// or, on a version mismatch, the awaiting-upgrade marker was written and
-/// the staged inputs wait for the upgraded binary (the boot path's
-/// version gate runs before anything schema-touching, so the old binary
-/// never builds the new epoch's database).
+/// `Ok(())` means staging is complete: `finish_staged` then restarts into
+/// the epoch, activating the release it requires if that is staged here, or
+/// marks the node as awaiting the upgrade. The boot path checks the version
+/// again before anything schema-touching, so the wrong binary never builds
+/// the new epoch database.
 pub async fn run_epoch_join(
     app_state: &AppState,
     db_path: &str,
     anchor: JoinAnchor,
     peers: Vec<PeerRef>,
 ) -> Result<(), String> {
+    let activation = crate::upgrade::ActivationEnv::from_env();
     let transport = CommsTransport {
         comms: app_state.comms.clone(),
     };
@@ -265,6 +270,7 @@ pub async fn run_epoch_join(
         peers,
         &transport,
         crate::version::effective_running_code(),
+        activation.as_ref(),
     )
     .await
 }
@@ -279,6 +285,7 @@ pub async fn run_epoch_join_with(
     peers: Vec<PeerRef>,
     transport: &dyn JoinTransport,
     running_code: u32,
+    activation: Option<&crate::upgrade::ActivationEnv>,
 ) -> Result<(), String> {
     let staging = staging_path(db_path);
 
@@ -293,21 +300,15 @@ pub async fn run_epoch_join_with(
     // refuses the epoch, so the node exits, boots, parks, and is briefly
     // unreachable for nothing.
     if let Some(m) = read_manifest(&staging) {
-        if running_code == m.required_version_code {
-            set_state(format!(
-                "staged for epoch {} — awaiting restart",
-                m.target_epoch
-            ));
-            app_state.restart_signal.notify_one();
-        } else {
-            set_state(format!(
-                "staged for epoch {}, but it requires version {} (running {}) — awaiting upgrade",
-                m.target_epoch,
-                crate::version::format_code(m.required_version_code),
-                crate::version::format_code(running_code),
-            ));
-            crate::regenesis::boot::write_awaiting_marker(db_path, m.required_version_code);
-        }
+        finish_staged(
+            app_state,
+            db_path,
+            m.target_epoch,
+            m.required_version_code,
+            running_code,
+            activation,
+        )
+        .await;
         return Ok(());
     }
     if peers.is_empty() {
@@ -346,66 +347,84 @@ pub async fn run_epoch_join_with(
         records.len()
     ));
 
-    // The version gate is the boot path's job (it must hold across a
-    // crash too), but checking here keeps a mismatched node from
-    // downloading a snapshot it cannot import.
-    let required = target_record.required_version_code;
-    let running = running_code;
-
+    // Fetched whatever version the epoch requires: the download is the
+    // slow part and the bytes are certified, so the right binary boots
+    // straight into the rebuild.
     std::fs::create_dir_all(&staging).map_err(|e| format!("staging dir: {e}"))?;
-    if running == required {
-        let len = fetch_snapshot(
-            transport,
-            &peers,
-            target_record.epoch,
-            &target_record.snapshot_hash,
-            &staging,
-            &app_state.first_join,
-        )
-        .await?;
-        stage_manifest(
-            &staging,
-            &records,
-            target_record,
-            my_epoch,
-            len,
-            manual_fingerprint,
-        )?;
-        set_state(format!(
-            "staged for epoch {} — requesting restart",
-            target_record.epoch
-        ));
-        app_state.restart_signal.notify_one();
-    } else {
-        // Stage the snapshot anyway: the download is the slow part and
-        // the bytes are certified, so the upgraded binary boots straight
-        // into the rebuild.
-        let len = fetch_snapshot(
-            transport,
-            &peers,
-            target_record.epoch,
-            &target_record.snapshot_hash,
-            &staging,
-            &app_state.first_join,
-        )
-        .await?;
-        stage_manifest(
-            &staging,
-            &records,
-            target_record,
-            my_epoch,
-            len,
-            manual_fingerprint,
-        )?;
-        set_state(format!(
-            "staged for epoch {}, but it requires version {} (running {}) — awaiting upgrade",
-            target_record.epoch,
-            crate::version::format_code(required),
-            crate::version::format_code(running),
-        ));
-        crate::regenesis::boot::write_awaiting_marker(db_path, required);
-    }
+    let len = fetch_snapshot(
+        transport,
+        &peers,
+        target_record.epoch,
+        &target_record.snapshot_hash,
+        &staging,
+        &app_state.first_join,
+    )
+    .await?;
+    stage_manifest(
+        &staging,
+        &records,
+        target_record,
+        my_epoch,
+        len,
+        manual_fingerprint,
+    )?;
+    finish_staged(
+        app_state,
+        db_path,
+        target_record.epoch,
+        target_record.required_version_code,
+        running_code,
+        activation,
+    )
+    .await;
     Ok(())
+}
+
+/// What a complete staging leads to: a restart when this binary, or a
+/// release already staged on this node, can build the epoch; otherwise
+/// the awaiting-upgrade marker. The triggers keep firing while the node is
+/// behind, so a release staged later is picked up by the next one.
+async fn finish_staged(
+    app_state: &AppState,
+    db_path: &str,
+    epoch: u64,
+    required: u32,
+    running: u32,
+    activation: Option<&crate::upgrade::ActivationEnv>,
+) {
+    if running == required {
+        set_state(format!("staged for epoch {epoch} — requesting restart"));
+        app_state.restart_signal.notify_one();
+        return;
+    }
+    let version = crate::version::format_code(required);
+    let refusal = match activation.cloned() {
+        // Blocking: it hashes the staged release or runs its `--version`.
+        Some(env) => tokio::task::spawn_blocking(move || env.try_activate(required))
+            .await
+            .unwrap_or_else(|e| Err(format!("activation task: {e}")))
+            .err(),
+        None => Some("this deployment does not activate releases itself".to_string()),
+    };
+    match refusal {
+        None => {
+            set_state(format!(
+                "staged for epoch {epoch}, activated {version} — requesting restart"
+            ));
+            // An earlier trigger may have marked the node before the
+            // release was staged.
+            crate::regenesis::boot::clear_awaiting_marker(db_path);
+            app_state.restart_signal.notify_one();
+        }
+        Some(reason) => {
+            set_state(format!(
+                "staged for epoch {epoch}, but it requires version {version} (running {}) — \
+                 awaiting upgrade: {reason}",
+                crate::version::format_code(running),
+            ));
+            crate::regenesis::boot::write_awaiting_marker(db_path, required);
+        }
+    }
 }
 
 fn stage_manifest(
@@ -2032,6 +2051,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET,
+            None,
         ))
         .expect("join stages");
 
@@ -2102,6 +2122,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET,
+            None,
         ))
         .expect("join stages");
 
@@ -2135,6 +2156,7 @@ mod tests {
             vec![peer(2), peer(3)],
             &transport,
             TARGET,
+            None,
         ))
         .expect("the honest peer completes the join");
 
@@ -2163,6 +2185,7 @@ mod tests {
                 vec![peer(2)],
                 &transport,
                 TARGET,
+                None,
             ))
             .expect_err("no lineage to join");
         assert!(err.contains("lineage"), "{err}");
@@ -2188,6 +2211,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET,
+            None,
         ))
         .unwrap();
         let first_calls = transport.calls.lock().unwrap().len();
@@ -2199,6 +2223,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET,
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -2471,6 +2496,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET,
+            None,
         ))
         .expect("join stages");
         let seen = transport.seen.into_inner().unwrap();
@@ -2603,6 +2629,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET + 100,
+            None,
         ))
         .unwrap();
         assert!(read_manifest(&staging_path(&db_path)).is_some());
@@ -2616,6 +2643,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET + 100,
+            None,
         ))
         .unwrap();
         rt().block_on(async {
@@ -2638,6 +2666,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET,
+            None,
         ))
         .unwrap();
         rt().block_on(async {
@@ -2672,6 +2701,7 @@ mod tests {
             vec![peer(2)],
             &transport,
             TARGET + 100,
+            None,
         ))
         .unwrap();
 
@@ -2700,5 +2730,101 @@ mod tests {
                 "a version-mismatched node must not request a restart"
             );
         });
+    }
+
+    /// The release the epoch requires, staged beside the profile exactly
+    /// as the upgrade tick leaves it.
+    fn staged_release(dir: &Path) -> (crate::upgrade::ActivationEnv, PathBuf, PathBuf) {
+        use crate::upgrade::nix_provider::tests::{plant_staged, test_env};
+        let nix_dir = dir.join("nix");
+        std::fs::create_dir_all(&nix_dir).unwrap();
+        let env = test_env(&nix_dir);
+        let store = plant_staged(&nix_dir, &env, &crate::version::format_code(TARGET), true);
+        let profile = env.profile.clone();
+        (crate::upgrade::ActivationEnv::Nix(env), profile, store)
+    }
+
+    fn restart_requested(app_state: &AppState) -> bool {
+        rt().block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                app_state.restart_signal.notified(),
+            )
+            .await
+            .is_ok()
+        })
+    }
+
+    // Impact: a validator that missed the seal (production, the 2026.12.3
+    // crossing) had the new release on disk and still ran the old one,
+    // voted out, until someone restarted it by hand.
+    // Should: switch to the staged release and request a restart when the
+    // epoch it joined requires that release.
+    // Should not: mark the node as awaiting an upgrade it already has.
+    #[test]
+    fn version_mismatch_activates_the_staged_release() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        let client_dir = tempfile::tempdir().unwrap();
+        let (app_state, db_path) = straggler(client_dir.path());
+        let (activation, profile, store) = staged_release(client_dir.path());
+
+        let transport = LocalTransport::new(vec![(2, server)]);
+        rt().block_on(run_epoch_join_with(
+            &app_state,
+            &db_path,
+            JoinAnchor::OwnDb,
+            vec![peer(2)],
+            &transport,
+            TARGET + 100,
+            Some(&activation),
+        ))
+        .unwrap();
+
+        assert!(read_manifest(&staging_path(&db_path)).is_some());
+        assert_eq!(std::fs::read_link(&profile).ok(), Some(store));
+        assert!(restart_requested(&app_state));
+        assert!(!crate::regenesis::boot::awaiting_upgrade_path(&db_path).exists());
+    }
+
+    // Impact: the release can finish downloading after the epoch does, and
+    // the join is triggered again for as long as the node is behind.
+    // Should: wait, marked, while the release is not staged.
+    // Should: switch to it and request a restart on the first trigger after
+    // it is.
+    #[test]
+    fn a_release_staged_after_the_join_is_picked_up() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let server = transitioned(server_dir.path());
+        let client_dir = tempfile::tempdir().unwrap();
+        let (app_state, db_path) = straggler(client_dir.path());
+        let transport = LocalTransport::new(vec![(2, server)]);
+        let join = |activation: &crate::upgrade::ActivationEnv| {
+            rt().block_on(run_epoch_join_with(
+                &app_state,
+                &db_path,
+                JoinAnchor::OwnDb,
+                vec![peer(2)],
+                &transport,
+                TARGET + 100,
+                Some(activation),
+            ))
+            .unwrap();
+        };
+        let marker = crate::regenesis::boot::awaiting_upgrade_path(&db_path);
+
+        let empty = client_dir.path().join("nothing-staged");
+        std::fs::create_dir_all(&empty).unwrap();
+        join(&crate::upgrade::ActivationEnv::Nix(
+            crate::upgrade::nix_provider::tests::test_env(&empty),
+        ));
+        assert!(marker.exists());
+        assert!(!restart_requested(&app_state));
+
+        let (activation, profile, store) = staged_release(client_dir.path());
+        join(&activation);
+        assert_eq!(std::fs::read_link(&profile).ok(), Some(store));
+        assert!(restart_requested(&app_state));
+        assert!(!marker.exists());
     }
 }

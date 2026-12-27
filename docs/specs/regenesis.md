@@ -737,6 +737,10 @@ protocol it checks.
     worst a lying peer achieves is a wasted download. An incomplete
     staging is KEPT (an interrupted download resumes); one that
     fails verification at boot is discarded and refetched.
+    When the epoch requires another version, the online half activates
+    the staged release first (RFC-021 rule 2) and restarts into it;
+    with none staged it writes the awaiting-upgrade marker, and each
+    later trigger tries again (consensus-bugs 25).
   - **Gate order for a staged join: VERSION first.** The node-local
     carry copies rows blind and is only safe under exact-version
     equality, so an old binary parks (staging kept) before anything

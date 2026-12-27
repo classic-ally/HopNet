@@ -118,7 +118,8 @@ an audit found a view-change safety hole. See RFC-013 for the full design
       weak-subjectivity overlap rule (thresholds from the active
       quorum profile, never hardcoded); stage-then-restart for a
       straggler, reusing the S6 boot rebuild, with the version gate
-      ahead of anything schema-touching; in-process epoch join for
+      ahead of anything schema-touching (a staged release the epoch
+      requires is activated first, consensus-bugs 25); in-process epoch join for
       fresh nodes, which subsumes the height-0 bootstrap; a manual
       re-trust route for churn past the overlap window; post-import
       fragment reconcile (re-marks only; unbacked files are left for
