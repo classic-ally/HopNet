@@ -761,13 +761,23 @@ fn build_invite(
     let invitee_key = hopnet_projection::user_keys::kem_key(conn, invitee)
         .map_err(|e| internal(format!("kem key: {e:?}")))?
         .ok_or((StatusCode::NOT_FOUND, "unknown user".to_string()))?;
+    let group = hopnet_storage::groups::GroupRef::photo_library(&library_id);
+    let newest = hopnet_storage::groups::newest_key(conn, &group)
+        .map_err(|e| internal(format!("group key: {e:?}")))?;
+    if newest.is_some_and(|key| invitee_key.suite().kem() < key.public_key.suite().kem()) {
+        return Err((
+            StatusCode::CONFLICT,
+            "This library is protected against quantum computers, and their key is not yet. \
+             Ask them to change their passphrase, then invite them again."
+                .to_string(),
+        ));
+    }
     let library_key = hopnet_photos_core::crypto::unwrap_library_key(&library_id, &own, ring)
         .map_err(|e| internal(format!("unwrap: {e}")))?;
     let grant =
         hopnet_photos_core::crypto::wrap_library_key(&library_id, &invitee_key, &library_key)
             .map_err(|e| internal(format!("wrap: {e}")))?;
 
-    let group = hopnet_storage::groups::GroupRef::photo_library(&library_id);
     let mut group_grants = Vec::new();
     for id in ring.key_ids() {
         let of_library = hopnet_storage::groups::key(conn, &id)

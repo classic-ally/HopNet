@@ -2,10 +2,11 @@
 //! and the handlers their transactions meet.
 
 use hopnet_common::CustomUUID;
-use hopnet_crypto::{SymKey, UserCustody, WrapDomain, seal};
+use hopnet_crypto::{NewGeneration, Root, SymKey, UserCustody, WrapDomain, seal};
 use hopnet_photos::db::libraries;
 use hopnet_photos::envelopes::{
-    CreateSharedLibraryPayload, LibraryGroupKey, LibraryRemoveMemberPayload,
+    CreateSharedLibraryPayload, LibraryGroupKey, LibraryInvitePayload, LibraryKeyWrap,
+    LibraryRemoveMemberPayload,
 };
 use rusqlite::params;
 
@@ -21,12 +22,34 @@ type Pool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 struct Member {
     id: i32,
     seed: [u8; 32],
+    /// Their next generation, once they changed their passphrase.
+    rotated: Option<NewGeneration>,
     ring: KeyRing,
 }
 
 impl Member {
     fn custody(&self) -> UserCustody {
-        UserCustody::from_keychain(&self.seed)
+        let identity = UserCustody::from_keychain(&self.seed);
+        let Some(new) = &self.rotated else {
+            return identity;
+        };
+        let root = Root::from_keychain(1, &new.custody.keychain_secret());
+        UserCustody::unlock(root, std::slice::from_ref(&new.record)).unwrap()
+    }
+
+    /// Change their passphrase, and sign in again.
+    fn change_passphrase(&mut self, conn: &mut Connection) {
+        let new = self.custody().rotate("words").unwrap();
+        let payload = handlers::CreateRootGenerationPayload::of(&new).unwrap();
+        process(
+            conn,
+            self.id,
+            &handlers::CreateRootGenerationHandler,
+            &payload,
+        )
+        .unwrap();
+        self.rotated = Some(new);
+        self.ring = KeyRing::new(Arc::new(self.custody()));
     }
 }
 
@@ -50,7 +73,12 @@ fn members(pool: &Pool, count: u8) -> Vec<Member> {
             )
             .unwrap();
             let ring = KeyRing::new(Arc::new(UserCustody::from_keychain(&seed)));
-            Member { id, seed, ring }
+            Member {
+                id,
+                seed,
+                rotated: None,
+                ring,
+            }
         })
         .collect()
 }
@@ -459,4 +487,149 @@ impl Library {
             .unwrap()
             .recipients
     }
+}
+
+impl Library {
+    /// The suite of the key the library's photos are sealed to now.
+    fn suite(&self) -> KemSuite {
+        let conn = self.pool.get().unwrap();
+        let key = libraries::current_group_key(&conn, &self.id).unwrap();
+        key.unwrap().public_key.suite().kem().unwrap()
+    }
+
+    /// How many of the photos' grants are still X25519.
+    fn classical_grants(&self) -> usize {
+        let conn = self.pool.get().unwrap();
+        let count = |table: &str| {
+            let mut stmt = conn.prepare(&format!("SELECT grant FROM {table}")).unwrap();
+            let grants = stmt.query_map([], |r| r.get(0)).unwrap();
+            grants
+                .map(|g: rusqlite::Result<hopnet_crypto::Grant>| g.unwrap().suite())
+                .filter(|suite| *suite == KemSuite::X25519V1)
+                .count()
+        };
+        GRANTS.iter().map(|(table, _, _)| count(table)).sum()
+    }
+}
+
+// Impact: this is how every shared library becomes post-quantum: one member
+// at a time, with nobody shut out in between and nothing left behind.
+// Should: stay classical and readable while one member is, and then move its
+// key and every photo to the hybrid suite.
+// Should not: accept a hybrid key early, or replace the hybrid one again.
+#[test]
+fn a_library_goes_hybrid_with_its_last_member() {
+    let state = create_test_app_state();
+    let mut people = members(&state.db_pool, 2);
+    let [ann, ben] = &mut people[..] else {
+        unreachable!()
+    };
+    let mut library = Library::old(&state.db_pool, &[ann, ben]);
+    library.publish(ann);
+    library.work(ann);
+    library.work(ben);
+
+    ann.change_passphrase(&mut state.db_pool.get().unwrap());
+    library.publish(ann);
+    library.work(ann);
+    library.work(ben);
+    assert_eq!(library.suite(), KemSuite::X25519V1);
+    for member in [&*ann, &*ben] {
+        assert_eq!(library.readable(member), [true; 2]);
+        assert_eq!(library.next(member), None);
+    }
+    let early = LibraryGroupKey {
+        generation: 1,
+        ..converge::new_group_key(&library.id, &library.key, 1, &[ann.ring.kem_key()]).unwrap()
+    };
+    let early = hopnet_photos::envelopes::LibraryRotateKeyPayload {
+        library_id: library.id.clone(),
+        group_key: early,
+        operation_id: CustomUUID::new(None),
+    };
+    let early = bincode::serde::encode_to_vec(&early, bincode::config::standard()).unwrap();
+    assert_eq!(
+        library.submit(ann, ("library_rotate_key", early)),
+        Err(DatabaseError::ConflictError)
+    );
+
+    ben.change_passphrase(&mut state.db_pool.get().unwrap());
+    for member in [&*ben, &*ann, &*ben] {
+        library.work(member);
+        for member in [&*ann, &*ben] {
+            assert_eq!(library.readable(member), [true; 2]);
+        }
+    }
+    library.publish(ann);
+    assert_eq!(library.suite(), KemSuite::XWing768V1);
+    assert_eq!(library.classical_grants(), 0);
+    for member in [&*ann, &*ben] {
+        assert_eq!(library.readable(member), [true; 3]);
+        assert!(library.opens_library_key(member));
+        assert_eq!(library.next(member), None);
+    }
+}
+
+// Impact: RFC-028 I9. One X25519 grant of a hybrid library's key hands a
+// quantum computer the whole library.
+// Should not: let anyone invite a user whose key is still classical into a
+// hybrid library.
+// Should: let them in once they changed their passphrase.
+#[test]
+fn a_hybrid_library_takes_no_classical_invitee() {
+    let state = create_test_app_state();
+    let mut people = members(&state.db_pool, 2);
+    let [ann, ben] = &mut people[..] else {
+        unreachable!()
+    };
+    let mut library = Library::old(&state.db_pool, &[ann]);
+    ann.change_passphrase(&mut state.db_pool.get().unwrap());
+    library.publish(ann);
+    library.work(ann);
+    assert_eq!(library.suite(), KemSuite::XWing768V1);
+
+    let invite = |library: &Library, to: &Member| {
+        let conn = library.pool.get().unwrap();
+        refresh_groups(&conn, &ann.ring).unwrap();
+        let group = libraries::current_group_key(&conn, &library.id).unwrap();
+        let group = group.unwrap().public_key;
+        // `grant_to` would refuse; a tampered client has other ways.
+        let held = groups::grant_to(&conn, &group.key_id(), &ann.ring.user().key_ids());
+        let kind = hopnet_crypto::GroupKind::PhotoLibrary;
+        let to_key = to.ring.kem_key();
+        let grant = ann.ring.rewrap(
+            &held.unwrap().unwrap(),
+            &kind.domain(),
+            &kind.grant_id(&group),
+            &to_key,
+        );
+        let payload = LibraryInvitePayload {
+            library_id: library.id.clone(),
+            invitee: LibraryKeyWrap {
+                user_id: to.id,
+                grant: hopnet_photos_core::crypto::wrap_library_key(
+                    &library.id,
+                    &to_key,
+                    &library.key,
+                )
+                .unwrap(),
+            },
+            group_grants: vec![hopnet_storage::GroupGrant {
+                group_key: group.key_id(),
+                grant: grant.unwrap(),
+            }],
+            operation_id: CustomUUID::new(None),
+        };
+        drop(conn);
+        let payload = bincode::serde::encode_to_vec(&payload, bincode::config::standard());
+        library.submit(ann, ("library_invite", payload.unwrap()))
+    };
+    assert_eq!(
+        invite(&library, ben),
+        Err(DatabaseError::InvalidPayload),
+        "classical"
+    );
+    ben.change_passphrase(&mut state.db_pool.get().unwrap());
+    assert_eq!(invite(&library, ben), Ok(()));
+    assert_eq!(library.readable(ben), [true]);
 }

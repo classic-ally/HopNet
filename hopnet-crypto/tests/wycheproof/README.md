@@ -11,6 +11,11 @@ for AES-SIV, to 512-bit keys, the size `Aes256Siv` takes), one test per line.
 | `ed25519_test.json` | `ed25519_test.json` | `verify` (strict) |
 | `chacha20_poly1305_test.json` | `chacha20_poly1305_test.json` | grant, identity-key and chunk AEAD |
 | `aead_aes_siv_cmac_test.json` | `aead_aes_siv_cmac_test.json` | the drive path cipher |
+| `mlkem_768_test.json` | `mlkem_768_test.json` | the ML-KEM half of an X-Wing key and of opening |
+| `mlkem_768_encaps_test.json` | `mlkem_768_encaps_test.json` | the ML-KEM half of sealing, and the key check |
+
+The two ML-KEM files keep three tests of each kind from the `FIPS 203` groups
+(a kind is a `comment` without its number) and all of the others.
 
 To refresh, fetch the same files at a newer commit and trim them the same
 way (groups, then the listed test fields), then update the commit above.

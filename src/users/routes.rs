@@ -9,9 +9,16 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use super::helpers::submit_onboarding_update;
-use super::types::UpdateUserProfilePayload;
+use super::types::{NewUser, UpdateUserProfilePayload};
+use crate::rekey::passphrase::{Refusal, require_private};
+use crate::tls::NegotiatedGroup;
 use crate::{AppState, db::users, types::User};
 use hopnet_common::{OnboardingFlag, OnboardingFlags, PublicUserInfo, SelfUserInfo};
+use hopnet_crypto::UserCustody;
+use hopnet_storage::{
+    GroupGrant,
+    groups::{self, GroupRef},
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -211,111 +218,60 @@ pub struct UserRequest {
 pub async fn post_users(
     State(app_state): State<AppState>,
     Extension(user_id): Extension<i32>,
+    group: Option<Extension<NegotiatedGroup>>,
     Json(payload): Json<UserRequest>,
-) -> impl IntoResponse {
-    // Server generates all key material
-    // Generate passphrase server-side
+) -> Result<(StatusCode, Json<hopnet_common::setup::PassphraseResponse>), Refusal> {
+    const FAILED: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
+    // The answer carries the passphrase.
+    require_private(group)?;
+
+    // The server makes the keys and the passphrase. One Argon2id pass, 3-5s.
     let passphrase = crate::passphrase::generate_passphrase();
-
-    // Wrap the new identity key with the passphrase (3-5s Argon2id)
-    let passphrase_clone = passphrase.clone();
-    let wrap_result = tokio::task::spawn_blocking(move || {
-        let custody = hopnet_crypto::UserCustody::generate();
-        let wrap = custody.wrap_for_passphrase(&passphrase_clone)?;
-        let (pubkey, x25519_pubkey) = crate::auth::user_public_keys(&custody)?;
-        Ok::<_, hopnet_crypto::CryptoError>((pubkey, x25519_pubkey, wrap))
+    let words = passphrase.clone();
+    let (new, _) = tokio::task::spawn_blocking(move || {
+        NewUser::mint(payload.username, &UserCustody::generate(), &words)
     })
-    .await;
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or(FAILED)?;
 
-    let (pubkey, x25519_pubkey, wrap) = match wrap_result {
-        Ok(Ok(result)) => result,
-        _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-
-    let user = User::new(
-        0,
-        payload.username,
-        pubkey,
-        x25519_pubkey,
-        wrap.encrypted,
-        wrap.salt,
-    );
-
-    // Mesh-key grant for the new member (RFC-014 induction from genesis):
-    // the creating user's custody rewraps the mesh key from its own grant
-    // to the new user's pubkey; the key never leaves custody. Rides the
-    // insert_user tx so every node installs the grant atomically with the
-    // user row.
+    // Mesh-key grant for the new member (RFC-014 induction from genesis): the
+    // creator hands on the key they hold, sealed to the new user. It rides the
+    // insert_user tx so every node installs it atomically with the user row.
+    let session = app_state.get_session(user_id).await?;
     let mesh_grant = {
-        let session = match app_state.get_session(user_id).await {
-            Ok(s) => s,
-            Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-        };
-        let conn = match app_state.db_pool.get() {
-            Ok(c) => c,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let mesh = hopnet_storage::groups::GroupRef::mesh();
-        let mesh_key = match hopnet_storage::groups::newest_key(&conn, &mesh) {
-            Ok(Some(key)) => key.public_key,
-            _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let creator_grant = match hopnet_storage::groups::grant_to(
-            &conn,
-            &mesh_key.key_id(),
-            &hopnet_crypto::Custody::key_ids(&*session.custody),
-        ) {
-            Ok(Some(g)) => g,
-            _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        drop(conn);
-        let kind = hopnet_crypto::GroupKind::Mesh;
-        match hopnet_crypto::Custody::rewrap(
-            &*session.custody,
-            &creator_grant,
-            &kind.domain(),
-            &kind.grant_id(&mesh_key),
-            &user.x25519_pubkey.kem_key(),
-        ) {
-            Ok(grant) => hopnet_storage::GroupGrant {
-                group_key: mesh_key.key_id(),
-                grant,
-            },
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        let conn = app_state.db_pool.get().map_err(|_| FAILED)?;
+        crate::rekey::refresh_groups(&conn, &session.custody)?;
+        let mesh_key = groups::newest_key(&conn, &GroupRef::mesh()).map_err(|_| FAILED)?;
+        let mesh_key = mesh_key.ok_or(FAILED)?.public_key.key_id();
+        let held = session.custody.group(&mesh_key).ok_or(FAILED)?;
+        GroupGrant {
+            group_key: mesh_key,
+            grant: held.grant_to(&new.root.kem_key).map_err(|_| FAILED)?,
         }
     };
 
-    let insert_payload = crate::users::types::InsertUserPayload { user, mesh_grant };
-
-    // Encode payload with bincode::serde standard config
-    match bincode::serde::encode_to_vec(&insert_payload, bincode::config::standard()) {
-        Ok(encoded_user) => {
-            let transaction = match crate::consensus::dispatch::create_signed_user_transaction(
-                &app_state,
-                "insert_user".to_string(),
-                encoded_user,
-                user_id,
-            )
-            .await
-            {
-                Ok(tx) => tx,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            };
-            let transactions = vec![transaction];
-
-            let results = app_state.consensus_queue.submit_batch(transactions).await;
-            if results.iter().any(|r| r.is_err()) {
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-            } else {
-                (
-                    StatusCode::CREATED,
-                    Json(hopnet_common::setup::PassphraseResponse { passphrase }),
-                )
-                    .into_response()
-            }
-        }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    let payload = crate::users::types::InsertUserPayload { new, mesh_grant };
+    let payload =
+        bincode::serde::encode_to_vec(&payload, bincode::config::standard()).map_err(|_| FAILED)?;
+    let transaction = crate::consensus::dispatch::create_signed_user_transaction(
+        &app_state,
+        "insert_user".to_string(),
+        payload,
+        user_id,
+    )
+    .await
+    .map_err(|_| FAILED)?;
+    app_state
+        .consensus_queue
+        .submit(transaction)
+        .await
+        .map_err(|_| FAILED)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(hopnet_common::setup::PassphraseResponse { passphrase }),
+    ))
 }
 
 /// Body for `PUT /users/me/onboarding`. Typed flag enum prevents stringly-

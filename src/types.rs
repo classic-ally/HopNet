@@ -106,7 +106,8 @@ impl JoinInfo {
 mod golden {
     use super::*;
     use crate::consensus::handlers::GenesisPayload;
-    use crate::users::types::InsertUserPayload;
+    use crate::rekey::handlers::CreateRootGenerationPayload;
+    use crate::users::types::{InsertUserPayload, NewUser};
     use hopnet_storage::GroupGrant;
 
     fn encode<T: Serialize>(value: &T) -> String {
@@ -135,6 +136,32 @@ mod golden {
             vec![0xaa; 4],
             vec![0xbb; 4],
         )
+    }
+
+    /// [`user`] and the generation they start on.
+    fn new_user() -> NewUser {
+        NewUser {
+            user: user(),
+            root: CreateRootGenerationPayload {
+                generation: 1,
+                passphrase_wrap: vec![0x11; 3],
+                carried: vec![0x22; 2],
+                previous_root: vec![0x33; 1],
+                sig_key: hopnet_crypto::PublicKeyBundle::ed25519_v1([0x44; 32]),
+                kem_key: hopnet_crypto::PublicKeyBundle::x25519_v1([0x55; 32]),
+            },
+        }
+    }
+
+    /// [`new_user`], encoded.
+    fn new_user_hex() -> String {
+        [
+            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb00000000".to_string(),
+            "01031111110222220133".to_string(),
+            format!("220001{}", "44".repeat(32)),
+            format!("220000{}", "55".repeat(32)),
+        ]
+        .concat()
     }
 
     fn mesh_grant() -> hopnet_crypto::Grant {
@@ -174,12 +201,12 @@ mod golden {
 
     // Impact: the epoch-1 genesis transaction carries this payload and
     // joiners replay it within the epoch.
-    // Should: encode the founder, its node, the mesh key bundle, its grant
+    // Should: encode the founder with their first root, its node, the mesh key bundle, its grant
     // and both policy lists in field order.
     #[test]
     fn genesis_payload_golden_bytes() {
         let payload = GenesisPayload {
-            user: user(),
+            founder: new_user(),
             node: node(),
             mesh_pubkey: hopnet_crypto::PublicKeyBundle::x25519_v1([0xdd; 32]),
             mesh_grant: mesh_grant(),
@@ -188,17 +215,18 @@ mod golden {
         };
         assert_eq!(
             encode(&payload),
-            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb0000000004026e3202220001ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c220000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac6555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
+            new_user_hex()
+                + "04026e3202220001ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c220000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac6555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601016b01760101710177"
         );
     }
 
     // Impact: insert_user transactions replay through this payload within
     // the epoch.
-    // Should: encode the user, then the mesh key's id and their grant of it.
+    // Should: encode the user, their first root, then the mesh key's id and their grant of it.
     #[test]
     fn insert_user_payload_golden_bytes() {
         let payload = InsertUserPayload {
-            user: user(),
+            new: new_user(),
             mesh_grant: GroupGrant {
                 group_key: hopnet_crypto::PublicKeyBundle::x25519_v1([0xdd; 32]).key_id(),
                 grant: mesh_grant(),
@@ -206,7 +234,8 @@ mod golden {
         };
         assert_eq!(
             encode(&payload),
-            "0205616c696365201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca999999999999999999999999999999999999999999999999999999999999999904aaaaaaaa04bbbbbbbb00000000202f81fc3f20f895101fd5a21edd7cf1ae85942915149e61c5aaf71b4649cbc4bd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac65555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
+            new_user_hex()
+                + "202f81fc3f20f895101fd5a21edd7cf1ae85942915149e61c5aaf71b4649cbc4bd720000a0bf46c04799fe902a7cbdf63602b3b1a9c1a0c30aab518591116d0cb6c09ac65555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666"
         );
     }
 }

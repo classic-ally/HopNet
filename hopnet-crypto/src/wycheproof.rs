@@ -212,3 +212,70 @@ fn aes_siv_aead() {
         }
     }
 }
+
+#[derive(Deserialize)]
+struct MlKemCase {
+    #[serde(rename = "tcId")]
+    id: u32,
+    /// Key generation randomness, for decapsulation cases.
+    seed: Option<String>,
+    /// Encapsulation randomness, for encapsulation cases.
+    m: Option<String>,
+    ek: Option<String>,
+    c: Option<String>,
+    #[serde(rename = "K")]
+    shared: Option<String>,
+    result: String,
+}
+
+// Impact: X-Wing's draft has three vectors, all of them well formed; these
+// are where ML-KEM implementations have gone wrong.
+// Should: generate the expected key from each seed and decapsulate as
+// expected, implicit rejection of tampered ciphertexts included.
+// Should not: accept a ciphertext or seed of another length.
+#[test]
+fn ml_kem_768_decapsulation() {
+    use libcrux_ml_kem::mlkem768::{MlKem768Ciphertext, decapsulate, generate_key_pair};
+    let cases = load::<MlKemCase>(include_str!("../tests/wycheproof/mlkem_768_test.json"));
+    assert!(cases.len() > 20);
+    for (_, case) in cases {
+        let seed = unhex(case.seed.as_deref().unwrap());
+        let ciphertext = MlKem768Ciphertext::try_from(unhex(case.c.as_deref().unwrap()).as_slice());
+        let (Ok(seed), Ok(ciphertext)) = (seed.try_into(), ciphertext) else {
+            assert_eq!(case.result, "invalid", "case {}", case.id);
+            continue;
+        };
+        assert_eq!(case.result, "valid", "case {}", case.id);
+        let pair = generate_key_pair(seed);
+        if let Some(ek) = &case.ek {
+            assert_eq!(&hex::encode(pair.public_key().as_slice()), ek);
+        }
+        let shared = decapsulate(pair.private_key(), &ciphertext);
+        assert_eq!(Some(hex::encode(shared)), case.shared, "case {}", case.id);
+    }
+}
+
+// Should: encapsulate to every valid key exactly as expected.
+// Should not: accept a key with a coefficient past the modulus, or of
+// another length.
+#[test]
+fn ml_kem_768_encapsulation() {
+    use libcrux_ml_kem::mlkem768::{MlKem768PublicKey, encapsulate, validate_public_key};
+    let cases = load::<MlKemCase>(include_str!(
+        "../tests/wycheproof/mlkem_768_encaps_test.json"
+    ));
+    assert!(cases.len() > 20);
+    for (_, case) in cases {
+        let key = MlKem768PublicKey::try_from(unhex(case.ek.as_deref().unwrap()).as_slice());
+        let key = key.ok().filter(validate_public_key);
+        let m = unhex(case.m.as_deref().unwrap()).try_into();
+        let (Some(key), Ok(m)) = (key, m) else {
+            assert_eq!(case.result, "invalid", "case {}", case.id);
+            continue;
+        };
+        assert_eq!(case.result, "valid", "case {}", case.id);
+        let (ciphertext, shared) = encapsulate(&key, m);
+        assert_eq!(Some(hex::encode(ciphertext.as_slice())), case.c);
+        assert_eq!(Some(hex::encode(shared)), case.shared, "case {}", case.id);
+    }
+}

@@ -1831,7 +1831,7 @@ mod tests {
         let blob_key = SymKey::from_bytes([0x42; 32]);
         let sealed = crate::crypto::wrap_blob_key(&blob_id, &member.kem_key(), &blob_key).unwrap();
         let (blob_eph, blob_ct) = sealed.grant.to_x25519_v1().unwrap();
-        let mesh = GroupCustody::generate(GroupKind::Mesh);
+        let mesh = GroupCustody::generate(GroupKind::Mesh, hopnet_crypto::KemSuite::X25519V1);
         let (mesh_pub, mesh_grant) = (mesh.public_key(), mesh.grant_to(&member.kem_key()).unwrap());
         let (mesh_eph, mesh_ct) = mesh_grant.to_x25519_v1().unwrap();
         let member_x = *member.kem_key().as_legacy_bytes().unwrap();

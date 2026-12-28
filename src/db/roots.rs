@@ -25,13 +25,17 @@ pub fn newest_generation(conn: &Connection, user_id: i32) -> Result<u32, Databas
 /// [`UserCustody::unlock`].
 pub fn records(conn: &Connection, user_id: i32) -> Result<Vec<RootRecord>, DatabaseError> {
     conn.prepare_cached(
-        "SELECT generation, carried, previous_root FROM user_roots
-         WHERE user_id = ?1 ORDER BY generation",
+        "SELECT r.generation, r.carried, r.previous_root, k.public_key FROM user_roots r
+         JOIN user_keys k ON k.user_id = r.user_id AND k.generation = r.generation
+                         AND k.purpose = 'kem'
+         WHERE r.user_id = ?1 ORDER BY r.generation",
     )
     .and_then(|mut stmt| {
         stmt.query_map([user_id], |r| {
+            let kem: PublicKeyBundle = r.get(3)?;
             Ok(RootRecord {
                 generation: r.get(0)?,
+                kem: kem.suite().kem().ok_or(rusqlite::Error::InvalidQuery)?,
                 carried: r.get(1)?,
                 previous_root: r.get(2)?,
             })

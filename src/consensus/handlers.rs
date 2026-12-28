@@ -4,10 +4,10 @@ use crate::{
         consensus::{activate_validator, get_current_consensus_height},
         nodes::insert_node_tx,
         setup::initialize_sequences_tx,
-        users::insert_user_tx,
     },
     handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta},
-    types::{Node, User},
+    types::Node,
+    users::{handlers::insert_new_user, types::NewUser},
 };
 use serde::{Deserialize, Serialize};
 
@@ -308,7 +308,7 @@ inventory::submit! {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GenesisPayload {
-    pub user: User,
+    pub founder: NewUser,
     pub node: Node,
     /// Mesh-wide public key (RFC-014 all-users access primitive).
     pub mesh_pubkey: hopnet_crypto::PublicKeyBundle,
@@ -393,7 +393,7 @@ impl TransactionHandler for InsertGenesisHandler {
 
         // 2. Insert user (returns user_id=0)
         tracing::debug!("InsertGenesisHandler: Inserting user");
-        let user_id = insert_user_tx(db_tx, genesis_data.user).map_err(|e| {
+        let user_id = insert_new_user(db_tx, genesis_data.founder, 0).map_err(|e| {
             tracing::error!("InsertGenesisHandler: Failed to insert user: {:?}", e);
             e
         })?;
@@ -772,16 +772,7 @@ mod genesis_tests {
 
         // Real user key material (the handler inserts the user + node).
         let custody = hopnet_crypto::UserCustody::from_keychain(&[7u8; 32]);
-        let (pubkey, x25519_pubkey) = crate::auth::user_public_keys(&custody).unwrap();
-        let wrap = custody.wrap_for_passphrase("password").unwrap();
-        let user = crate::types::User::new(
-            0,
-            "genesis_user".to_string(),
-            pubkey,
-            x25519_pubkey,
-            wrap.encrypted,
-            wrap.salt,
-        );
+        let (founder, _) = NewUser::mint("genesis_user".to_string(), &custody, "password").unwrap();
         let node_key = SigningKey::from_bytes(&[8u8; 32]);
         let node = crate::types::Node {
             node_id: 0,
@@ -792,9 +783,9 @@ mod genesis_tests {
 
         // Mesh keypair + user-0 grant, exactly as post_initial_setup.
         let (mesh_pubkey, mesh_grant) =
-            crate::db::setup::genesis_mesh_key(&user.x25519_pubkey).unwrap();
+            crate::db::setup::genesis_mesh_key(&founder.root.kem_key).unwrap();
         let payload = GenesisPayload {
-            user,
+            founder,
             node,
             mesh_pubkey,
             mesh_grant,

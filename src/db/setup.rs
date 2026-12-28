@@ -1,6 +1,8 @@
 use super::*;
 use axum::http::StatusCode;
 
+use crate::users::types::NewUser;
+
 /// Parse a "k=v;k=v" genesis policy spec (mesh-creation input, not runtime
 /// config). Pairs without '=' are skipped; keys/values are trimmed.
 fn parse_policy_spec(spec: &str) -> Vec<(String, String)> {
@@ -50,10 +52,14 @@ pub fn initialize_sequences_tx(tx: &rusqlite::Transaction) -> Result<(), Databas
 /// Mint the mesh-wide key (RFC-014) and grant it to the founding user:
 /// the mesh public key and user 0's grant of it.
 pub(crate) fn genesis_mesh_key(
-    founder: &crate::db::types::XPubKey,
+    founder: &hopnet_crypto::PublicKeyBundle,
 ) -> Result<(hopnet_crypto::PublicKeyBundle, hopnet_crypto::Grant), hopnet_crypto::CryptoError> {
-    let mesh = hopnet_crypto::GroupCustody::generate(hopnet_crypto::GroupKind::Mesh);
-    let grant = mesh.grant_to(&founder.kem_key())?;
+    use hopnet_crypto::{CryptoError, GroupCustody, GroupKind, KemSuite};
+
+    let suite = KemSuite::weakest([founder]);
+    let suite = suite.ok_or(CryptoError::WrongSuiteKind(founder.suite().code()))?;
+    let mesh = GroupCustody::generate(GroupKind::Mesh, suite);
+    let grant = mesh.grant_to(founder)?;
     Ok((mesh.public_key(), grant))
 }
 
@@ -69,7 +75,7 @@ pub(crate) fn genesis_mesh_key(
 /// mechanism.
 pub fn post_initial_setup(
     state: &crate::AppState,
-    user: User,
+    founder: NewUser,
     node: Node,
 ) -> Result<(i32, i32), DatabaseError> {
     use crate::consensus::handlers::GenesisPayload;
@@ -78,9 +84,9 @@ pub fn post_initial_setup(
     tracing::debug!("post_initial_setup: Starting genesis setup");
 
     // Mesh-wide keypair (RFC-014): generated once at genesis; privkey wrapped
-    // to user 0's X25519 pubkey. Wrap bytes go INTO the payload so replay is
+    // to user 0's KEM key. Wrap bytes go INTO the payload so replay is
     // deterministic.
-    let (mesh_pubkey, mesh_grant) = genesis_mesh_key(&user.x25519_pubkey).map_err(|e| {
+    let (mesh_pubkey, mesh_grant) = genesis_mesh_key(&founder.root.kem_key).map_err(|e| {
         tracing::error!("post_initial_setup: mesh key wrap failed: {e}");
         DatabaseError::ProcessingError
     })?;
@@ -99,7 +105,7 @@ pub fn post_initial_setup(
 
     // Create genesis payload with user, node, and mesh key material
     let genesis_payload = GenesisPayload {
-        user: user.clone(),
+        founder,
         node: node.clone(),
         mesh_pubkey,
         mesh_grant,

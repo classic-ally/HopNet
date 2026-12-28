@@ -1,4 +1,4 @@
-//! Property tests over the decoders and suite-0 grants. The fuzz targets in
+//! Property tests over the decoders and grants of both suites. The fuzz targets in
 //! `fuzz/` drive the same decoders without a time budget.
 
 use proptest::prelude::*;
@@ -21,11 +21,12 @@ proptest! {
         }
     }
 
-    // Should: decode any well-formed suite-0 grant layout.
+    // Should: decode any well-formed grant layout.
     #[test]
-    fn suite_0_grant_layouts_decode(body in proptest::collection::vec(any::<u8>(), 112)) {
-        let mut bytes = vec![0, 0];
-        bytes.extend(body);
+    fn grant_layouts_decode(hybrid in any::<bool>(), body in proptest::collection::vec(any::<u8>(), 1200)) {
+        let (code, len) = if hybrid { (2, 1200) } else { (0, 112) };
+        let mut bytes = vec![0, code];
+        bytes.extend(&body[..len]);
         let grant = Grant::from_bytes(&bytes).unwrap();
         prop_assert_eq!(grant.to_bytes(), bytes);
     }
@@ -33,10 +34,12 @@ proptest! {
     // Should not: open a sealed grant after any single bit of its encoding
     // flips.
     #[test]
-    fn tampered_grants_never_open(key in any::<[u8; 32]>(), id in any::<[u8; 16]>(), bit in 0usize..(114 * 8)) {
+    fn tampered_grants_never_open(key in any::<[u8; 32]>(), id in any::<[u8; 16]>(), hybrid in any::<bool>(), bit in any::<proptest::sample::Index>()) {
         let user = UserCustody::from_keychain(&[9; 32]);
+        let user = if hybrid { user.rotate_for_tests().custody } else { user };
         let grant = seal(&WrapDomain::BLOB, &id, &SymKey::from_bytes(key), &user.kem_key()).unwrap();
         let mut bytes = grant.to_bytes();
+        let bit = bit.index(bytes.len() * 8);
         bytes[bit / 8] ^= 1 << (bit % 8);
         if let Ok(tampered) = Grant::from_bytes(&bytes) {
             prop_assert!(user.open(&tampered, &WrapDomain::BLOB, &id).is_err());

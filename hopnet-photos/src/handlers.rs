@@ -933,7 +933,8 @@ impl TransactionHandler for CreateSharedLibraryHandler {
 inventory::submit! { &CreateSharedLibraryHandler as &dyn TransactionHandler }
 
 /// Check the group key grants of an invite: all to the invitee, all of this
-/// library's generations, and the newest among them. `ConflictError` if the
+/// library's generations, none under a weaker suite than the generation it
+/// grants (RFC-028 I9), and the newest among them. `ConflictError` if the
 /// library's key has moved on since the inviter looked.
 fn check_group_grants(
     db_tx: &rusqlite::Transaction,
@@ -943,7 +944,9 @@ fn check_group_grants(
 ) -> Result<(), DatabaseError> {
     for grant in grants {
         check_recipient(db_tx, invitee, &grant.grant)?;
-        if !libraries::is_group_key(db_tx, library_id, &grant.group_key)? {
+        let key = libraries::group_key(db_tx, library_id, &grant.group_key)?
+            .ok_or(DatabaseError::InvalidPayload)?;
+        if Some(grant.grant.suite()) < key.public_key.suite().kem() {
             return Err(DatabaseError::InvalidPayload);
         }
     }

@@ -299,7 +299,7 @@ mod tests {
         };
         let generations: Vec<GroupCustody> = (0..3)
             .map(|generation| {
-                let group = GroupCustody::generate(library.kind);
+                let group = GroupCustody::generate(library.kind, hopnet_crypto::KemSuite::X25519V1);
                 insert_key(&conn, &library, generation, &group.public_key(), 4).unwrap();
                 let grant = GroupGrant {
                     group_key: group.public_key().key_id(),

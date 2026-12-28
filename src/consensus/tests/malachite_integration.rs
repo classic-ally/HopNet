@@ -1164,16 +1164,8 @@ fn regenesis_transition_restarts_into_epoch_2() {
         &db_path,
     );
     let custody = super::custody_of(&user_keys.signing_key);
-    let (_, x25519) = crate::auth::user_public_keys(&custody).unwrap();
-    let wrap = custody.wrap_for_passphrase("password").unwrap();
-    let user = crate::types::User::new(
-        0,
-        "test_user".to_string(),
-        user_keys.verifying_key,
-        x25519,
-        wrap.encrypted,
-        wrap.salt,
-    );
+    let (founder, _) =
+        crate::users::types::NewUser::mint("test_user".to_string(), &custody, "password").unwrap();
     let db_node = crate::db::Node {
         node_id: 0,
         name: "node_0".to_string(),
@@ -1181,7 +1173,7 @@ fn regenesis_transition_restarts_into_epoch_2() {
         pubkey: node_keys.verifying_key.bundle(),
     };
     let (user_id, node_id) =
-        crate::db::setup::post_initial_setup(&app_state, user, db_node).unwrap();
+        crate::db::setup::post_initial_setup(&app_state, founder, db_node).unwrap();
     app_state.node_id.set(node_id).unwrap();
     app_state.user_id.set(user_id).unwrap();
     let (prev_chain, profile_meta) = {
@@ -1450,23 +1442,15 @@ fn straggler_rejoins_across_an_epoch_boundary() {
         &db_path,
     );
     let custody = super::custody_of(&user_keys.signing_key);
-    let (_, x25519) = crate::auth::user_public_keys(&custody).unwrap();
-    let wrap = custody.wrap_for_passphrase("password").unwrap();
-    let user = crate::types::User::new(
-        0,
-        "test_user".to_string(),
-        user_keys.verifying_key,
-        x25519,
-        wrap.encrypted,
-        wrap.salt,
-    );
+    let (founder, _) =
+        crate::users::types::NewUser::mint("test_user".to_string(), &custody, "password").unwrap();
     let db_node = crate::db::Node {
         node_id: 0,
         name: "node_0".to_string(),
         owner: 0,
         pubkey: node_keys.verifying_key.bundle(),
     };
-    let (user_id, node_id) = crate::db::setup::post_initial_setup(&mesh, user, db_node).unwrap();
+    let (user_id, node_id) = crate::db::setup::post_initial_setup(&mesh, founder, db_node).unwrap();
     mesh.node_id.set(node_id).unwrap();
     mesh.user_id.set(user_id).unwrap();
     // A second, non-seated member: registered in the mesh, so it is a

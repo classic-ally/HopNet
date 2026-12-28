@@ -9,13 +9,18 @@
 //!   `id (16) ‖ recipient public key (32) ‖ ephemeral public key (32)`,
 //!   12 bytes;
 //! - ChaCha20-Poly1305 over the 32-byte key, no AAD: 48 bytes.
+//!
+//! `XWing768V1` differs only in where the shared secret comes from, and in
+//! that its nonce binds the recipient's [`KeyId`] and the whole encapsulation.
 
 use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
+use zeroize::Zeroizing;
 
+use crate::kem::KemSecret;
 use crate::suite::split_suite;
-use crate::{CryptoError, KemSuite, KeyId, PublicKeyBundle, Suite, SymKey, WrapDomain};
+use crate::{CryptoError, KemSuite, KeyId, PublicKeyBundle, Suite, SymKey, WrapDomain, xwing};
 
 /// Length of a wrapped 32-byte key: the key plus a 16-byte tag.
 const CT_LEN: usize = 48;
@@ -96,7 +101,7 @@ impl Grant {
         }
         let encap_len = match kem {
             KemSuite::X25519V1 => 32,
-            KemSuite::XWing768V1 => unreachable!("unsupported suites returned above"),
+            KemSuite::XWing768V1 => xwing::CIPHERTEXT_LEN,
         };
         if rest.len() != 32 + encap_len + CT_LEN {
             return Err(CryptoError::Malformed("grant"));
@@ -126,11 +131,17 @@ pub fn seal(
     key: &SymKey,
     to: &PublicKeyBundle,
 ) -> Result<Grant, CryptoError> {
-    seal_with_ephemeral(domain, id, key, to, crate::rng::random_bytes())
+    match kem_suite(to)? {
+        KemSuite::X25519V1 => seal_with_ephemeral(domain, id, key, to, crate::rng::random_bytes()),
+        KemSuite::XWing768V1 => {
+            let seed = Zeroizing::new(crate::rng::random_bytes());
+            seal_with_encapsulation_seed(domain, id, key, to, &seed)
+        }
+    }
 }
 
-/// [`seal`] with the ephemeral secret supplied: known-answer tests only, and
-/// the public entry point above.
+/// [`seal`] to an X25519 key with the ephemeral secret supplied: known-answer
+/// tests only, and the public entry point above.
 pub(crate) fn seal_with_ephemeral(
     domain: &WrapDomain,
     id: &[u8; 16],
@@ -140,55 +151,107 @@ pub(crate) fn seal_with_ephemeral(
 ) -> Result<Grant, CryptoError> {
     let recipient = x25519_recipient(to)?;
     let ephemeral = StaticSecret::from(ephemeral);
-    let ephemeral_public = X25519Public::from(&ephemeral);
+    let ephemeral_public = *X25519Public::from(&ephemeral).as_bytes();
     let shared = ephemeral.diffie_hellman(&X25519Public::from(recipient));
-
-    let cipher = ChaCha20Poly1305::new(&wrap_key(domain, shared.as_bytes()).into());
-    let nonce = wrap_nonce(domain, id, &recipient, ephemeral_public.as_bytes());
-    let ct = cipher
-        .encrypt(&nonce.into(), key.expose_bytes().as_slice())
-        .map_err(|_| CryptoError::Encrypt)?;
+    let nonce = wrap_nonce(domain, id, &recipient, &ephemeral_public);
     Ok(Grant {
         suite: KemSuite::X25519V1,
         recipient: to.key_id(),
-        encap: ephemeral_public.as_bytes().to_vec(),
-        ct: ct.try_into().map_err(|_| CryptoError::Encrypt)?,
+        encap: ephemeral_public.to_vec(),
+        ct: wrap(domain, shared.as_bytes(), nonce, key)?,
     })
 }
 
-/// Open a suite-0 grant with the recipient's X25519 secret. Custody
-/// implementations call this after matching the grant's [`KeyId`].
-pub(crate) fn open_x25519(
-    secret: &StaticSecret,
+/// [`seal`] to an X-Wing key with the encapsulation randomness supplied, as
+/// above.
+pub(crate) fn seal_with_encapsulation_seed(
+    domain: &WrapDomain,
+    id: &[u8; 16],
+    key: &SymKey,
+    to: &PublicKeyBundle,
+    seed: &[u8; xwing::ENCAPSULATION_SEED_LEN],
+) -> Result<Grant, CryptoError> {
+    let (encap, shared) = xwing::encapsulate(to.bytes(), seed)?;
+    let recipient = to.key_id();
+    let nonce = wrap_nonce(domain, id, recipient.as_bytes(), &encap);
+    Ok(Grant {
+        suite: KemSuite::XWing768V1,
+        recipient,
+        encap: encap.to_vec(),
+        ct: wrap(domain, &shared, nonce, key)?,
+    })
+}
+
+/// Open a grant with the secret of the key it is addressed to. Custody
+/// implementations have matched its [`KeyId`]; `own` is that id, checked
+/// again here.
+pub(crate) fn open(
+    secret: &KemSecret,
+    own: &KeyId,
     grant: &Grant,
     domain: &WrapDomain,
     id: &[u8; 16],
 ) -> Result<SymKey, CryptoError> {
-    let own = X25519Public::from(secret);
-    if grant.recipient != PublicKeyBundle::x25519_v1(*own.as_bytes()).key_id() {
+    if grant.recipient != *own {
         return Err(CryptoError::WrongRecipient);
     }
-    let (ephemeral, ct) = grant.to_x25519_v1().ok_or(CryptoError::UnsupportedSuite(
-        Suite::from(grant.suite).code(),
-    ))?;
-    let shared = secret.diffie_hellman(&X25519Public::from(ephemeral));
+    const ENCAP: CryptoError = CryptoError::Malformed("grant");
+    match (secret, grant.suite) {
+        (KemSecret::X25519(secret), KemSuite::X25519V1) => {
+            let ephemeral: [u8; 32] = grant.encap.as_slice().try_into().map_err(|_| ENCAP)?;
+            let shared = secret.diffie_hellman(&X25519Public::from(ephemeral));
+            let recipient = X25519Public::from(secret);
+            let nonce = wrap_nonce(domain, id, recipient.as_bytes(), &ephemeral);
+            unwrap(domain, shared.as_bytes(), nonce, &grant.ct)
+        }
+        (KemSecret::XWing(key), KemSuite::XWing768V1) => {
+            let encap = grant.encap.as_slice().try_into().map_err(|_| ENCAP)?;
+            let shared = key.decapsulate(encap);
+            let nonce = wrap_nonce(domain, id, own.as_bytes(), encap);
+            unwrap(domain, &shared, nonce, &grant.ct)
+        }
+        // The id names a key of one suite; the grant claims another.
+        _ => Err(CryptoError::WrongRecipient),
+    }
+}
 
-    let cipher = ChaCha20Poly1305::new(&wrap_key(domain, shared.as_bytes()).into());
-    let nonce = wrap_nonce(domain, id, own.as_bytes(), &ephemeral);
-    let key = cipher
+fn wrap(
+    domain: &WrapDomain,
+    shared: &[u8; 32],
+    nonce: [u8; 12],
+    key: &SymKey,
+) -> Result<[u8; CT_LEN], CryptoError> {
+    ChaCha20Poly1305::new(&wrap_key(domain, shared).into())
+        .encrypt(&nonce.into(), key.expose_bytes().as_slice())
+        .map_err(|_| CryptoError::Encrypt)?
+        .try_into()
+        .map_err(|_| CryptoError::Encrypt)
+}
+
+fn unwrap(
+    domain: &WrapDomain,
+    shared: &[u8; 32],
+    nonce: [u8; 12],
+    ct: &[u8; CT_LEN],
+) -> Result<SymKey, CryptoError> {
+    let key = ChaCha20Poly1305::new(&wrap_key(domain, shared).into())
         .decrypt(&nonce.into(), ct.as_slice())
         .map_err(|_| CryptoError::Decrypt)?;
     let key: [u8; 32] = key.try_into().map_err(|_| CryptoError::Decrypt)?;
     Ok(SymKey::from_bytes(key))
 }
 
+fn kem_suite(to: &PublicKeyBundle) -> Result<KemSuite, CryptoError> {
+    let suite = to.suite();
+    suite.kem().ok_or(CryptoError::WrongSuiteKind(suite.code()))
+}
+
 fn x25519_recipient(to: &PublicKeyBundle) -> Result<[u8; 32], CryptoError> {
-    match to.suite().kem() {
-        Some(KemSuite::X25519V1) => Ok(*to
+    match kem_suite(to)? {
+        KemSuite::X25519V1 => Ok(*to
             .as_legacy_bytes()
             .ok_or(CryptoError::Malformed("public key"))?),
-        Some(KemSuite::XWing768V1) => Err(CryptoError::UnsupportedSuite(to.suite().code())),
-        None => Err(CryptoError::WrongSuiteKind(to.suite().code())),
+        KemSuite::XWing768V1 => Err(CryptoError::UnsupportedSuite(to.suite().code())),
     }
 }
 
@@ -204,13 +267,13 @@ fn wrap_nonce(
     domain: &WrapDomain,
     id: &[u8; 16],
     recipient: &[u8; 32],
-    ephemeral: &[u8; 32],
+    encapsulation: &[u8],
 ) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     let mut hasher = blake3::Hasher::new_derive_key(domain.nonce_context());
     hasher.update(id);
     hasher.update(recipient);
-    hasher.update(ephemeral);
+    hasher.update(encapsulation);
     hasher.finalize_xof().fill(&mut nonce);
     nonce
 }
@@ -284,9 +347,13 @@ fn display_name_nonce(ephemeral: &[u8; 32]) -> [u8; 12] {
 mod tests {
     use super::*;
 
-    fn recipient() -> (StaticSecret, PublicKeyBundle) {
-        let secret = StaticSecret::from([0x11u8; 32]);
-        let public = PublicKeyBundle::x25519_v1(*X25519Public::from(&secret).as_bytes());
+    fn recipient() -> (KemSecret, PublicKeyBundle) {
+        recipient_of(KemSuite::X25519V1)
+    }
+
+    fn recipient_of(suite: KemSuite) -> (KemSecret, PublicKeyBundle) {
+        let secret = KemSecret::from_seed(suite, &[0x11; 32]);
+        let public = secret.public_key();
         (secret, public)
     }
 
@@ -318,11 +385,57 @@ mod tests {
         );
     }
 
+    // Impact: as for suite 0, from the day the first hybrid grant is stored.
+    // Should: produce the frozen bytes for a fixed key, recipient and
+    // randomness, 1202 of them, and decode them back.
+    #[test]
+    fn hybrid_seal_golden() {
+        let (secret, to) = recipient_of(KemSuite::XWing768V1);
+        let key = SymKey::from_bytes([0x42; 32]);
+        let grant =
+            seal_with_encapsulation_seed(&WrapDomain::BLOB, &ID, &key, &to, &[0x33; 64]).unwrap();
+        let bytes = grant.to_bytes();
+        assert_eq!(bytes.len(), 2 + 32 + 1120 + 48);
+        assert_eq!(&bytes[..2], &[0, 2]);
+        assert_eq!(&bytes[2..34], to.key_id().as_bytes());
+        assert_eq!(
+            [hex::encode(grant.digest()), hex::encode(grant.ct)],
+            [
+                "85f16a2e28cf7d460630ea5146a84dd3a3f6dee3c48c02d2b1d8421745037f18",
+                "944b1d05475b3dcf69026f3bea21f0196c0f291d10c8f6f446fc95621a7c8867dc4f600af6b28a74209ed21a5181a78c",
+            ]
+        );
+        assert_eq!(Grant::from_bytes(&bytes).as_ref(), Ok(&grant));
+        assert_eq!(
+            open(&secret, &to.key_id(), &grant, &WrapDomain::BLOB, &ID).unwrap(),
+            key
+        );
+    }
+
+    // Should not: open a grant that claims another suite than its recipient's
+    // key has.
+    #[test]
+    fn a_grant_of_another_suite_is_refused() {
+        let (classical, to) = recipient();
+        let (_, hybrid) = recipient_of(KemSuite::XWing768V1);
+        let mut grant = seal(&WrapDomain::BLOB, &ID, &SymKey::generate(), &hybrid).unwrap();
+        grant.recipient = to.key_id();
+        assert_eq!(
+            open(&classical, &to.key_id(), &grant, &WrapDomain::BLOB, &ID),
+            Err(CryptoError::WrongRecipient)
+        );
+    }
+
     // Should: open what it sealed, in every domain.
     // Should not: open under a different domain or id.
     #[test]
     fn seal_open_round_trip_and_binding() {
-        let (secret, to) = recipient();
+        for suite in [KemSuite::X25519V1, KemSuite::XWing768V1] {
+            round_trip_and_binding(recipient_of(suite));
+        }
+    }
+
+    fn round_trip_and_binding((secret, to): (KemSecret, PublicKeyBundle)) {
         let key = SymKey::from_bytes([0x42; 32]);
         for domain in [
             WrapDomain::BLOB,
@@ -330,15 +443,24 @@ mod tests {
             WrapDomain::PHOTO_LIBRARY,
         ] {
             let grant = seal(&domain, &ID, &key, &to).unwrap();
-            assert_eq!(open_x25519(&secret, &grant, &domain, &ID).unwrap(), key);
             assert_eq!(
-                open_x25519(&secret, &grant, &domain, &[0; 16]),
+                open(&secret, &to.key_id(), &grant, &domain, &ID).unwrap(),
+                key
+            );
+            assert_eq!(
+                open(&secret, &to.key_id(), &grant, &domain, &[0; 16]),
                 Err(CryptoError::Decrypt)
             );
         }
         let grant = seal(&WrapDomain::BLOB, &ID, &key, &to).unwrap();
         assert_eq!(
-            open_x25519(&secret, &grant, &WrapDomain::PHOTO_METADATA, &ID),
+            open(
+                &secret,
+                &to.key_id(),
+                &grant,
+                &WrapDomain::PHOTO_METADATA,
+                &ID
+            ),
             Err(CryptoError::Decrypt)
         );
     }
@@ -349,9 +471,10 @@ mod tests {
     fn wrong_recipient_is_refused() {
         let (_, to) = recipient();
         let grant = seal(&WrapDomain::BLOB, &ID, &SymKey::generate(), &to).unwrap();
-        let other = StaticSecret::from([0x22u8; 32]);
+        let other = KemSecret::from_seed(KemSuite::X25519V1, &[0x22; 32]);
+        let other_id = other.public_key().key_id();
         assert_eq!(
-            open_x25519(&other, &grant, &WrapDomain::BLOB, &ID),
+            open(&other, &other_id, &grant, &WrapDomain::BLOB, &ID),
             Err(CryptoError::WrongRecipient)
         );
     }
@@ -365,7 +488,7 @@ mod tests {
         let (ephemeral, ct) = grant.to_x25519_v1().unwrap();
         let back = Grant::from_x25519_v1(to.as_legacy_bytes().unwrap(), &ephemeral, &ct).unwrap();
         assert_eq!(back, grant);
-        assert!(open_x25519(&secret, &back, &WrapDomain::BLOB, &ID).is_ok());
+        assert!(open(&secret, &to.key_id(), &back, &WrapDomain::BLOB, &ID).is_ok());
         assert_eq!(
             Grant::from_x25519_v1(to.as_legacy_bytes().unwrap(), &ephemeral, &ct[..47]),
             Err(CryptoError::Malformed("wrapped key"))
@@ -374,7 +497,7 @@ mod tests {
 
     // Should: encode a suite-0 grant as suite, KeyId, ephemeral and
     // ciphertext, 114 bytes, and decode it back.
-    // Should not: decode a signature suite, an unsupported suite, or a
+    // Should not: decode a signature suite, another suite's length, or a
     // wrong length.
     #[test]
     fn canonical_encoding() {
@@ -392,11 +515,15 @@ mod tests {
             Grant::from_bytes(&sig_suite),
             Err(CryptoError::WrongSuiteKind(1))
         );
-        let mut xwing = bytes.clone();
-        xwing[1] = 2;
         assert_eq!(
-            Grant::from_bytes(&xwing),
-            Err(CryptoError::UnsupportedSuite(2))
+            Grant::from_bytes(&[&[0, 2], &bytes[2..]].concat()),
+            Err(CryptoError::Malformed("grant"))
+        );
+        let mut unsupported = bytes.clone();
+        unsupported[1] = 3;
+        assert_eq!(
+            Grant::from_bytes(&unsupported),
+            Err(CryptoError::WrongSuiteKind(3))
         );
         assert_eq!(
             Grant::from_bytes(&bytes[..113]),
@@ -419,7 +546,9 @@ mod tests {
     // Should: produce the frozen display-name ciphertext, and open it.
     #[test]
     fn display_name_golden_and_round_trip() {
-        let (secret, to) = recipient();
+        let (KemSecret::X25519(secret), to) = recipient() else {
+            unreachable!("suite 0")
+        };
         let (ephemeral, ct) =
             seal_display_name_with_ephemeral("report.pdf", &to, [0x33; 32]).unwrap();
         assert_eq!(

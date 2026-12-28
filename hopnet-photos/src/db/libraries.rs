@@ -11,7 +11,7 @@
 
 use crate::envelopes::{HandedOverGrant, LibraryGroupKey};
 use hopnet_common::CustomUUID;
-use hopnet_crypto::{Grant, KeyId, PublicKeyBundle, Suite, WrapDomain};
+use hopnet_crypto::{Grant, KemSuite, KeyId, PublicKeyBundle, WrapDomain};
 use hopnet_projection::{DatabaseError, user_keys};
 use hopnet_storage::groups::{self, GroupKey, GroupRef};
 use hopnet_storage::{GroupGrant, StorageError};
@@ -151,8 +151,12 @@ pub fn retire_group_key(
 /// Install a new generation of the library's group key, granted to exactly
 /// those who belong to it now, and the library's own key sealed to it.
 ///
+/// It is of the weakest suite among those it is granted to: hybrid as soon as
+/// everyone can open it, and never granted under a weaker one (RFC-028 I9).
+///
 /// `ConflictError` if the library moved on since the key was minted: another
-/// member was faster, or someone joined, was invited, or left.
+/// member was faster, someone joined, was invited, or left, or changed their
+/// own key.
 pub fn install_group_key(
     db_tx: &rusqlite::Transaction,
     library_id: &CustomUUID,
@@ -166,13 +170,24 @@ pub fn install_group_key(
         return Err(DatabaseError::ConflictError);
     }
     let id = key.public_key.key_id();
-    if key.public_key.suite() != Suite::X25519V1 || key.library_key.recipient() != id {
+    if key.library_key.recipient() != id {
         return Err(DatabaseError::InvalidPayload);
     }
     if user_keys::is_taken(db_tx, &id)? || groups::key(db_tx, &id).map_err(read_error)?.is_some() {
         return Err(DatabaseError::ConflictError);
     }
     let targets = assertion_targets(db_tx, library_id)?;
+    let suite = KemSuite::weakest(targets.iter().map(|(_, key)| key));
+    if suite.is_none() || key.public_key.suite().kem() != suite {
+        return Err(DatabaseError::ConflictError);
+    }
+    if key
+        .member_grants
+        .iter()
+        .any(|grant| Some(grant.suite()) < suite)
+    {
+        return Err(DatabaseError::InvalidPayload);
+    }
     if key.member_grants.len() != targets.len() {
         return Err(DatabaseError::ConflictError);
     }
@@ -209,14 +224,23 @@ pub fn install_group_key(
     insert_library_key(db_tx, library_id, &key.library_key)
 }
 
+/// The generation of this library's group key that `key` names, if it is one.
+pub fn group_key(
+    conn: &rusqlite::Connection,
+    library_id: &CustomUUID,
+    key: &KeyId,
+) -> Result<Option<GroupKey>, DatabaseError> {
+    let found = groups::key(conn, key).map_err(read_error)?;
+    Ok(found.filter(|k| k.group == GroupRef::photo_library(library_id)))
+}
+
 /// Whether `key` is a generation of this library's group key.
 pub fn is_group_key(
     conn: &rusqlite::Connection,
     library_id: &CustomUUID,
     key: &KeyId,
 ) -> Result<bool, DatabaseError> {
-    let found = groups::key(conn, key).map_err(read_error)?;
-    Ok(found.is_some_and(|k| k.group == GroupRef::photo_library(library_id)))
+    Ok(group_key(conn, library_id, key)?.is_some())
 }
 
 /// The key to seal the library's photos to. None = it has none yet, or its

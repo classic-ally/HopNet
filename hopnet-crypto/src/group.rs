@@ -3,12 +3,13 @@
 //! them. The mesh key (RFC-014) and each generation of a shared library's
 //! key are group keys.
 
-use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::custody::{Custody, FingerprintScope};
-use crate::grant::open_x25519;
+use crate::kem::KemSecret;
 use crate::{
-    CryptoError, FingerprintKey, Grant, PathCipher, PublicKeyBundle, Sig, SymKey, WrapDomain,
+    CryptoError, FingerprintKey, Grant, KemSuite, KeyId, PathCipher, PublicKeyBundle, Sig, SymKey,
+    WrapDomain,
 };
 
 const MESH_KEY_ID_CONTEXT: &str = "hopnet-storage mesh_key id v1";
@@ -59,24 +60,39 @@ impl GroupKind {
 #[derive(Clone)]
 pub struct GroupCustody {
     kind: GroupKind,
-    secret: StaticSecret,
+    secret: KemSecret,
+    key_id: KeyId,
 }
 
 impl GroupCustody {
-    /// Mint a group key. Grant it with [`GroupCustody::grant_to`].
-    pub fn generate(kind: GroupKind) -> Self {
+    /// Mint a group key. Grant it with [`GroupCustody::grant_to`]. `suite` is
+    /// the weakest among those it will be granted to ([`KemSuite::weakest`]).
+    pub fn generate(kind: GroupKind, suite: KemSuite) -> Self {
+        let seed = Zeroizing::new(crate::rng::random_bytes());
+        Self::from_seed(kind, suite, &seed)
+    }
+
+    fn from_seed(kind: GroupKind, suite: KemSuite, seed: &[u8; 32]) -> Self {
+        let secret = KemSecret::from_seed(suite, seed);
         GroupCustody {
             kind,
-            secret: StaticSecret::from(crate::rng::random_bytes()),
+            key_id: secret.public_key().key_id(),
+            secret,
         }
     }
 
-    /// Grant the private key to a member.
+    /// Grant the private key to a member. Refused if their key is of a weaker
+    /// suite than the group's: whoever broke it would hold everything sealed
+    /// to the group (RFC-028 I9).
     pub fn grant_to(&self, member: &PublicKeyBundle) -> Result<Grant, CryptoError> {
+        let public_key = self.public_key();
+        if member.suite().kem() < public_key.suite().kem() {
+            return Err(CryptoError::WeakerRecipient);
+        }
         crate::seal(
             &self.kind.domain(),
-            &self.kind.grant_id(&self.public_key()),
-            &SymKey::from_bytes(self.secret.to_bytes()),
+            &self.kind.grant_id(&public_key),
+            &SymKey::from_bytes(*self.secret.seed()),
             member,
         )
     }
@@ -88,11 +104,12 @@ impl GroupCustody {
         grant: &Grant,
         group_key: &PublicKeyBundle,
     ) -> Result<Self, CryptoError> {
+        let suite = group_key.suite();
+        let suite = suite
+            .kem()
+            .ok_or(CryptoError::WrongSuiteKind(suite.code()))?;
         let secret = member.open(grant, &kind.domain(), &kind.grant_id(group_key))?;
-        let group = GroupCustody {
-            kind,
-            secret: StaticSecret::from(*secret.expose_bytes()),
-        };
+        let group = Self::from_seed(kind, suite, secret.expose_bytes());
         if group.public_key() != *group_key {
             return Err(CryptoError::WrongRecipient);
         }
@@ -101,7 +118,7 @@ impl GroupCustody {
 
     /// The group's public key.
     pub fn public_key(&self) -> PublicKeyBundle {
-        PublicKeyBundle::x25519_v1(*X25519Public::from(&self.secret).as_bytes())
+        self.secret.public_key()
     }
 }
 
@@ -116,7 +133,7 @@ impl Custody for GroupCustody {
         domain: &WrapDomain,
         id: &[u8; 16],
     ) -> Result<SymKey, CryptoError> {
-        open_x25519(&self.secret, grant, domain, id)
+        crate::grant::open(&self.secret, &self.key_id, grant, domain, id)
     }
 
     fn sign(&self, _msg: &[u8]) -> Result<Sig, CryptoError> {
@@ -160,9 +177,26 @@ mod tests {
     // whether granted at the start or rewrapped by a member later.
     #[test]
     fn members_open_the_same_key() {
-        for kind in [GroupKind::Mesh, GroupKind::PhotoLibrary] {
-            let (alice, bob) = (UserCustody::generate(), UserCustody::generate());
-            let group = GroupCustody::generate(kind);
+        for suite in [KemSuite::X25519V1, KemSuite::XWing768V1] {
+            for kind in [GroupKind::Mesh, GroupKind::PhotoLibrary] {
+                members_of(kind, suite);
+            }
+        }
+    }
+
+    /// A user whose newest key is of `suite`.
+    fn member(suite: KemSuite) -> UserCustody {
+        let user = UserCustody::generate();
+        match suite {
+            KemSuite::X25519V1 => user,
+            KemSuite::XWing768V1 => user.rotate_for_tests().custody,
+        }
+    }
+
+    fn members_of(kind: GroupKind, suite: KemSuite) {
+        {
+            let (alice, bob) = (member(suite), member(suite));
+            let group = GroupCustody::generate(kind, suite);
             let public = group.public_key();
             let to_alice = group.grant_to(&alice.kem_key()).unwrap();
             let to_bob = alice
@@ -192,8 +226,8 @@ mod tests {
     fn grant_for_another_group_is_refused() {
         let alice = UserCustody::generate();
         let library = GroupKind::PhotoLibrary;
-        let group = GroupCustody::generate(library);
-        let other = GroupCustody::generate(library);
+        let group = GroupCustody::generate(library, KemSuite::X25519V1);
+        let other = GroupCustody::generate(library, KemSuite::X25519V1);
         let grant = group.grant_to(&alice.kem_key()).unwrap();
         let open =
             |kind, key: &GroupCustody| GroupCustody::open(kind, &alice, &grant, &key.public_key());
@@ -217,5 +251,24 @@ mod tests {
                 "5476f019579c18c29fc42cb467f16201"
             ]
         );
+    }
+
+    // Impact: I9. One classical grant of a hybrid group key hands a quantum
+    // computer everything sealed to the group.
+    // Should: grant a classical group key to anyone.
+    // Should not: grant a hybrid one to a classical key.
+    #[test]
+    fn a_group_key_is_never_granted_under_a_weaker_suite() {
+        let (classical, hybrid) = (member(KemSuite::X25519V1), member(KemSuite::XWing768V1));
+        for (group, to, expected) in [
+            (KemSuite::X25519V1, &classical, true),
+            (KemSuite::X25519V1, &hybrid, true),
+            (KemSuite::XWing768V1, &hybrid, true),
+            (KemSuite::XWing768V1, &classical, false),
+        ] {
+            let group = GroupCustody::generate(GroupKind::PhotoLibrary, group);
+            let grant = group.grant_to(&to.kem_key());
+            assert_eq!(grant.is_ok(), expected, "{grant:?}");
+        }
     }
 }

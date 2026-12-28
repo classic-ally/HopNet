@@ -5,11 +5,12 @@
 use zeroize::Zeroizing;
 
 use crate::custody::{Custody, FingerprintScope};
-use crate::grant::{open_display_name, open_x25519};
+use crate::grant::{open, open_display_name};
+use crate::kem::KemSecret;
 use crate::root::{Carried, Root, RootKeys, passphrase_kib};
 use crate::{
-    CryptoError, FingerprintKey, Grant, KeyId, PassphraseWrap, PathCipher, PublicKeyBundle,
-    RootRecord, Sig, SymKey, WrapDomain,
+    CryptoError, FingerprintKey, Grant, KemSuite, KeyId, PassphraseWrap, PathCipher,
+    PublicKeyBundle, RootRecord, Sig, SymKey, WrapDomain,
 };
 
 /// A user's keys: one generation or several.
@@ -39,7 +40,7 @@ impl UserCustody {
     }
 
     fn from_identity(root: Root) -> Self {
-        let keys = root.keys();
+        let keys = root.identity_keys();
         UserCustody {
             keys: vec![(keys.kem_key().key_id(), keys)],
             carried: root.identity_carried(),
@@ -60,19 +61,23 @@ impl UserCustody {
                 .find(|r| r.generation == generation)
                 .ok_or(CryptoError::Malformed("root record"))
         };
-        let carried = root.open_carried(&record(root.generation)?.carried)?;
-        let newest = root.keys();
+        let own = record(root.generation)?;
+        let carried = root.open_carried(&own.carried)?;
+        let newest = root.keys(own.kem);
         let mut keys = vec![(newest.kem_key().key_id(), newest)];
-        let mut sealed = record(root.generation)?.previous_root.as_deref();
+        let mut sealed = own.previous_root.as_deref();
         let mut previous: Option<Root> = None;
         while let Some(bytes) = sealed {
             let older = previous.as_ref().unwrap_or(&root).open_previous(bytes)?;
-            let pair = older.keys();
-            keys.push((pair.kem_key().key_id(), pair));
-            sealed = match older.generation {
-                0 => None,
-                g => record(g)?.previous_root.as_deref(),
+            let (pair, next) = match older.generation {
+                0 => (older.identity_keys(), None),
+                g => {
+                    let record = record(g)?;
+                    (older.keys(record.kem), record.previous_root.as_deref())
+                }
             };
+            keys.push((pair.kem_key().key_id(), pair));
+            sealed = next;
             previous = Some(older);
         }
         Ok(UserCustody {
@@ -105,12 +110,18 @@ impl UserCustody {
 
     /// Mint the next generation under `passphrase` (RFC-028 I5). Nothing
     /// about this custody changes; the caller switches to the new one once
-    /// its transaction has committed.
+    /// its transaction has committed. Its KEM key is hybrid, whatever the
+    /// older ones are.
     pub fn rotate(&self, passphrase: &str) -> Result<NewGeneration, CryptoError> {
-        self.rotate_with(passphrase, passphrase_kib())
+        self.rotate_with(passphrase, passphrase_kib(), KemSuite::XWing768V1)
     }
 
-    fn rotate_with(&self, passphrase: &str, kib: u32) -> Result<NewGeneration, CryptoError> {
+    fn rotate_with(
+        &self,
+        passphrase: &str,
+        kib: u32,
+        kem: KemSuite,
+    ) -> Result<NewGeneration, CryptoError> {
         let generation = self
             .root
             .generation
@@ -119,10 +130,11 @@ impl UserCustody {
         let root = Root::fresh(generation);
         let record = RootRecord {
             generation,
+            kem,
             carried: root.seal_carried(&self.carried)?,
             previous_root: Some(root.seal_previous(&self.root)?),
         };
-        let newest = root.keys();
+        let newest = root.keys(kem);
         let mut keys = vec![(newest.kem_key().key_id(), newest)];
         keys.extend(self.keys.iter().cloned());
         Ok(NewGeneration {
@@ -134,6 +146,12 @@ impl UserCustody {
                 carried: self.carried.clone(),
             },
         })
+    }
+
+    /// The next generation, with cheap Argon2.
+    #[cfg(test)]
+    pub(crate) fn rotate_for_tests(&self) -> NewGeneration {
+        self.rotate_with("words", 64, KemSuite::XWing768V1).unwrap()
     }
 
     /// The newest generation this custody holds.
@@ -184,12 +202,12 @@ impl Custody for UserCustody {
         domain: &WrapDomain,
         id: &[u8; 16],
     ) -> Result<SymKey, CryptoError> {
-        let (_, pair) = self
+        let (own, pair) = self
             .keys
             .iter()
             .find(|(key_id, _)| *key_id == grant.recipient())
             .ok_or(CryptoError::WrongRecipient)?;
-        open_x25519(&pair.x25519, grant, domain, id)
+        open(&pair.kem, own, grant, domain, id)
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Sig, CryptoError> {
@@ -215,7 +233,10 @@ impl Custody for UserCustody {
     fn open_display_name_v0(&self, ephemeral: &[u8], ct: &[u8]) -> Result<String, CryptoError> {
         let mut last = CryptoError::WrongRecipient;
         for (_, pair) in &self.keys {
-            match open_display_name(&pair.x25519, ephemeral, ct) {
+            let KemSecret::X25519(secret) = &pair.kem else {
+                continue; // names have not been sealed this way since Phase 2
+            };
+            match open_display_name(secret, ephemeral, ct) {
                 Err(CryptoError::Decrypt) => last = CryptoError::Decrypt,
                 other => return other,
             }
@@ -382,7 +403,9 @@ mod tests {
 
     /// `custody` rotated to `passphrase`, with cheap Argon2.
     fn rotated(custody: &UserCustody, passphrase: &str) -> NewGeneration {
-        custody.rotate_with(passphrase, 64).unwrap()
+        custody
+            .rotate_with(passphrase, 64, KemSuite::XWing768V1)
+            .unwrap()
     }
 
     fn sealed_to(custody: &UserCustody, key: &SymKey) -> Grant {
@@ -397,7 +420,8 @@ mod tests {
     #[test]
     fn a_new_generation_opens_everything_older() {
         let zero = user();
-        let one = rotated(&zero, "one");
+        // As 2026.12.3 made them: still classical.
+        let one = zero.rotate_with("one", 64, KemSuite::X25519V1).unwrap();
         let two = rotated(&one.custody, "two");
         let records = [one.record.clone(), two.record.clone()];
         let back = UserCustody::unlock(
@@ -407,6 +431,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(back.generation(), 2);
+        assert_eq!(
+            KemSuite::weakest([&back.kem_key()]),
+            Some(KemSuite::XWing768V1)
+        );
+        assert_eq!(
+            KemSuite::weakest([&one.custody.kem_key()]),
+            Some(KemSuite::X25519V1)
+        );
         assert_eq!(back.kem_key(), two.custody.kem_key());
         assert_eq!(back.sig_key(), two.custody.sig_key());
         assert_eq!(
@@ -539,15 +571,20 @@ mod tests {
     // Should: derive the frozen public keys from a fixed later root.
     #[test]
     fn later_generation_derivations_golden() {
-        let keys = Root::from_keychain(1, &[42; 32]).keys();
+        let root = Root::from_keychain(1, &[42; 32]);
+        let keys = root.keys(KemSuite::X25519V1);
+        let hybrid = root.keys(KemSuite::XWing768V1);
+        assert_eq!(hybrid.sig_key(), keys.sig_key());
         assert_eq!(
             [
                 hex::encode(keys.kem_key().as_legacy_bytes().unwrap()),
                 hex::encode(keys.sig_key().as_legacy_bytes().unwrap()),
+                hybrid.kem_key().key_id().to_string(),
             ],
             [
                 "62da229df8f7d8b8026469d34a167cb5b5dacb10c682d114de64f126cbf43975",
-                "fa05778c975f707d81a3df1335db0e6e3a156984092b77f98eb03f0990923a34"
+                "fa05778c975f707d81a3df1335db0e6e3a156984092b77f98eb03f0990923a34",
+                "a5722a3ff3124c4b237fe0b00605896262dd8d18ac9a837243e13d6c643ed9bc"
             ]
         );
     }

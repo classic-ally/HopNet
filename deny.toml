@@ -8,10 +8,13 @@
 [bans]
 multiple-versions = "allow"
 deny = [
-    { crate = "x25519-dalek", wrappers = ["hopnet-crypto"] },
+    # x-wing: a dev-dependency hopnet-crypto compares its own X-Wing with.
+    { crate = "x25519-dalek", wrappers = ["hopnet-crypto", "x-wing"] },
     { crate = "chacha20poly1305", wrappers = ["hopnet-crypto"] },
     { crate = "aes-siv", wrappers = ["hopnet-crypto"] },
     { crate = "argon2", wrappers = ["hopnet-crypto"] },
+    { crate = "libcrux-ml-kem", wrappers = ["hopnet-crypto"] },
+    { crate = "libcrux-sha3", wrappers = ["hopnet-crypto", "libcrux-ml-kem"] },
     # Node identity keys (hopnet, hopnet-consensus) stay on ed25519-dalek
     # until Phase 2 moves them into custody; iroh signs its own endpoints.
     { crate = "ed25519-dalek", wrappers = [

@@ -5,8 +5,8 @@
 //! [`Sig`], [`SymKey`]), and every secret is reached through a [`Custody`]
 //! implementation (RFC-028 I1, I3). No primitive crate is re-exported.
 //!
-//! Every key is still suite 0 (`X25519V1`, `Ed25519V1`), and generation 0
-//! of a user's keys is byte-identical to the code this crate replaced.
+//! Wraps are X25519 (suite 0) or X-Wing; signatures are Ed25519. Generation 0
+//! of a user's keys is suite 0, byte-identical to the code this crate replaced.
 
 #![forbid(unsafe_code)]
 // The one crate keyed BLAKE3 belongs in (clippy.toml, RFC-028 tripwire).
@@ -18,6 +18,7 @@ mod error;
 mod fingerprint;
 mod grant;
 mod group;
+mod kem;
 mod keys;
 mod path;
 mod persist;
@@ -28,6 +29,7 @@ mod sig;
 mod suite;
 mod sym;
 mod user;
+mod xwing;
 
 #[cfg(test)]
 mod proptests;

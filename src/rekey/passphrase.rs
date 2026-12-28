@@ -101,6 +101,12 @@ impl From<DatabaseError> for Refusal {
     }
 }
 
+impl From<StatusCode> for Refusal {
+    fn from(status: StatusCode) -> Self {
+        Refusal(status, status.canonical_reason().unwrap_or("Failed"))
+    }
+}
+
 #[derive(Deserialize)]
 pub struct PassphraseBody {
     passphrase: String,
@@ -108,7 +114,7 @@ pub struct PassphraseBody {
 
 /// Refuse a connection without a post-quantum key exchange. One without any
 /// group is loopback plaintext, the only plaintext a node serves.
-fn require_private(group: Option<Extension<NegotiatedGroup>>) -> Result<(), Refusal> {
+pub(crate) fn require_private(group: Option<Extension<NegotiatedGroup>>) -> Result<(), Refusal> {
     match group {
         Some(Extension(NegotiatedGroup(group)))
             if !group.is_some_and(hopnet_comms::kx::is_hybrid) =>
@@ -183,24 +189,13 @@ fn is_applied(
         .any(|key| key.public_key == custody.kem_key()))
 }
 
-pub(super) fn payload(minted: &NewGeneration) -> Option<CreateRootGenerationPayload> {
-    Some(CreateRootGenerationPayload {
-        generation: minted.record.generation,
-        passphrase_wrap: minted.passphrase_wrap.clone(),
-        carried: minted.record.carried.clone(),
-        previous_root: minted.record.previous_root.clone()?,
-        sig_key: minted.custody.sig_key(),
-        kem_key: minted.custody.kem_key(),
-    })
-}
-
 /// Commit `minted`, signed by the user's current key.
 async fn submit(state: &AppState, user_id: i32, minted: &NewGeneration) -> Result<(), Refusal> {
     // An earlier confirmation may have gone through after it timed out.
     if is_applied(state, user_id, &minted.custody)? {
         return Ok(());
     }
-    let payload = payload(minted).ok_or(INTERNAL)?;
+    let payload = CreateRootGenerationPayload::of(minted).ok_or(INTERNAL)?;
     let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
         .map_err(|_| INTERNAL)?;
     let tx = crate::consensus::dispatch::create_signed_user_transaction(

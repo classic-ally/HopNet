@@ -99,19 +99,9 @@ impl MockNetwork {
         // Set up first node using genesis block
         let first_node = MockNode::new(0);
         let custody = custody_of(&users[0].signing_key);
-        let (_, x25519_pubkey) =
-            crate::auth::user_public_keys(&custody).expect("test user public keys");
-        let wrap = custody
-            .wrap_for_passphrase("password")
-            .expect("Failed to wrap test user privkey");
-        let user = crate::types::User::new(
-            0,
-            "test_user".to_string(),
-            users[0].verifying_key,
-            x25519_pubkey,
-            wrap.encrypted,
-            wrap.salt,
-        );
+        let (founder, _) =
+            crate::users::types::NewUser::mint("test_user".to_string(), &custody, "password")
+                .unwrap();
 
         let first_db_node = crate::db::Node {
             node_id: 0,
@@ -121,7 +111,7 @@ impl MockNetwork {
         };
 
         let (user_id, node_id) =
-            crate::db::setup::post_initial_setup(&first_node.app_state, user, first_db_node)
+            crate::db::setup::post_initial_setup(&first_node.app_state, founder, first_db_node)
                 .expect("Failed to run initial setup for first node");
 
         // Set node_id and user_id in app_state

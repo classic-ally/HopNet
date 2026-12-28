@@ -2,7 +2,7 @@
 //! means two things. Codes are frozen once assigned; a retired suite keeps
 //! its code forever.
 
-use crate::CryptoError;
+use crate::{CryptoError, PublicKeyBundle};
 
 /// Every registered suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -11,7 +11,7 @@ pub enum Suite {
     X25519V1,
     /// Ed25519 signatures.
     Ed25519V1,
-    /// X25519 + ML-KEM-768 (X-Wing). Registered, not yet supported.
+    /// X25519 + ML-KEM-768 wraps (X-Wing).
     XWing768V1,
     /// Ed25519 + ML-DSA-65. Registered, not yet supported.
     Ed25519MlDsa65V1,
@@ -42,7 +42,7 @@ impl Suite {
 
     /// Whether this build can use the suite.
     pub const fn supported(self) -> bool {
-        matches!(self, Suite::X25519V1 | Suite::Ed25519V1)
+        !matches!(self, Suite::Ed25519MlDsa65V1)
     }
 
     /// This suite as a key-encapsulation suite, if it is one.
@@ -67,8 +67,7 @@ impl Suite {
     pub(crate) const fn public_key_len(self) -> usize {
         match self {
             Suite::X25519V1 | Suite::Ed25519V1 => 32,
-            // X-Wing: ML-KEM-768 encapsulation key (1184) + X25519 (32).
-            Suite::XWing768V1 => 1216,
+            Suite::XWing768V1 => crate::xwing::PUBLIC_KEY_LEN,
             // Ed25519 (32) + ML-DSA-65 (1952).
             Suite::Ed25519MlDsa65V1 => 1984,
         }
@@ -76,12 +75,24 @@ impl Suite {
 }
 
 /// Key-encapsulation suites: what a [`crate::Grant`] is sealed under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Ordered by strength, weakest first: a group key is never granted under a
+/// weaker suite than its own (RFC-028 I9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KemSuite {
     /// See [`Suite::X25519V1`].
     X25519V1,
     /// See [`Suite::XWing768V1`].
     XWing768V1,
+}
+
+impl KemSuite {
+    /// The weakest suite among `keys`: what a group key granted to all of
+    /// them is minted under. None = no keys, or one that is not a KEM key.
+    pub fn weakest<'a>(keys: impl IntoIterator<Item = &'a PublicKeyBundle>) -> Option<Self> {
+        let suites = keys.into_iter().map(|key| key.suite().kem());
+        // None orders before every suite, so one stray key gives None.
+        suites.min().flatten()
+    }
 }
 
 impl From<KemSuite> for Suite {
@@ -155,12 +166,28 @@ mod tests {
         );
     }
 
-    // Should: support only suite 0 in Phase 1, keeping the hybrids registered.
+    // Should: support hybrid wraps, and keep hybrid signatures registered only.
     #[test]
-    fn only_classical_suites_are_supported() {
+    fn hybrid_signatures_are_not_supported_yet() {
         assert!(Suite::X25519V1.supported());
         assert!(Suite::Ed25519V1.supported());
-        assert!(!Suite::XWing768V1.supported());
+        assert!(Suite::XWing768V1.supported());
         assert!(!Suite::Ed25519MlDsa65V1.supported());
+    }
+
+    // Should: name the weakest suite of a group, and none for an empty one or
+    // one with a signing key in it.
+    #[test]
+    fn a_group_is_as_strong_as_its_weakest_member() {
+        let classical = PublicKeyBundle::x25519_v1([1; 32]);
+        let hybrid = crate::kem::KemSecret::from_seed(KemSuite::XWing768V1, &[1; 32]).public_key();
+        let weakest = |keys: &[&PublicKeyBundle]| KemSuite::weakest(keys.iter().copied());
+        assert_eq!(weakest(&[&hybrid, &hybrid]), Some(KemSuite::XWing768V1));
+        assert_eq!(weakest(&[&hybrid, &classical]), Some(KemSuite::X25519V1));
+        assert_eq!(weakest(&[]), None);
+        assert_eq!(
+            weakest(&[&hybrid, &PublicKeyBundle::ed25519_v1([1; 32])]),
+            None
+        );
     }
 }

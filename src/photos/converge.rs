@@ -7,7 +7,8 @@
 //! the user belongs to, each pass
 //!
 //! - mints the next group key if there is none to seal to: the library is from
-//!   before group keys, or someone who knows the last one has left. Of several
+//!   before group keys, or someone who knows the last one has left. Also if
+//!   everyone can open a post-quantum one and it is not. Of several
 //!   members' workers the first wins;
 //! - hands the user's OWN grants over to the library. Another member may have
 //!   done so for the same photo already; then the library's grant is opened
@@ -22,7 +23,7 @@
 use std::sync::Arc;
 
 use hopnet_common::CustomUUID;
-use hopnet_crypto::{Custody, Grant, GroupCustody, GroupKind, KeyRing, PublicKeyBundle};
+use hopnet_crypto::{Custody, Grant, GroupCustody, GroupKind, KemSuite, KeyRing, PublicKeyBundle};
 use hopnet_photos::db::libraries::{self, Held, OwnGrant};
 use hopnet_photos::envelopes::{
     HandedOverGrant, LibraryAccessGrantPayload, LibraryAccessRevokePayload, LibraryGroupKey,
@@ -102,7 +103,11 @@ pub(crate) fn next_transaction(
     {
         let current =
             libraries::current_group_key(conn, &library_id).map_err(|e| format!("{e:?}"))?;
-        let Some(group) = current else {
+        let replace = match &current {
+            None => true,
+            Some(key) => can_be_stronger(conn, &library_id, &key.public_key)?,
+        };
+        if replace {
             match mint_group_key(conn, user_id, ring, &library_id, None) {
                 Ok(group_key) => {
                     let payload = LibraryRotateKeyPayload {
@@ -114,10 +119,12 @@ pub(crate) fn next_transaction(
                 }
                 // Without the library's key this member cannot; another may.
                 Err(e) => {
-                    tracing::warn!(%user_id, library = %library_id, "no group key minted: {e}");
-                    continue;
+                    tracing::warn!(%user_id, library = %library_id, "no group key minted: {e}")
                 }
             }
+        }
+        let Some(group) = current else {
+            continue;
         };
         if ring.group(&group.public_key.key_id()).is_some()
             && let Some(payload) =
@@ -130,6 +137,17 @@ pub(crate) fn next_transaction(
         }
     }
     Ok(None)
+}
+
+/// Whether everyone who belongs to the library could open a key of a stronger
+/// suite than `key`: the last of them has changed their passphrase.
+fn can_be_stronger(
+    conn: &Connection,
+    library_id: &CustomUUID,
+    key: &PublicKeyBundle,
+) -> Result<bool, String> {
+    let targets = libraries::assertion_targets(conn, library_id).map_err(|e| format!("{e:?}"))?;
+    Ok(KemSuite::weakest(targets.iter().map(|(_, key)| key)) > key.suite().kem())
 }
 
 /// Mint the library's next group key, granted to everyone who belongs to it
@@ -169,7 +187,9 @@ pub(crate) fn new_group_key(
     generation: u32,
     members: &[PublicKeyBundle],
 ) -> Result<LibraryGroupKey, hopnet_photos_core::PhotosCoreError> {
-    let group = GroupCustody::generate(GroupKind::PhotoLibrary);
+    // Nobody to grant it to: the handler refuses that, whatever the suite.
+    let suite = KemSuite::weakest(members).unwrap_or(KemSuite::XWing768V1);
+    let group = GroupCustody::generate(GroupKind::PhotoLibrary, suite);
     let public_key = group.public_key();
     let member_grants = members
         .iter()

@@ -5,6 +5,7 @@ use hopnet_storage::groups::GroupRef;
 use hopnet_storage::{BlobAccess, GroupGrant, store};
 use rusqlite::params;
 
+use super::handlers::CreateRootGenerationPayload;
 use super::routes::status;
 use super::*;
 use crate::consensus::tests::{create_test_app_state, insert_test_user};
@@ -102,8 +103,10 @@ fn blob_grant(conn: &Connection, blob: &CustomUUID, to: &PublicKeyBundle) -> Opt
         .map(|access| access.grant)
 }
 
+/// The mesh's key of `generation`, as strong as `member`'s.
 fn add_group(conn: &Connection, generation: u32, member: &PublicKeyBundle) -> GroupCustody {
-    let group = GroupCustody::generate(GroupKind::Mesh);
+    let suite = member.suite().kem().unwrap();
+    let group = GroupCustody::generate(GroupKind::Mesh, suite);
     groups::insert_key(conn, &GroupRef::mesh(), generation, &group.public_key(), 1).unwrap();
     let grant = GroupGrant {
         group_key: group.public_key().key_id(),
@@ -539,7 +542,7 @@ fn a_worker_ends_a_session_older_than_the_passphrase() {
 // from one that is no longer the newest would cut off everything after it.
 // Should: start the next generation, once.
 // Should not: skip one, take a key someone already has, or accept keys of the
-// wrong kind.
+// wrong kind, or a KEM key a quantum computer can break.
 #[test]
 fn a_rotation_starts_exactly_the_next_generation() {
     let state = create_test_app_state();
@@ -553,7 +556,7 @@ fn a_rotation_starts_exactly_the_next_generation() {
             payload,
         )
     };
-    let good = passphrase::payload(&ROTATED).unwrap();
+    let good = CreateRootGenerationPayload::of(&ROTATED).unwrap();
     let with = |change: fn(&mut handlers::CreateRootGenerationPayload)| {
         let mut payload = good.clone();
         change(&mut payload);
@@ -565,7 +568,9 @@ fn a_rotation_starts_exactly_the_next_generation() {
     assert_eq!(create(&with(|p| p.generation = 2)), conflict);
     assert_eq!(create(&with(|p| p.passphrase_wrap.clear())), invalid);
     assert_eq!(create(&with(|p| p.kem_key = p.sig_key.clone())), invalid);
-    let taken = with(|p| p.kem_key = UserCustody::from_keychain(&IDENTITY).kem_key());
+    let classical = with(|p| p.kem_key = UserCustody::generate().kem_key());
+    assert_eq!(create(&classical), invalid);
+    let taken = with(|p| p.sig_key = UserCustody::from_keychain(&IDENTITY).sig_key());
     assert_eq!(create(&taken), conflict);
     assert_eq!(create(&good), Ok(()));
     assert_eq!(create(&good), conflict);
@@ -632,6 +637,7 @@ fn generations_retire_in_order() {
     let tx = conn.transaction().unwrap();
     let record = hopnet_crypto::RootRecord {
         generation: 2,
+        kem: KemSuite::XWing768V1,
         carried: vec![1],
         previous_root: Some(vec![1]),
     };
@@ -658,4 +664,89 @@ fn generations_retire_in_order() {
         process(&mut conn, user, handler, &payload).unwrap();
     }
     assert_eq!(next(&conn), None);
+}
+
+// Impact: RFC-028 I9. Moved to an X25519 key, a hybrid grant is worth no more
+// than one.
+// Should not: move a group's grants to a newer key of a weaker suite.
+#[test]
+fn a_move_to_a_weaker_suite_is_refused() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let old = UserCustody::from_keychain(&IDENTITY).kem_key();
+    let user = insert_user(&mut conn, &UserCustody::from_keychain(&IDENTITY));
+    rotate(&mut conn, user);
+    let strong = add_group(&conn, 0, &rotated_custody().kem_key());
+    let blob = add_blob(&mut conn, &SymKey::generate(), &strong.public_key());
+    let weak = add_group(&conn, 1, &old);
+    let step = Move {
+        from: strong.public_key().key_id(),
+        to: weak.public_key(),
+    };
+    let holder = rekey::holder("blob").unwrap();
+    let ring = ring(&conn, rotated_custody());
+    let (payload, _) = next_batch(&conn, holder, &ring, &step, 0).unwrap().unwrap();
+    assert_eq!(
+        submit(&mut conn, user, &payload),
+        Err(DatabaseError::AuthorizationError)
+    );
+    assert!(blob_grant(&conn, &blob, &strong.public_key()).is_some());
+}
+
+// Impact: the mesh key reaches every user, so one who is left out loses what
+// is sealed to it, and a classical grant of it undoes it for everybody.
+// Should: replace a classical mesh key once every user could open a hybrid
+// one, granted to all of them.
+// Should not: do so earlier, twice, with someone missing, or through anyone's
+// older key.
+#[test]
+fn the_mesh_key_goes_hybrid_with_its_last_user() {
+    let state = create_test_app_state();
+    let mut conn = state.db_pool.get().unwrap();
+    let identity = UserCustody::from_keychain(&IDENTITY);
+    let user = insert_user(&mut conn, &identity);
+    insert_test_user(&conn, SENDER);
+    add_group(&conn, 0, &identity.kem_key());
+    rotate(&mut conn, user);
+    let own = rotated_custody().kem_key();
+    let make = |to: &[&PublicKeyBundle]| {
+        let mesh = GroupCustody::generate(GroupKind::Mesh, KemSuite::XWing768V1);
+        handlers::MeshRotateKeyPayload {
+            generation: 1,
+            public_key: mesh.public_key(),
+            grants: to
+                .iter()
+                .map(|key| {
+                    let kind = GroupKind::Mesh;
+                    let id = kind.grant_id(&mesh.public_key());
+                    seal(&kind.domain(), &id, &SymKey::generate(), key).unwrap()
+                })
+                .collect(),
+        }
+    };
+    let submit = |conn: &mut Connection, payload: &handlers::MeshRotateKeyPayload| {
+        process(conn, user, &handlers::MeshRotateKeyHandler, payload)
+    };
+    let conflict = Err(DatabaseError::ConflictError);
+    let classical = user_keys::kem_key(&conn, SENDER).unwrap().unwrap();
+    assert_eq!(handlers::mesh_key_to_replace(&conn).unwrap(), None);
+    assert_eq!(submit(&mut conn, &make(&[&own, &classical])), conflict);
+
+    let other = UserCustody::generate().rotate("words").unwrap().custody;
+    user_keys::insert_generation(&conn, SENDER, 1, &other.sig_key(), &other.kem_key()).unwrap();
+    let found = handlers::mesh_key_to_replace(&conn).unwrap().unwrap();
+    assert_eq!((found.key.generation, found.users.len()), (0, 2));
+    assert_eq!(submit(&mut conn, &make(&[&own])), conflict);
+    assert_eq!(submit(&mut conn, &make(&[&own, &own])), conflict);
+    assert_eq!(submit(&mut conn, &make(&[&own, &classical])), conflict);
+    let good = make(&[&own, &other.kem_key()]);
+    assert_eq!(submit(&mut conn, &good), Ok(()));
+    assert_eq!(submit(&mut conn, &good), conflict);
+    let again = handlers::MeshRotateKeyPayload {
+        generation: 2,
+        ..make(&[&own, &other.kem_key()])
+    };
+    assert_eq!(submit(&mut conn, &again), conflict);
+    let newest = groups::newest_key(&conn, &GroupRef::mesh()).unwrap();
+    assert_eq!(newest.unwrap().public_key, good.public_key);
 }

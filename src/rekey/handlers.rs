@@ -1,9 +1,12 @@
 //! The transactions that change keys: `create_root_generation` starts a new
 //! generation of a user's root, `grant_rewrap` moves grants from a key to a
 //! newer one of the same holder, and `retire_root_generation` ends a
-//! generation nothing is sealed to any more.
+//! generation nothing is sealed to any more. `mesh_rotate_key` replaces the
+//! mesh's own key by a stronger one.
 
-use hopnet_crypto::{Grant, KeyId, PublicKeyBundle, RootRecord, Suite};
+use hopnet_crypto::{
+    Custody, Grant, KemSuite, KeyId, NewGeneration, PublicKeyBundle, RootRecord, Suite,
+};
 use hopnet_projection::{rekey, user_keys};
 use hopnet_storage::groups;
 use rusqlite::Connection;
@@ -15,6 +18,7 @@ use crate::handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 pub const TX_FUNCTIONS: &[&str] = &[
     "create_root_generation",
     "grant_rewrap",
+    "mesh_rotate_key",
     "retire_root_generation",
 ];
 
@@ -37,8 +41,8 @@ pub struct RewrappedRow {
 }
 
 /// Whether `user_id` may move grants from `from` to `to`: both are keys of
-/// theirs, or of one group they hold the newer key of, and `to` is the newer
-/// and still sealed to.
+/// theirs, or of one group they hold the newer key of, and `to` is the newer,
+/// of no weaker suite, and still sealed to.
 ///
 /// Nobody can check that the new grant holds the key the old one did. For a
 /// user's own rows they hurt only themselves; a group's members are trusted
@@ -52,7 +56,9 @@ fn may_move(
     let keys = user_keys::kem_keys(conn, user_id)?;
     let own = |id: &KeyId| keys.iter().find(|k| k.public_key.key_id() == *id);
     if let (Some(from), Some(to)) = (own(from), own(to)) {
-        return Ok(to.live && from.generation < to.generation);
+        return Ok(to.live
+            && from.generation < to.generation
+            && !is_weaker(&to.public_key, &from.public_key));
     }
 
     let recall = |e| DatabaseError::of_storage(e, DatabaseError::RecallError);
@@ -62,11 +68,20 @@ fn may_move(
     ) else {
         return Ok(false);
     };
-    if old.group != new.group || old.generation >= new.generation || new.retired_height.is_some() {
+    if old.group != new.group
+        || old.generation >= new.generation
+        || new.retired_height.is_some()
+        || is_weaker(&new.public_key, &old.public_key)
+    {
         return Ok(false);
     }
     let member = groups::grant_to(conn, to, &user_keys::kem_key_ids(conn, user_id)?);
     Ok(member.map_err(recall)?.is_some())
+}
+
+/// Whether `key` is of a weaker suite than `than` (RFC-028 I9).
+fn is_weaker(key: &PublicKeyBundle, than: &PublicKeyBundle) -> bool {
+    key.suite().kem() < than.suite().kem()
 }
 
 pub struct GrantRewrapHandler;
@@ -127,8 +142,70 @@ pub struct CreateRootGenerationPayload {
     pub kem_key: PublicKeyBundle,
 }
 
+impl CreateRootGenerationPayload {
+    /// The transaction that stores `minted`. None = its record was changed:
+    /// a generation just minted still reaches the one before it.
+    pub fn of(minted: &NewGeneration) -> Option<Self> {
+        Some(CreateRootGenerationPayload {
+            generation: minted.record.generation,
+            passphrase_wrap: minted.passphrase_wrap.clone(),
+            carried: minted.record.carried.clone(),
+            previous_root: minted.record.previous_root.clone()?,
+            sig_key: minted.custody.sig_key(),
+            kem_key: minted.custody.kem_key(),
+        })
+    }
+}
+
 /// Longest sealed value a generation stores; today's are 77 to 140 bytes.
 const MAX_SEALED: usize = 1024;
+
+/// Store the next generation of a user's root. Its KEM key is hybrid: nobody
+/// goes back to one a quantum computer can break.
+pub fn install_root_generation(
+    db_tx: &rusqlite::Transaction<'_>,
+    user_id: i32,
+    payload: CreateRootGenerationPayload,
+    height: u64,
+) -> Result<(), DatabaseError> {
+    // Of two rotations at once, the second was minted from a root that is
+    // no longer the newest.
+    let newest = roots::newest_generation(db_tx, user_id)?;
+    if newest.checked_add(1) != Some(payload.generation) {
+        return Err(DatabaseError::ConflictError);
+    }
+    let sealed = [
+        &payload.passphrase_wrap,
+        &payload.carried,
+        &payload.previous_root,
+    ];
+    if sealed.iter().any(|s| s.is_empty() || s.len() > MAX_SEALED)
+        || payload.sig_key.suite() != Suite::Ed25519V1
+        || payload.kem_key.suite() != Suite::XWing768V1
+    {
+        return Err(DatabaseError::InvalidPayload);
+    }
+    for key in [&payload.sig_key, &payload.kem_key] {
+        if user_keys::is_taken(db_tx, &key.key_id())? {
+            return Err(DatabaseError::ConflictError);
+        }
+    }
+
+    roots::insert_generation(
+        db_tx,
+        user_id,
+        &payload.passphrase_wrap,
+        &RootRecord {
+            generation: payload.generation,
+            kem: KemSuite::XWing768V1,
+            carried: payload.carried,
+            previous_root: Some(payload.previous_root),
+        },
+        &payload.sig_key,
+        &payload.kem_key,
+        height,
+    )
+}
 
 pub struct CreateRootGenerationHandler;
 
@@ -151,42 +228,7 @@ impl TransactionHandler for CreateRootGenerationHandler {
         .map_err(|_| DatabaseError::InvalidPayload)?;
         let user_id = tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
 
-        // Of two rotations at once, the second was minted from a root that is
-        // no longer the newest.
-        let newest = roots::newest_generation(db_tx, user_id)?;
-        if newest.checked_add(1) != Some(payload.generation) {
-            return Err(DatabaseError::ConflictError);
-        }
-        let sealed = [
-            &payload.passphrase_wrap,
-            &payload.carried,
-            &payload.previous_root,
-        ];
-        if sealed.iter().any(|s| s.is_empty() || s.len() > MAX_SEALED)
-            || payload.sig_key.suite() != Suite::Ed25519V1
-            || payload.kem_key.suite() != Suite::X25519V1
-        {
-            return Err(DatabaseError::InvalidPayload);
-        }
-        for key in [&payload.sig_key, &payload.kem_key] {
-            if user_keys::is_taken(db_tx, &key.key_id())? {
-                return Err(DatabaseError::ConflictError);
-            }
-        }
-
-        roots::insert_generation(
-            db_tx,
-            user_id,
-            &payload.passphrase_wrap,
-            &RootRecord {
-                generation: payload.generation,
-                carried: payload.carried,
-                previous_root: Some(payload.previous_root),
-            },
-            &payload.sig_key,
-            &payload.kem_key,
-            ctx.height,
-        )
+        install_root_generation(db_tx, user_id, payload, ctx.height)
     }
 }
 
@@ -251,6 +293,106 @@ impl TransactionHandler for RetireRootGenerationHandler {
 
 inventory::submit! {
     &RetireRootGenerationHandler as &dyn TransactionHandler
+}
+
+/// `mesh_rotate_key`: the mesh's next group key (RFC-014), granted to every
+/// user.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MeshRotateKeyPayload {
+    pub generation: u32,
+    pub public_key: PublicKeyBundle,
+    pub grants: Vec<Grant>,
+}
+
+/// A mesh key that could be of a stronger suite: each user has a key that
+/// could open one.
+#[derive(Debug, PartialEq)]
+pub struct WeakMeshKey {
+    pub key: groups::GroupKey,
+    /// The newest key of every user.
+    pub users: Vec<PublicKeyBundle>,
+}
+
+/// The mesh's newest key, if it is one. None = it is as strong as it can be.
+pub fn mesh_key_to_replace(conn: &Connection) -> Result<Option<WeakMeshKey>, DatabaseError> {
+    let recall = |e| DatabaseError::of_storage(e, DatabaseError::RecallError);
+    let mesh = groups::newest_key(conn, &groups::GroupRef::mesh()).map_err(recall)?;
+    let Some(key) = mesh else {
+        return Ok(None);
+    };
+    let users = user_keys::newest_kem_keys(conn)?;
+    let weakest = KemSuite::weakest(&users);
+    Ok((weakest > key.public_key.suite().kem()).then_some(WeakMeshKey { key, users }))
+}
+
+/// Any user may bring it, and the first wins. It can happen only where it
+/// makes the key stronger, so nobody can keep replacing it.
+pub struct MeshRotateKeyHandler;
+
+impl TransactionHandler for MeshRotateKeyHandler {
+    fn name(&self) -> &'static str {
+        "mesh_rotate_key"
+    }
+
+    fn process(
+        &self,
+        tx: &TxMeta<'_>,
+        _execute: bool,
+        ctx: &HandlerCtx<'_>,
+        db_tx: &rusqlite::Transaction<'_>,
+    ) -> HandlerResult {
+        let (payload, _) = bincode::serde::decode_from_slice::<MeshRotateKeyPayload, _>(
+            tx.payload,
+            bincode::config::standard(),
+        )
+        .map_err(|_| DatabaseError::InvalidPayload)?;
+        tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
+
+        let WeakMeshKey { key: old, users } =
+            mesh_key_to_replace(db_tx)?.ok_or(DatabaseError::ConflictError)?;
+        let suite = KemSuite::weakest(&users);
+        if old.generation.checked_add(1) != Some(payload.generation)
+            || payload.public_key.suite().kem() != suite
+            || payload.grants.len() != users.len()
+        {
+            return Err(DatabaseError::ConflictError);
+        }
+        // To each user's newest key: an older one is of a weaker suite, or is
+        // about to go.
+        for key in &users {
+            let id = key.key_id();
+            if !payload.grants.iter().any(|grant| grant.recipient() == id) {
+                return Err(DatabaseError::ConflictError);
+            }
+        }
+        let failed = |e| DatabaseError::of_storage(e, DatabaseError::InsertError);
+        let id = payload.public_key.key_id();
+        if user_keys::is_taken(db_tx, &id)? || groups::key(db_tx, &id).map_err(failed)?.is_some() {
+            return Err(DatabaseError::ConflictError);
+        }
+
+        groups::retire_keys(db_tx, &old.group, ctx.height).map_err(failed)?;
+        groups::insert_key(
+            db_tx,
+            &old.group,
+            payload.generation,
+            &payload.public_key,
+            ctx.height,
+        )
+        .map_err(failed)?;
+        for grant in payload.grants {
+            let grant = hopnet_storage::GroupGrant {
+                group_key: id,
+                grant,
+            };
+            groups::insert_grant(db_tx, &grant).map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
+inventory::submit! {
+    &MeshRotateKeyHandler as &dyn TransactionHandler
 }
 
 #[cfg(test)]

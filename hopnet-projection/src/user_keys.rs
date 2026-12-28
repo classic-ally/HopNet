@@ -78,6 +78,21 @@ pub fn kem_key(conn: &Connection, user_id: i32) -> Result<Option<PublicKeyBundle
     .map_err(|e| recall("kem key", user_id, &e))
 }
 
+/// The key to seal new grants to each user with, by user.
+pub fn newest_kem_keys(conn: &Connection) -> Result<Vec<PublicKeyBundle>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT public_key FROM user_keys k
+         WHERE purpose = 'kem' AND generation = (SELECT MAX(generation) FROM user_keys
+                                WHERE user_id = k.user_id AND purpose = 'kem')
+         ORDER BY user_id",
+    )
+    .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+    .map_err(|e| {
+        tracing::error!("kem keys of all users failed: {e}");
+        DatabaseError::classified(&e, DatabaseError::RecallError)
+    })
+}
+
 /// The ids grants to `user_id` may be addressed to, newest first. Empty =
 /// unknown user.
 pub fn kem_key_ids(conn: &Connection, user_id: i32) -> Result<Vec<KeyId>, DatabaseError> {

@@ -18,6 +18,9 @@ pub enum CryptoError {
     /// A grant addressed to a key this custody does not hold.
     #[error("grant is not addressed to this custody")]
     WrongRecipient,
+    /// A group key offered to a member whose own key is of a weaker suite.
+    #[error("the recipient's key is of a weaker suite than the key it is granted")]
+    WeakerRecipient,
     /// Authenticated decryption failed: wrong key, wrong binding, or a
     /// tampered ciphertext.
     #[error("decryption failed")]

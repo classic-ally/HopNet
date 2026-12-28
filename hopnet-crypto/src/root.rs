@@ -14,10 +14,10 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use ed25519_dalek::SigningKey;
-use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::{CryptoError, FingerprintKey, PathCipher, PublicKeyBundle};
+use crate::kem::KemSecret;
+use crate::{CryptoError, FingerprintKey, KemSuite, PathCipher, PublicKeyBundle};
 
 const X25519_CONTEXT: &str = "hopnet x25519_secret";
 const SIV_KEY_CONTEXT: &str = "hopnet file_path siv_key";
@@ -27,6 +27,7 @@ const DEVICE_WRAP_CONTEXT: &str = "hopnet-device-key-wrap-v1";
 
 const ROOT_ED25519_CONTEXT: &str = "hopnet-crypto root ed25519 v1";
 const ROOT_X25519_CONTEXT: &str = "hopnet-crypto root x25519 v1";
+const ROOT_XWING_CONTEXT: &str = "hopnet-crypto root xwing768 v1";
 const ROOT_CARRY_CONTEXT: &str = "hopnet-crypto root carry v1";
 const PASSPHRASE_WRAP_AAD: &[u8] = b"hopnet-crypto passphrase wrap v1";
 
@@ -66,6 +67,8 @@ pub struct PassphraseWrap {
 pub struct RootRecord {
     /// The generation this record belongs to.
     pub generation: u32,
+    /// What its KEM key was made under (`user_keys` holds the public half).
+    pub kem: KemSuite,
     /// The path and fingerprint keys, sealed under its root.
     pub carried: Vec<u8>,
     /// The root of the generation before it, sealed under its root; `None`
@@ -84,12 +87,12 @@ pub struct Root {
 #[derive(Clone)]
 pub(crate) struct RootKeys {
     pub(crate) signing: SigningKey,
-    pub(crate) x25519: StaticSecret,
+    pub(crate) kem: KemSecret,
 }
 
 impl RootKeys {
     pub(crate) fn kem_key(&self) -> PublicKeyBundle {
-        PublicKeyBundle::x25519_v1(*X25519Public::from(&self.x25519).as_bytes())
+        self.kem.public_key()
     }
 
     pub(crate) fn sig_key(&self) -> PublicKeyBundle {
@@ -277,16 +280,25 @@ impl Root {
         seal_secret(&device_kek(device_secret), &self.secret)
     }
 
-    pub(crate) fn keys(&self) -> RootKeys {
-        if self.generation == 0 {
-            return RootKeys {
-                signing: SigningKey::from_bytes(&self.secret),
-                x25519: StaticSecret::from(*self.derive::<32>(X25519_CONTEXT)),
-            };
+    /// Generation 0's key pairs.
+    pub(crate) fn identity_keys(&self) -> RootKeys {
+        debug_assert_eq!(self.generation, 0);
+        RootKeys {
+            signing: SigningKey::from_bytes(&self.secret),
+            kem: KemSecret::from_seed(KemSuite::X25519V1, &self.derive::<32>(X25519_CONTEXT)),
         }
+    }
+
+    /// The key pairs of a generation ≥ 1 whose KEM key is of suite `kem`.
+    pub(crate) fn keys(&self, kem: KemSuite) -> RootKeys {
+        debug_assert_ne!(self.generation, 0);
+        let context = match kem {
+            KemSuite::X25519V1 => ROOT_X25519_CONTEXT,
+            KemSuite::XWing768V1 => ROOT_XWING_CONTEXT,
+        };
         RootKeys {
             signing: SigningKey::from_bytes(&self.derive::<32>(ROOT_ED25519_CONTEXT)),
-            x25519: StaticSecret::from(*self.derive::<32>(ROOT_X25519_CONTEXT)),
+            kem: KemSecret::from_seed(kem, &self.derive::<32>(context)),
         }
     }
 

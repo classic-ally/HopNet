@@ -14,6 +14,7 @@
 //!   every [`hopnet_projection::rekey::GrantHolder`].
 //! - **Retirement** of a generation nothing is sealed to any more.
 //! - **Photo library access** follows membership ([`crate::photos::converge`]).
+//! - **The mesh key** is replaced once every user could open a stronger one.
 
 pub mod handlers;
 pub mod holders;
@@ -28,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hopnet_crypto::{Custody, KeyId, KeyRing, PublicKeyBundle};
+use hopnet_crypto::{Custody, GroupCustody, GroupKind, KemSuite, KeyId, KeyRing, PublicKeyBundle};
 use hopnet_photos_core::dispatch::PhotoDispatch;
 use hopnet_projection::rekey::{self, GrantHolder};
 use hopnet_projection::user_keys;
@@ -45,6 +46,11 @@ use handlers::{GrantRewrapPayload, RewrappedRow};
 const BATCH: u32 = 500;
 /// Batches before a pass gives the other lanes a turn.
 const MAX_BATCHES: usize = 200;
+/// Rest between batches, as a multiple of how long the last one took to
+/// commit: a node that is slow to keep up slows the worker down, and other
+/// work gets its turn.
+const REST: u32 = 2;
+const LONGEST_REST: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(30);
 /// How long an older generation stays empty before it retires: work sealed to it
 /// just before the change may still be on its way.
@@ -165,10 +171,41 @@ async fn pass(
     };
     let more = move_grants(app_state, user_id, &ring, moves).await?;
     crate::photos::converge::converge(user_id, &ring, app_state).await;
+    if let Err(e) = strengthen_mesh_key(app_state, user_id).await {
+        tracing::debug!(%user_id, "{e}");
+    }
     if !more {
         retire(app_state, user_id, empty).await?;
     }
     Ok(more)
+}
+
+/// Give the mesh a stronger key once every user could open one. Of several
+/// users' workers the first wins.
+async fn strengthen_mesh_key(app_state: &AppState, user_id: i32) -> Result<(), String> {
+    let found = blocking(app_state, handlers::mesh_key_to_replace).await?;
+    let Some(handlers::WeakMeshKey { key: old, users }) = found else {
+        return Ok(());
+    };
+    let suite = KemSuite::weakest(&users).ok_or("no users")?;
+    let mesh = GroupCustody::generate(GroupKind::Mesh, suite);
+    let payload = handlers::MeshRotateKeyPayload {
+        generation: old.generation + 1,
+        public_key: mesh.public_key(),
+        grants: users
+            .iter()
+            .map(|user| mesh.grant_to(user))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("mesh key grant: {e}"))?,
+    };
+    let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
+        .map_err(|e| format!("encode: {e}"))?;
+    Submitter::new(Arc::new(app_state.clone()), user_id)
+        .submit_transaction("mesh_rotate_key", bytes)
+        .await
+        .map_err(|e| format!("mesh key refused: {e}"))?;
+    tracing::info!(%user_id, ?suite, "mesh key replaced");
+    Ok(())
 }
 
 /// Retire the oldest generation once it has been `empty` for long enough. One
@@ -324,11 +361,13 @@ async fn move_grants(
                 }
                 let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
                     .map_err(|e| format!("encode: {e}"))?;
+                let sent = Instant::now();
                 submitter
                     .submit_transaction("grant_rewrap", bytes)
                     .await
                     .map_err(|e| format!("{} batch refused: {e}", holder.name()))?;
                 batches += 1;
+                tokio::time::sleep((sent.elapsed() * REST).min(LONGEST_REST)).await;
             }
         }
     }

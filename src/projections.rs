@@ -34,8 +34,8 @@ pub const HOST_DEVICE_TOKEN_MIN_CLIENT: &[(&str, u32)] = &[
     ("/api/integrations/mount/statfs", 20260802),
     // Photo-ingress daemon dispatch surface: host-owned because the
     // handlers close over AppState (photos declares no mounts).
-    // 20261203: keys and grants in its bodies carry their suite (RFC-028).
-    ("/api/photos/client", 20261203),
+    // 20261204: they are sealed to post-quantum keys (RFC-028).
+    ("/api/photos/client", 20261204),
 ];
 
 /// RFC-023 coverage assertion — the post-capabilities sibling of

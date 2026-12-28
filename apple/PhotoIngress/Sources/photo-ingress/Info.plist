@@ -14,7 +14,7 @@
     <key>CFBundleName</key>
     <string>photo-ingress</string>
     <key>CFBundleShortVersionString</key>
-    <string>2026.12.3</string>
+    <string>2026.12.4</string>
     <key>CFBundleVersion</key>
     <string>20261203</string>
     <key>NSPhotoLibraryUsageDescription</key>

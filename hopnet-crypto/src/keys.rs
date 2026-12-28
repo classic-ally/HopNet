@@ -30,6 +30,14 @@ impl PublicKeyBundle {
         }
     }
 
+    /// An X-Wing key made from its own seed, so known to be well formed.
+    pub(crate) fn xwing768_v1(bytes: &[u8; crate::xwing::PUBLIC_KEY_LEN]) -> Self {
+        PublicKeyBundle {
+            suite: Suite::XWing768V1,
+            bytes: bytes.to_vec(),
+        }
+    }
+
     /// The suite this key belongs to.
     pub fn suite(&self) -> Suite {
         self.suite
@@ -62,10 +70,14 @@ impl PublicKeyBundle {
         out
     }
 
-    /// Decode the canonical encoding. The key length must match its suite.
+    /// Decode the canonical encoding. The key length must match its suite, and
+    /// a hybrid key must be one that can be sealed to: a member who published
+    /// a broken one could otherwise stop every key change of their groups.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         let (suite, key) = split_suite(bytes, "public key")?;
-        if key.len() != suite.public_key_len() {
+        if key.len() != suite.public_key_len()
+            || (suite == Suite::XWing768V1 && !crate::xwing::is_public_key(key))
+        {
             return Err(CryptoError::Malformed("public key"));
         }
         Ok(PublicKeyBundle {

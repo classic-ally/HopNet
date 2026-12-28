@@ -108,7 +108,7 @@ impl std::fmt::Debug for KeyRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GroupKind;
+    use crate::{GroupKind, KemSuite};
 
     // Should: open grants to the user and to each group it holds, and stay
     // the user for sealing and signing.
@@ -117,7 +117,7 @@ mod tests {
     fn opens_through_whichever_key_fits() {
         let user = Arc::new(UserCustody::generate());
         let ring = KeyRing::new(user.clone());
-        let group = GroupCustody::generate(GroupKind::PhotoLibrary);
+        let group = GroupCustody::generate(GroupKind::PhotoLibrary, KemSuite::XWing768V1);
         let key = SymKey::generate();
         let seal = |to| crate::seal(&WrapDomain::BLOB, &[1; 16], &key, to).unwrap();
         let (own, shared) = (seal(&user.kem_key()), seal(&group.public_key()));
