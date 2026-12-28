@@ -5,16 +5,20 @@
 //! the drive's pool, sessions via `SessionAccess`, and consensus submission
 //! via `TxGateway` (signing stays host-side).
 
+use std::collections::HashMap;
+
 use axum::http::StatusCode;
 use rusqlite::Transaction as RusqliteTransaction;
 use tokio::io::AsyncRead;
 
+use crate::envelopes::DriveInsertPayload;
 use crate::host::{DriveState, SessionError, TxSigner, TxSpec, UserSession};
 use crate::http::files::process_uploaded_file;
 use crate::model::{Inode, InodeOwner};
 use crate::paths::{encrypt_part, encrypt_path};
 use hopnet_common::{Blake3Hash, CustomUUID};
 use hopnet_projection::DatabaseError;
+use hopnet_storage::store::BlobInsertOp;
 use hopnet_storage::SelfCheckFragments;
 
 /// Resolve the caller's session through the host seam, mapping to the same
@@ -95,14 +99,7 @@ pub async fn assemble_file_inode<R: AsyncRead + Unpin>(
     filename: &str,
     source: R,
     file_size: usize,
-) -> Result<
-    (
-        Inode,
-        CustomUUID,
-        Option<hopnet_storage::store::BlobInsertOp>,
-    ),
-    StatusCode,
-> {
+) -> Result<(Inode, CustomUUID, Option<BlobInsertOp>), StatusCode> {
     let encrypted_filename = encrypt_part(filename, &session.paths)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -155,30 +152,84 @@ pub async fn assemble_file_inode<R: AsyncRead + Unpin>(
     Ok((inode, dataid, Some(blob_op)))
 }
 
+/// How much of one upload rides in one transaction. The host refuses a
+/// payload over 4 MiB; an upload of a few thousand files is larger.
+const INSERT_BYTES: usize = 3 * 1024 * 1024;
+
+fn encode(payload: &impl serde::Serialize) -> Result<Vec<u8>, StatusCode> {
+    bincode::serde::encode_to_vec(payload, bincode::config::standard()).map_err(|e| {
+        tracing::error!("Bincode encoding error: {:?}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// Encoded `insert_files` payloads for an upload: one, or if that is larger
+/// than `limit`, several to be applied in order. Inodes keep their order
+/// (parents first), and each file rides with its blob.
+fn insert_payloads(
+    blob_ops: Vec<BlobInsertOp>,
+    inodes: Vec<Inode>,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>, StatusCode> {
+    let whole = DriveInsertPayload { blob_ops, inodes };
+    let encoded = encode(&whole)?;
+    if encoded.len() <= limit {
+        return Ok(vec![encoded]);
+    }
+
+    let mut blobs: HashMap<CustomUUID, BlobInsertOp> = whole
+        .blob_ops
+        .into_iter()
+        .map(|op| (op.blob_id.clone(), op))
+        .collect();
+    let empty = || DriveInsertPayload {
+        blob_ops: Vec::new(),
+        inodes: Vec::new(),
+    };
+    let (mut payloads, mut next, mut bytes) = (Vec::new(), empty(), 0);
+    for inode in whole.inodes {
+        let blob = inode.data_id.as_ref().and_then(|id| blobs.remove(id));
+        let size = encode(&(&inode, &blob))?.len();
+        if bytes + size > limit && !next.inodes.is_empty() {
+            payloads.push(encode(&std::mem::replace(&mut next, empty()))?);
+            bytes = 0;
+        }
+        bytes += size;
+        next.blob_ops.extend(blob);
+        next.inodes.push(inode);
+    }
+    payloads.push(encode(&next)?);
+    Ok(payloads)
+}
+
 /// Submit `inodes` (with parents already prepended by the caller) through
 /// consensus and trigger fragment distribution. Caller owns parent backfill
 /// and attestation construction so DB tx scopes stay visible at the call
 /// site; pass `attestation = None` for folder-only batches or when the
 /// caller already short-circuited attestation building.
+///
+/// One transaction, unless the upload is too large for that: then a failure
+/// part way leaves the files before it in place.
 pub async fn submit_inodes(
     state: &DriveState,
     user_id: i32,
-    blob_ops: Vec<hopnet_storage::store::BlobInsertOp>,
+    blob_ops: Vec<BlobInsertOp>,
     inodes: Vec<Inode>,
     attestation: Option<Vec<u8>>,
 ) -> Result<u64, StatusCode> {
-    let payload = crate::envelopes::DriveInsertPayload { blob_ops, inodes };
-    let encoded_inodes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
-        .map_err(|e| {
-            tracing::error!("Bincode encoding error: {:?}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    let mut transactions = vec![TxSpec {
+    let mut payloads = insert_payloads(blob_ops, inodes, INSERT_BYTES)?;
+    let last = payloads.pop().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let insert = |payload| TxSpec {
         function: "insert_files",
-        payload: encoded_inodes,
+        payload,
         signer: TxSigner::User(user_id),
-    }];
+    };
+    for payload in payloads {
+        submit_decided(state, vec![insert(payload)]).await?;
+    }
+
+    // The attestation covers every file, so it goes with the last of them.
+    let mut transactions = vec![insert(last)];
     if let Some(attestation_payload) = attestation {
         tracing::debug!("Including fragment attestation in upload consensus batch");
         transactions.push(TxSpec {
@@ -187,7 +238,12 @@ pub async fn submit_inodes(
             signer: TxSigner::Node,
         });
     }
+    submit_decided(state, transactions).await
+}
 
+/// Submit `transactions` as one batch and wait for all of them. Returns the
+/// first one's height.
+async fn submit_decided(state: &DriveState, transactions: Vec<TxSpec>) -> Result<u64, StatusCode> {
     // Strict wait: success means decided AND applied locally (RFC-018
     // S6); the returned height is the insert entry's read anchor.
     let mut results = state.txs.submit_batch_decided(transactions).await;
@@ -222,9 +278,7 @@ pub async fn submit_inodes(
 }
 
 /// Collect the fragment hashes across `blob_ops`. Pure — no DB.
-fn extract_uploaded_fragment_hashes(
-    blob_ops: &[hopnet_storage::store::BlobInsertOp],
-) -> Vec<Blake3Hash> {
+fn extract_uploaded_fragment_hashes(blob_ops: &[BlobInsertOp]) -> Vec<Blake3Hash> {
     blob_ops
         .iter()
         .flat_map(|op| op.fragments.iter().map(|f| f.fragment_hash))
@@ -243,7 +297,7 @@ fn extract_uploaded_fragment_hashes(
 pub(crate) fn build_upload_attestation(
     tx: &RusqliteTransaction,
     node_id: i32,
-    blob_ops: &[hopnet_storage::store::BlobInsertOp],
+    blob_ops: &[BlobInsertOp],
 ) -> Result<Option<Vec<u8>>, AttestationError> {
     let uploaded_fragments = extract_uploaded_fragment_hashes(blob_ops);
     if uploaded_fragments.is_empty() {
@@ -322,7 +376,7 @@ pub async fn create_file_with_fragments<R: AsyncRead + Unpin>(
     )
     .await?;
 
-    let blob_ops: Vec<hopnet_storage::store::BlobInsertOp> = blob_op.into_iter().collect();
+    let blob_ops: Vec<BlobInsertOp> = blob_op.into_iter().collect();
 
     let mut inodes = vec![inode];
 
@@ -400,4 +454,77 @@ pub async fn create_folder(
     submit_inodes(state, user_id, Vec::new(), inodes, None)
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hopnet_common::InodeType;
+
+    fn upload(files: usize) -> (Vec<BlobInsertOp>, Vec<Inode>) {
+        let inode = |path: String, inode_type, data_id| Inode {
+            id: CustomUUID::new(None),
+            owner: InodeOwner::Id(1),
+            path,
+            inode_type,
+            data_id,
+        };
+        let mut inodes = vec![inode("/folder".into(), InodeType::Folder, None)];
+        let mut blob_ops = Vec::new();
+        for n in 0..files {
+            let blob_id = CustomUUID::new(None);
+            let path = format!("/folder/{n}");
+            inodes.push(inode(path, InodeType::File, Some(blob_id.clone())));
+            blob_ops.push(BlobInsertOp {
+                blob_id,
+                integrity_hash: Blake3Hash::from_bytes([0; 32]),
+                added_bytes: 0,
+                file_size: 1,
+                fragments: Vec::new(),
+                access: Vec::new(),
+            });
+        }
+        (blob_ops, inodes)
+    }
+
+    fn decode(payload: &[u8]) -> DriveInsertPayload {
+        bincode::serde::decode_from_slice(payload, bincode::config::standard())
+            .unwrap()
+            .0
+    }
+
+    // Should: keep an upload that fits in one transaction, so that it is
+    // applied whole.
+    #[test]
+    fn a_small_upload_is_one_transaction() {
+        let (blob_ops, inodes) = upload(3);
+        let payloads = insert_payloads(blob_ops, inodes, INSERT_BYTES).unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(decode(&payloads[0]).inodes.len(), 4);
+    }
+
+    // Impact: a dropped folder of thousands of photos was refused as too
+    // large, after all of it had been uploaded.
+    // Should: split a larger one into transactions that each fit, with every
+    // inode in its order and next to its blob.
+    #[test]
+    fn a_large_upload_is_split_in_order() {
+        const LIMIT: usize = 1000;
+        let (blob_ops, inodes) = upload(50);
+        let expected: Vec<String> = inodes.iter().map(|inode| inode.path.clone()).collect();
+
+        let payloads = insert_payloads(blob_ops, inodes, LIMIT).unwrap();
+        assert!(payloads.len() > 1);
+        let mut paths = Vec::new();
+        for payload in &payloads {
+            // The lengths of its two lists come on top.
+            assert!(payload.len() <= LIMIT + 10, "{}", payload.len());
+            let DriveInsertPayload { blob_ops, inodes } = decode(payload);
+            let blobs: Vec<CustomUUID> = blob_ops.into_iter().map(|op| op.blob_id).collect();
+            let data: Vec<CustomUUID> = inodes.iter().filter_map(|i| i.data_id.clone()).collect();
+            assert_eq!(blobs, data);
+            paths.extend(inodes.into_iter().map(|inode| inode.path));
+        }
+        assert_eq!(paths, expected);
+    }
 }
