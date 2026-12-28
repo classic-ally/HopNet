@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bollard::Docker;
 use reqwest::Client;
 use std::time::{Duration, Instant};
 
-use crate::tests::files::{download_file_from_all_nodes_with_timeout, upload_file};
+use crate::tests::crossing_data::expect_file;
+use crate::tests::files::upload_file;
 use crate::tests::{Check, NodeInfo, TestResult, TestScenario, get_max_view, print_and_add_check};
 
 /// Mesh growth by mesh-initiated seating (RFC-CONSENSUS-002 S5) — the
@@ -251,26 +252,25 @@ impl TestScenario for MeshGrowth {
             },
         );
 
-        // 6. Full-mesh participation at v=5.
+        // 6. Full-mesh participation at v=5. The new nodes may still be
+        // catching up, so each gets time to apply the upload.
         let content = b"mesh-growth: five and serving".to_vec();
-        let upload_ok = upload_file(&after2[0], "/", "growth_test.txt", content.clone())
-            .await
-            .is_ok();
-        let download_ok = upload_ok
-            && download_file_from_all_nodes_with_timeout(
-                &after2,
-                "/growth_test.txt",
-                Duration::from_secs(45),
-            )
-            .await
-            .map(|d| d.iter().all(|b| b == &content))
-            .unwrap_or(false);
+        let served = async {
+            upload_file(&after2[0], "/", "growth_test.txt", content.clone()).await?;
+            for node in &after2 {
+                expect_file(node, "/growth_test.txt", &content)
+                    .await
+                    .with_context(|| format!("node {}", node.node_id))?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
         print_and_add_check(
             &mut result,
             Check {
                 name: "All 5 nodes serve the upload".to_string(),
-                passed: upload_ok && download_ok,
-                detail: None,
+                passed: served.is_ok(),
+                detail: served.err().map(|e| format!("{e:#}")),
             },
         );
 

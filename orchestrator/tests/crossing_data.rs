@@ -6,9 +6,12 @@
 //! accepted share, a pending one (whose file name is sealed too), a
 //! shared photo library with members, a pending library invite, a photo of a
 //! user's own, and a paired device. On this build it then changes a passphrase
-//! and removes a library member, and the next crossing carries the result.
+//! and removes a library member. Then everyone else changes theirs too, which
+//! moves the mesh and all of its data to post-quantum keys (RFC-028 Phase 4),
+//! and the next crossing carries the result.
 
 use anyhow::{Context, Result};
+use bollard::Docker;
 use reqwest::Client;
 use std::time::Duration;
 
@@ -37,14 +40,16 @@ const EDITED_BYTES: &[u8] = b"edited on this build";
 const LIBRARY: &str = "Library before upgrade";
 const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
+/// Workers look for grants to move every 30 s, and pause between batches.
+const MIGRATES_WITHIN: Duration = Duration::from_secs(300);
 
 /// How far the seeded data has come when it is read back.
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
     /// As the previous release left it.
     Seeded,
-    /// After `check_continues`: file edited, share and invite accepted, bob's
-    /// passphrase changed, dave removed from the library.
+    /// After `check_continues` and `check_migrates`: file edited, share and
+    /// invite accepted, every passphrase changed, dave removed from the library.
     Continued,
 }
 
@@ -145,6 +150,8 @@ pub(crate) async fn seed(nodes: &[NodeInfo]) -> Result<SeededData> {
     let dave_passphrase = create_user(owner, "dave").await?;
     let bob = login_with_retry(&nodes[1], "bob", &bob_passphrase).await?;
     let carol = login_with_retry(&nodes[1], "carol", &carol_passphrase).await?;
+    // A generation this release made is classical too, and has to stay readable.
+    let (carol_passphrase, carol) = change_passphrase(&client, &carol, &carol_passphrase).await?;
     let dave = login_with_retry(&nodes[1], "dave", &dave_passphrase).await?;
     let bob_id = get_user_id(&client, &bob).await?;
     let carol_id = get_user_id(&client, &carol).await?;
@@ -431,4 +438,128 @@ impl SeededData {
             self.bob_passphrase = passphrase;
         }
     }
+
+    /// Everyone still on the previous release's keys changes their passphrase,
+    /// and with the last of them the library and the mesh key follow. Runs
+    /// once, after `check_continues`. `nodes` carry the owner's session, and
+    /// get the one that replaces it.
+    pub(crate) async fn check_migrates(
+        &mut self,
+        result: &mut TestResult,
+        docker: &Docker,
+        mesh_id: u32,
+        nodes: &mut [NodeInfo],
+    ) {
+        let client = crate::insecure_client();
+
+        let mixed = async {
+            let suites = suites(&client, &nodes[0]).await?;
+            let classical = suites["classical_users"].as_array().map_or(0, Vec::len);
+            anyhow::ensure!(
+                classical == 3 && suites["classical_groups"] == 2,
+                "owner, carol and dave, the library and the mesh should be classical: {suites}"
+            );
+            // Their own key is post-quantum from the start; the library's not yet.
+            let passphrase = create_user(&nodes[0], "erin").await?;
+            let erin = login_with_retry(&nodes[1], "erin", &passphrase).await?;
+            dev_seed::enable_sidecar(&client, &base_url(&erin), &erin.jwt_token).await?;
+            let erin_id = get_user_id(&client, &erin).await?;
+            post_member_action(
+                &client,
+                &nodes[0],
+                &self.library_id,
+                "invite",
+                Some(erin_id),
+            )
+            .await?;
+            wait_for_library_entry(&client, &erin, &self.library_id, WAIT).await?;
+            post_member_action(&client, &erin, &self.library_id, "accept", None).await?;
+            expect_photo(&client, &erin, &self.library_photo_id, &self.library_photo).await?;
+            Ok(erin)
+        }
+        .await;
+        let Some(erin) = record(
+            result,
+            "A new user joins the library while some members are still classical",
+            mixed,
+            |_| None,
+        ) else {
+            return;
+        };
+
+        let changed = async {
+            for (name, passphrase) in [
+                ("carol", &mut self.carol_passphrase),
+                ("dave", &mut self.dave_passphrase),
+            ] {
+                let user = login_with_retry(&nodes[1], name, passphrase).await?;
+                *passphrase = change_passphrase(&client, &user, passphrase).await?.0;
+            }
+            let old = crate::load_mesh_passphrase(docker, mesh_id).await?;
+            let (new, _) = change_passphrase(&client, &nodes[0], &old).await?;
+            crate::store_mesh_passphrase(docker, mesh_id, &new).await?;
+            for node in nodes.iter_mut() {
+                *node = crate::tests::regenesis::reauth_node(docker, mesh_id, node).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if record(
+            result,
+            "Everyone else from the previous release changes their passphrase",
+            changed,
+            |_| None,
+        )
+        .is_none()
+        {
+            return;
+        }
+
+        let started = std::time::Instant::now();
+        let moved = async {
+            for node in nodes.iter() {
+                loop {
+                    let suites = suites(&client, node).await?;
+                    if is_post_quantum(&suites) {
+                        break;
+                    }
+                    anyhow::ensure!(
+                        started.elapsed() < MIGRATES_WITHIN,
+                        "node {} still has {suites}",
+                        node.node_id
+                    );
+                    tokio::time::sleep(POLL).await;
+                }
+            }
+            // A session from before the library's key was replaced goes on.
+            expect_photo(&client, &erin, &self.library_photo_id, &self.library_photo).await
+        }
+        .await;
+        record(
+            result,
+            "Every grant, the library and the mesh key move to post-quantum keys on every node",
+            moved,
+            |_| Some(format!("{:.0?}", started.elapsed())),
+        );
+    }
+}
+
+/// What is still sealed classically, as the owner is told.
+async fn suites(client: &Client, owner: &NodeInfo) -> Result<serde_json::Value> {
+    let response = client
+        .get(crate::node_url(owner, "/api/debug/suites"))
+        .bearer_auth(&owner.jwt_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(response.json().await?)
+}
+
+fn is_post_quantum(suites: &serde_json::Value) -> bool {
+    let grants_moved = suites["grants"].as_object().is_some_and(|holders| {
+        !holders.is_empty() && holders.values().all(|held| held["classical"] == 0)
+    });
+    grants_moved
+        && suites["classical_users"] == serde_json::json!([])
+        && suites["classical_groups"] == 0
 }

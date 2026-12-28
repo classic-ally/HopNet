@@ -183,9 +183,10 @@ leans on.
 - **I8: A suite stops being written before it stops being read**
   - at least one release separates the two (§Suite Floor)
 - **I9: A key is never granted under a weaker suite than it protects**
-  - a group key (mesh, library) of a hybrid generation is never wrapped
-    to a classical-only recipient; access waits for the recipient to
-    migrate
+  - a group key (mesh, library) is minted under the weakest suite among
+    those it is granted to; it turns hybrid with the last of them
+  - a hybrid one is never granted to a classical-only recipient: a library
+    that has gone hybrid invites them only once they have migrated
 
 ## The hopnet-crypto Crate
 
@@ -204,7 +205,7 @@ Leans on I1, I2, I3, I4.
     `XWing768V1` (X25519 + ML-KEM-768)
   - `SigSuite`: `Ed25519V1`; `Ed25519MlDsa65V1` reserved, not activated
   - registered but unsupported codes decode to `UnsupportedSuite`, unknown
-    ones to `UnknownSuite`; `XWing768V1` becomes supported in Phase 4
+    ones to `UnknownSuite`; `XWing768V1` is supported since Phase 4
   - encoded as a `u16` on every persisted or sent value (I2)
 - **Canonical encodings** (golden-tested from Phase 1a, persisted from
   Phase 2)
@@ -250,13 +251,14 @@ Leans on I1, I2, I3, I4.
   - adopting the crate changes no byte on disk or on the wire
 - **Backends**
   - suite 0 needs only `x25519-dalek`, `ed25519-dalek`,
-    `chacha20poly1305`, `aes-siv`, `blake3` and `argon2`; libcrux joins
-    the crate with `XWing768V1` in Phase 4, not before
+    `chacha20poly1305`, `aes-siv`, `blake3` and `argon2`; libcrux joined
+    the crate with `XWing768V1` in Phase 4
   - ML-KEM and ML-DSA: libcrux (formally verified, minimal dependencies)
-  - X-Wing: libcrux's if exposed, otherwise composed from libcrux
-    ML-KEM-768 and x25519-dalek per the CFRG draft (SHA3-256 combiner)
+  - X-Wing: composed from libcrux ML-KEM-768 and x25519-dalek per the CFRG
+    draft (SHA3-256 combiner). `libcrux-kem`'s own is labelled draft 06 and
+    brings P-256 along
   - RustCrypto `ml-kem` is already in the tree through iroh's default
-    features (TLS key exchange); `hopnet-crypto` uses it, and `ml-dsa`, for
+    features (TLS key exchange); `hopnet-crypto` uses its `x-wing` for
     differential tests only
   - libcrux stays the backend for wraps: they protect long-lived data at
     rest, where formal verification matters most
@@ -294,9 +296,9 @@ Leans on I3, I5, I6, I7.
   - its keys keep today's derivations and contexts
 - **Generation N ≥ 1**
   - root: 32 random bytes
-  - derived, under `hopnet-crypto` contexts: an X25519 and an Ed25519
-    keypair; from Phase 4 an X-Wing keypair, and an ML-DSA-65 keypair (for
-    the commitment only)
+  - derived, under `hopnet-crypto` contexts: an Ed25519 keypair and an X-Wing
+    one. Generations made before Phase 4 have an X25519 one instead;
+    `user_keys` says which
   - carried forward, not derived: the path key and the fingerprint keys,
     wrapped under the root (I5)
     - generation 1 carries generation 0's derived values
@@ -325,6 +327,11 @@ Leans on I3, I5, I6, I7.
     handed the new root
   - device-only users do not migrate until they give their passphrase; until
     then they count as classical (§Suite Floor)
+- **New users start hybrid**
+  - generations 0 and 1 are created together, from one passphrase; nothing
+    was ever sealed to generation 0, so its keys end in the same
+    transaction. The same for the founder, at genesis
+  - the passphrase is handed out over a hybrid or loopback connection only
 - **After creation**
   - senders seal to the highest generation's `kem` key with a writable suite
   - the wrap lane re-wraps the user's existing grants to the new `KeyId`
@@ -342,13 +349,13 @@ Leans on I3, I5, I6, I7.
   - the fingerprint keys are carried even here: a photo's cloud id is not
     stored on the mesh, so nothing could be re-hashed. What they reveal is
     whether a known cloud id is in the library
-- **Commitments**
+- **Commitments** (Phase 4b)
   - `commit_pq_keys { subject, generation, commitment }`, signed with the
     subject's current Ed25519 key
   - `commitment`: BLAKE3 over the subject's ML-DSA-65 and X-Wing public keys
-  - nodes: committed in Phase 4, with the suite it commits to, from the node
+  - nodes: with the suite it commits to, from the node
     key, which never leaves its machine
-  - users: committed in `create_root_generation`, from generation 1 on;
+  - users: from generation 1 on, derived from its root, so no new passphrase;
     a generation 0 commitment would be reachable through a harvested
     passphrase
 
@@ -374,7 +381,7 @@ Leans on I7. Defends against adversary A on every link.
   - 0.98 and 1.7 interoperate, measured both directions, direct and
     through a 0.98 or a 1.7 relay; a 0.98 peer negotiates a classical
     group (secp384r1)
-- **Node to node: required one release after the bump** (Phase 0b)
+- **Node to node: required one release after the bump** (Phase 0b, done)
   - a straggler on the previous build dials in on the compat ALPN family
     (RFC-025) across the crossing, and the previous build has no hybrid
     group: a hybrid-only provider in the release that introduces hybrid
@@ -383,9 +390,13 @@ Leans on I7. Defends against adversary A on every link.
     a build with hybrid; the iroh provider's key exchange groups then
     contain only X25519MLKEM768, a configuration iroh documents on
     `Builder::crypto_provider`, and a classical handshake cannot complete
+    (`hopnet_comms::kx::node_provider`)
+  - a node from before the bump, 2026.12.2 or older, therefore looks
+    unreachable, instead of being reported as out of date
   - that provider binds every TLS connection of the endpoint: relays and
     pkarr DNS-over-HTTPS too; self-hosted relays must run iroh 1.7 or
-    later by then
+    later. iroh's public relays and `dns.iroh.link` accept hybrid-only
+    handshakes (checked 2026-12-28)
 - **Clients: preferred during the bridge, required at the cut**
   - release N serves classical client connections, and refuses the
     sensitive operations on them (§Root Generations)
@@ -447,13 +458,14 @@ Leans on I1, I2, I4, I6.
 - **Mesh key generations**
   - the mesh key is a group key like a library's (`group_keys`,
     `group_key_access`, in storage); today's key is its generation 0
-  - activation mints an X-Wing mesh keypair, wraps it to every member
-    with a hybrid `kem` key (I9), and re-wraps mesh grants to it
-    (`GroupCustody`, §Re-Key)
+  - once every user is hybrid, a worker mints an X-Wing mesh keypair granted
+    to all of them (`mesh_rotate_key`, the first one wins), and re-wraps mesh
+    grants to it
 - **Library group recipient** (takes over RFC-027's "Layered keys" follow-up)
-  - each shared library has, per generation, an X-Wing keypair whose
-    private key is granted to each member's `KeyId`, under a suite at
-    least as strong as its own (I9)
+  - each shared library has, per generation, a keypair whose private key is
+    granted to each member's `KeyId`. Its suite is the weakest among theirs
+    (I9), which validators check; a member's worker replaces a classical one
+    once everybody is hybrid
   - photo metadata keys and blob keys are sealed to the library's `KeyId`:
     one grant each, whatever the member count
   - fan-out goes from `M·(P(1+B)+1)` to `P(1+B) + M`
@@ -648,7 +660,7 @@ Status: done [x] (`hopnet-consensus/src/transaction.rs`).
 
 Leans on I1, I2, I6. Builds the seam; activates nothing.
 
-Status: done [x], but for commitments (Phase 4).
+Status: done [x], but for commitments (Phase 4b).
 
 - **Before**
   - one Ed25519 key: iroh endpoint, peer allow-list, transaction signer,
@@ -699,7 +711,7 @@ Status: done [x], but for commitments (Phase 4).
   - over generation 1, a lineage chain with a record that release cannot
     decode is refused with the version to install. A node away for one
     crossing never meets this; one away for two does
-- **Commitments**: nodes commit in Phase 4 (§Root Generations)
+- **Commitments**: Phase 4b (§Root Generations)
 
 ## Re-Key
 
@@ -765,6 +777,13 @@ Leans on I3, I5, I6, I8.
 - **Observability**
   - per lane: grants by suite and generation still to move, blobs
     pending re-key; the floor (§Suite Floor) reads these counts
+  - `GET /api/rekey/status` tells a user whether their newest key is
+    post-quantum, what is left to move, and whom their libraries wait for;
+    `GET /api/debug/suites` tells the owner which users and groups are
+    classical, and how many grants are, by holder
+- **Pace**
+  - after each batch the worker rests twice as long as it took to commit, a
+    minute at most, so that other work and slower nodes keep up
 
 ## Suite Floor
 
@@ -777,7 +796,7 @@ Leans on I7, I8.
 - **Three releases**
   - **Bridge (N)**
     - `XWing768V1` writable and readable; `X25519V1` still writable, for
-      users without a generation 1, never for group keys (I9)
+      users without a hybrid generation, and for group keys they hold (I9)
     - node↔node transport hybrid-only; client transport hybrid-preferred
     - root generations created at passphrase sessions; the lanes migrate
   - **Cut (N+1)**
@@ -818,12 +837,12 @@ How the bridge's mixed state behaves. Leans on I4, I6, I8, I9.
   - during the bridge, a user without a generation 1 is sealed to under
     `X25519V1`; their own data stays as exposed as before, no more
 - **Group keys** (mesh, library)
-  - a group generation's private key is granted only under a suite at
-    least as strong as its own (I9)
-  - a classical-only member receives no grant of a hybrid group
-    generation: they keep opening what was sealed to earlier
-    generations, and see new content once they migrate
-  - membership is unchanged; only key access waits
+  - a library or mesh with a classical-only member stays classical: nobody
+    loses access, nor has to wait for it, and everybody's shared content is
+    as exposed as before until the last member migrates
+  - the profile page names whom a library is waiting for
+  - once hybrid it stays so: a classical-only user is refused as an invitee,
+    with a message saying that they must change their passphrase first
 - **Thin clients**
   - sealing needs the recipients' `PublicKeyBundle`s; a client that
     cannot seal `XWing768V1` is refused sealing operations from the
@@ -852,7 +871,7 @@ three consecutive releases.
     `Signature` (a byte string, not a 64-tuple); transaction signatures
     keep the old encoding through `hopnet_consensus::types::signature_tuple`
     until transaction v2 (Phase 2) tags them (I2)
-  - **0b** [ ]: the next release; node↔node hybrid-only (stragglers from
+  - **0b** [x]: the next release; node↔node hybrid-only (stragglers from
     0a's predecessor are gone); clients stay hybrid-preferred until the
     cut
   - closes adversary A on every link between hybrid-capable peers from
@@ -881,7 +900,7 @@ three consecutive releases.
   - transaction v2, tagged `WireSig`, compat generation 2 [x]
   - `node_keys`, bundles in `seated` and `JoinInfo`,
     `transport_endpoint_id` [x]
-  - node commitments moved to Phase 4
+  - node commitments moved to Phase 4b
 - **Phase 3: rotation, still classical** [~]
   - root generations, the lanes (§Re-Key), the library group recipient
     and its removal rotation, mesh generations
@@ -902,10 +921,19 @@ three consecutive releases.
   - meshes [x]: `key-rotation`, `library-rotation`, and both on a mesh born
     on the previous release (`release-crossing`)
   - compromise rotation: blob lane, path rewrite [ ]
-- **Phase 4: bridge (release N)**
-  - `XWing768V1` writable; generations created at passphrase sessions
-    over hybrid channels; user and node commitments; the mesh lane
-    activates
+- **Phase 4: bridge (release N)** [~]
+  - `XWing768V1` in `hopnet-crypto`, checked against the draft's vectors,
+    Wycheproof's ML-KEM ones and RustCrypto's `x-wing` [x]
+  - new generations hybrid; users and the founder born so; the prompt to
+    change a passphrase after sign-in [x]
+  - group keys follow their members (I9); the mesh key's lane; paced
+    re-wrapping [x]
+  - the client floor for `/api/photos/client`: 20261204 [x]
+  - meshes: a mesh born classical migrates after its crossing
+    (`release-crossing`) [ ]; migration at the size of a real library [ ]
+- **Phase 4b: commitments** [ ]
+  - user and node commitments to ML-DSA-65 and X-Wing keys; independent of
+    phases 5 and 6
 - **Phase 5: cut (release N+1)**
 - **Phase 6: removal (release N+2)**
 - **Phase 7: legacy removal**
@@ -918,8 +946,6 @@ three consecutive releases.
 
 ## Open Questions
 
-- **X-Wing source**: libcrux's own, or composed from its ML-KEM-768 and
-  x25519-dalek
 - **Android hybrid support by OS version**: decides how many devices the
   cut refuses; Phase 0's observability measures it before anyone has to
   guess

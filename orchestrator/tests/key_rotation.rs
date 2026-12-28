@@ -455,7 +455,7 @@ impl TestScenario for KeyRotation {
             "The old generation empties and retires",
             async {
                 for session in &sessions {
-                    wait_retired(&client, session, 1).await?;
+                    wait_retired(&client, session, 2).await?;
                 }
                 Ok(())
             }

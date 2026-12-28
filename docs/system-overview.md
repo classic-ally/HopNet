@@ -922,7 +922,7 @@ client E2E as built: the node serving a session holds the user's key
 specified in [RFC-027](specs/untrusted-sessions.md).
 
 - [x] Ed25519 cryptographic identity for nodes and users
-- [x] X25519 key derivation for file access control
+- [x] X25519 key derivation for file access control (X-Wing for keys made since 2026.12.4)
 - [x] AES-SIV encrypted file paths and metadata
 - [x] JWT-based user session management
 - [x] Per-file encryption keys with user access control
@@ -947,7 +947,7 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       RFC-027 Phase 0's signed nonces (transaction v2). Phase 0a
       transport (iroh 1.7, ring + ML-KEM preferred everywhere,
       `/api/debug/tls`, `X-Node-Signature` retired) [x]; Phase 0b
-      node↔node hybrid-only, next release [ ]; Phase 1a `hopnet-crypto`
+      node↔node hybrid-only [x]; Phase 1a `hopnet-crypto`
       on suite 0 (in memory only, cross-tested against the old code; the
       `crates/` workspace rejoined the root) [x]; Phase 1b call sites move
       onto it (sessions hold a `UserCustody`, projections get
@@ -959,7 +959,11 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       client floor raised to it [x]; Phase 3 classical rotation [~]:
       passphrase change with background re-wrapping, group keys for shared
       libraries replaced on removal [x], compromise rotation [ ];
-      Phases 4–6 bridge, cut, removal [ ]; Phase 7 legacy removal,
+      Phase 4 bridge [~]: X-Wing wraps, users born with them, a prompt to
+      change the passphrase for the others, libraries and the mesh key
+      following once everybody has (`/api/debug/suites` counts what is
+      left) [x], migration of a large mesh measured [ ]; Phase 4b key
+      commitments [ ]; Phases 5–6 cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)
 - [ ] Key rotation and recovery mechanisms (rotation: [RFC-028](specs/crypto-agility.md))
@@ -1115,7 +1119,7 @@ PhotoKit→HopNet on-ramp daemon (personal + iCloud Shared Photo Library). Bytes
 - **Language**: Rust (performance, safety, concurrency)
 - **Database**: DuckDB (embedded analytics, complex queries)
 - **Consensus**: Malachite (Quint-verified Tendermint), tier-1 effect API, sans-io host
-- **Cryptography**: Ed25519, X25519, ChaCha20-Poly1305, Blake3
+- **Cryptography**: Ed25519, X25519, X-Wing (X25519 + ML-KEM-768), ChaCha20-Poly1305, Blake3
 - **Networking**: HTTP with custom authentication
 
 ### Frontend

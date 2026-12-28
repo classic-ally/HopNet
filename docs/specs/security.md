@@ -106,7 +106,7 @@ HTTP:
   Ed25519 key; the `before_registration` hook rejects any key not in the
   node registry before path registration (no address exchange with
   strangers)
-- **Key exchange**: hybrid X25519MLKEM768 preferred
+- **Key exchange**: hybrid X25519MLKEM768 only
   ([RFC-028](crypto-agility.md) §Transport)
 - **User authority**: rides in signed transactions, verified by consensus,
   not in request headers
@@ -126,6 +126,7 @@ retired (RFC-028 Phase 0): a node key authorises no HTTP request.
 
 #### Layer 2: Access Control Key Wrapping
 - **ECDH Key Agreement**: Ephemeral X25519 keypair generated per user access grant
+- **Post-quantum**: users created since 2026.12.4, or who changed their passphrase since, are sealed to with X-Wing (X25519 + ML-KEM-768) instead ([RFC-028](crypto-agility.md))
 - **Key Wrapping**: Per-file key encrypted using ECDH-derived wrapping key
 - **Individual Access**: Each authorized user receives separately wrapped file key
 - **Access Revocation**: Remove FileAccess entry to revoke user access
@@ -311,6 +312,13 @@ Superseded by [RFC-028: Crypto Agility](crypto-agility.md): suites and
 key ids, root generations, hybrid X25519MLKEM768 transport, hybrid
 X-Wing key wraps, re-key lanes, and a three-release suite floor.
 Post-quantum signatures are designed there but not activated.
+
+Between nodes, only hybrid key exchange is accepted. Stored keys become
+post-quantum when a user changes their passphrase: from then on everything
+new is sealed to an X-Wing key, and what is stored is re-wrapped in the
+background. A shared library, and the mesh key, follow once all of their
+members have. A copy of the database or of the traffic made before stays
+exposed to a future quantum computer.
 
 ### Advanced Enterprise Features
 
