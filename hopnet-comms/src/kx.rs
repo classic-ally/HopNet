@@ -1,12 +1,12 @@
-//! TLS key exchange: the one crypto provider every HopNet TLS endpoint uses,
+//! TLS key exchange: the crypto providers HopNet's TLS endpoints use,
 //! and a tally of the groups connections actually negotiate (RFC-028
 //! §Transport).
 //!
 //! The provider is iroh's: ring, with the post-quantum hybrid
 //! X25519MLKEM768 offered and preferred first (ML-KEM-768 from RustCrypto,
-//! no C toolchain beyond ring's), the classical groups after it. Classical
-//! stays accepted until the cut: a straggler on the previous build and a
-//! client without hybrid support must still connect.
+//! no C toolchain beyond ring's), the classical groups after it. Between nodes
+//! the hybrid is the only group. Everywhere else classical stays accepted
+//! until the cut: a client without hybrid support must still connect.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,12 +14,27 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub use rustls::crypto::CryptoProvider;
 pub use rustls::NamedGroup;
 
-/// The provider for every TLS endpoint we build: the iroh endpoint, the
+/// The provider for the TLS endpoints clients and other services meet: the
 /// pinned-HTTPS server, and our own TLS clients. Built once; callers pass it
 /// explicitly, nothing relies on a process-default provider.
 pub fn tls_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER.get_or_init(iroh::tls::default_provider).clone()
+}
+
+/// The provider for the iroh endpoint: [`tls_provider`] with the hybrid group
+/// alone. Every node, relay and discovery server we talk to supports it, so a
+/// classical handshake could only be an attacker's downgrade, or a build from
+/// before 2026.12.3.
+pub fn node_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let mut provider = Arc::unwrap_or_clone(tls_provider());
+            provider.kx_groups.retain(|g| is_hybrid(g.name()));
+            Arc::new(provider)
+        })
+        .clone()
 }
 
 /// Whether a negotiated group is a post-quantum hybrid.
@@ -103,14 +118,24 @@ mod tests {
     // Impact: the hybrid group must lead the list, or a client offering
     // both negotiates classical and harvested traffic stays decryptable.
     // Should: offer X25519MLKEM768 first.
-    // Should: still offer classical X25519 for clients and stragglers
-    // without hybrid support.
+    // Should: still offer classical X25519 for clients without hybrid
+    // support.
     #[test]
     fn provider_prefers_hybrid_and_keeps_classical() {
         let provider = tls_provider();
         let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
         assert!(groups.contains(&NamedGroup::X25519));
+    }
+
+    // Impact: a fallback between nodes is a downgrade an attacker on the path
+    // could force.
+    // Should: offer nothing but the hybrid group between nodes.
+    #[test]
+    fn nodes_offer_only_the_hybrid_group() {
+        let provider = node_provider();
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [NamedGroup::X25519MLKEM768]);
     }
 
     // Should: count handshakes per direction and group, flagging the

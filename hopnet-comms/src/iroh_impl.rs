@@ -707,7 +707,7 @@ impl IrohComms {
                     None => Endpoint::builder(iroh::endpoint::presets::N0),
                 };
                 builder
-                    .crypto_provider(crate::kx::tls_provider())
+                    .crypto_provider(crate::kx::node_provider())
                     .secret_key(SecretKey::from_bytes(&secret))
                     // Accept-list order IS TLS negotiation preference.
                     .alpns(serve_list)
@@ -1755,6 +1755,51 @@ mod tests {
             })
             .await
         );
+    }
+
+    // Impact: an attacker who can force a classical handshake can record it
+    // for a future quantum computer (RFC-028 §Transport).
+    // Should not: accept an endpoint that offers classical groups only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn classical_only_endpoint_is_refused() {
+        let node = bind_for_test(Some(MAGIC), CODE, alpn::COMPAT_HEAD).await;
+        node.start(ScopeRegistry::new());
+
+        let mut provider = Arc::unwrap_or_clone(crate::kx::tls_provider());
+        provider
+            .kx_groups
+            .retain(|g| !crate::kx::is_hybrid(g.name()));
+        // The legacy ALPN completes TLS for any hybrid endpoint
+        // (`raw_legacy_dialer_is_retired_with_the_floor`), so only the group
+        // can fail this one.
+        let classical = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(Arc::new(provider))
+            .bind()
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            classical.connect(loopback_addr(&node), alpn::LEGACY_ALPN),
+        )
+        .await
+        .expect("refused at once, not left hanging");
+        let error = format!("{:?}", refused.expect_err("no classical handshake"));
+        assert!(
+            error.contains("HandshakeFailure") || error.contains("handshake"),
+            "{error}"
+        );
+    }
+
+    // Impact: relays and address lookup share the endpoint's provider, so one
+    // of them without hybrid support would cut every node behind a NAT off.
+    // Should: come online over iroh's public relays.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the internet"]
+    async fn hybrid_only_node_comes_online_over_public_relays() {
+        let node = bind_for_test(Some(MAGIC), CODE, alpn::COMPAT_HEAD).await;
+        tokio::time::timeout(Duration::from_secs(30), node.endpoint().online())
+            .await
+            .expect("no public relay reached");
     }
 
     /// Poll `cond` for up to five seconds.
