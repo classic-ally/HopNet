@@ -2,4 +2,5 @@
 
 pub mod heap;
 pub mod ingest;
+pub mod suites;
 pub mod tls;

@@ -28,7 +28,7 @@
         } else if (result.status === TRANSPORT_FAILURE) {
             errorMessage = result.detail ?? 'Setup failed. Please try again.';
         } else {
-            errorMessage = `Setup failed with status: ${result.status}`;
+            errorMessage = result.detail || `Setup failed with status: ${result.status}`;
         }
 
         isLoading = false;

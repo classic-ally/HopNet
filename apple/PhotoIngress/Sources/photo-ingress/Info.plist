@@ -16,7 +16,7 @@
     <key>CFBundleShortVersionString</key>
     <string>2026.12.4</string>
     <key>CFBundleVersion</key>
-    <string>20261203</string>
+    <string>20261204</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>HopNet photo ingress: archives your Photos library to storage you control.</string>
 </dict>

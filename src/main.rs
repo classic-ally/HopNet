@@ -1046,6 +1046,8 @@ async fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 // Owner-only (checked in the handler).
                 .route("/debug/tls", get(debug::tls::get_tls_kx))
+                // Owner-only (checked in the handler).
+                .route("/debug/suites", get(debug::suites::get_suites))
                 .route("/storage/view", get(storage_host::routes::get_storage_view))
                 .route("/validators", get(consensus::routes::get_validators))
                 .route("/metrics", get(metrics::routes::get_metrics))

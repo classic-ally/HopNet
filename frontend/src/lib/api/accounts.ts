@@ -1,3 +1,4 @@
+import { writable } from 'svelte/store';
 import { API_BASE_URL, authenticatedFetch, replaceSession } from '../stores';
 import type { UserInfo } from './shares';
 import type { SelfUserInfo, OnboardingFlag } from '../types';
@@ -87,13 +88,23 @@ export async function confirmPassphraseChange(passphrase: string): Promise<void>
 
 export interface RekeyStatus {
     generation: number;
+    /// Whether new data is sealed post-quantum. If not, this user has to change
+    /// their passphrase.
+    post_quantum: boolean;
     older: { generation: number; remaining: Record<string, number> }[];
+    /// Shared photo libraries that stay classical because of someone else.
+    waiting_libraries: { library_id: string; waiting_for: string[] }[];
 }
+
+/// The latest answer, shared by everything that shows it.
+export const rekeyStatusStore = writable<RekeyStatus | null>(null);
 
 export async function fetchRekeyStatus(): Promise<RekeyStatus> {
     const response = await authenticatedFetch(`${API_BASE_URL}/rekey/status`);
     if (!response.ok) throw new Error(`Failed to fetch re-key status: ${response.status}`);
-    return response.json();
+    const status: RekeyStatus = await response.json();
+    rekeyStatusStore.set(status);
+    return status;
 }
 
 /// How many keys are still waiting to move to the newest passphrase. Names of
@@ -104,4 +115,10 @@ export function rekeyRemaining(status: RekeyStatus): number {
         .flatMap((older) => Object.entries(older.remaining))
         .filter(([holder]) => holder !== 'drive_share_name')
         .reduce((sum, [, count]) => sum + count, 0);
+}
+
+/// Who has to change their passphrase before all of this user's shared photo
+/// libraries can be protected, each named once.
+export function waitingFor(status: RekeyStatus): string[] {
+    return [...new Set(status.waiting_libraries.flatMap((library) => library.waiting_for))].sort();
 }

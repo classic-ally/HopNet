@@ -15,6 +15,9 @@
     import MaintenancePane from "../panes/maintenance/MaintenancePane.svelte";
     import IncomingSharesPane from "../panes/shares/IncomingSharesPane.svelte";
     import PhotosPane from "../panes/photos/PhotosPane.svelte";
+    import PostQuantumPrompt from "../panes/accounts/PostQuantumPrompt.svelte";
+    import ChangePassphraseModal from "../panes/accounts/ChangePassphraseModal.svelte";
+    import { fetchRekeyStatus, rekeyStatusStore } from "../api/accounts";
     import { incomingShareCountStore, importStatusStore, currentUserStore } from "../stores";
     import { router, paneForPath, ACCOUNT_PATH_PREFIX } from "../router.svelte";
 
@@ -42,7 +45,20 @@
         }
     });
 
+    // Until a user changes their passphrase, their data stays sealed to a key
+    // a quantum computer could break. Asked once per visit.
+    let quantumPromptDismissed = $state(false);
+    let isPassphraseModalOpen = $state(false);
+    let showQuantumPrompt = $derived(
+        !quantumPromptDismissed && $rekeyStatusStore?.post_quantum === false);
+
+    function refreshRekeyStatus() {
+        fetchRekeyStatus().catch(() => { /* no prompt without an answer */ });
+    }
+
     onMount(() => {
+        rekeyStatusStore.set(null); // may be another user's
+        refreshRekeyStatus();
         return () => { unsubUser(); };
     });
 
@@ -219,6 +235,14 @@
      Narrow (sidebar collapses below md): full-width across the bottom with
      the same 1.25rem inset as the main content's p-5. -->
 <div class="fixed z-30 flex flex-col gap-2 bottom-5 left-5 right-5 md:left-auto md:max-w-sm pointer-events-none">
+    {#if showQuantumPrompt}
+        <div class="pointer-events-auto">
+            <PostQuantumPrompt
+                onChange={() => isPassphraseModalOpen = true}
+                onDismiss={() => quantumPromptDismissed = true}
+            />
+        </div>
+    {/if}
     {#if importActive}
         <div class="pointer-events-auto">
             <Banner
@@ -241,6 +265,12 @@
         </div>
     {/if}
 </div>
+
+<ChangePassphraseModal
+    isOpen={isPassphraseModalOpen}
+    onClose={() => isPassphraseModalOpen = false}
+    onChanged={refreshRekeyStatus}
+/>
 
 {#if showWelcomeModal && $currentUserStore}
     <WelcomeModal

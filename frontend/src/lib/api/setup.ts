@@ -96,7 +96,13 @@ export const liveSetupApi: SetupApi = {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username, node_name: nodeName }),
             });
-            if (!response.ok) return { ok: false, status: response.status };
+            if (!response.ok) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    detail: await response.text().catch(() => undefined),
+                };
+            }
             const data = await response.json();
             return { ok: true, passphrase: data.passphrase };
         } catch (error) {

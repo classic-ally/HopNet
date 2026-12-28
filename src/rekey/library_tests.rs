@@ -497,6 +497,19 @@ impl Library {
         key.unwrap().public_key.suite().kem().unwrap()
     }
 
+    /// The libraries `member` is told are waiting for someone.
+    fn waiting(&self, member: &Member) -> serde_json::Value {
+        let conn = self.pool.get().unwrap();
+        let status = routes::status(&conn, member.id).unwrap();
+        serde_json::to_value(status).unwrap()["waiting_libraries"].take()
+    }
+
+    /// What `GET /debug/suites` says.
+    fn report(&self) -> serde_json::Value {
+        let conn = self.pool.get().unwrap();
+        serde_json::to_value(crate::debug::suites::report(&conn).unwrap()).unwrap()
+    }
+
     /// How many of the photos' grants are still X25519.
     fn classical_grants(&self) -> usize {
         let conn = self.pool.get().unwrap();
@@ -512,6 +525,7 @@ impl Library {
     }
 }
 
+// Should: tell the member who has changed theirs whom the library waits for.
 // Impact: this is how every shared library becomes post-quantum: one member
 // at a time, with nobody shut out in between and nothing left behind.
 // Should: stay classical and readable while one member is, and then move its
@@ -534,6 +548,16 @@ fn a_library_goes_hybrid_with_its_last_member() {
     library.work(ann);
     library.work(ben);
     assert_eq!(library.suite(), KemSuite::X25519V1);
+    assert_eq!(
+        library.waiting(ann),
+        serde_json::json!([{"library_id": library.id, "waiting_for": ["user2"]}])
+    );
+    assert_eq!(library.waiting(ben), serde_json::json!([]));
+    assert_eq!(
+        library.report()["classical_users"],
+        serde_json::json!(["user2"])
+    );
+    assert_eq!(library.report()["classical_groups"], 1);
     for member in [&*ann, &*ben] {
         assert_eq!(library.readable(member), [true; 2]);
         assert_eq!(library.next(member), None);
@@ -563,6 +587,14 @@ fn a_library_goes_hybrid_with_its_last_member() {
     library.publish(ann);
     assert_eq!(library.suite(), KemSuite::XWing768V1);
     assert_eq!(library.classical_grants(), 0);
+    assert_eq!(library.waiting(ann), serde_json::json!([]));
+    let report = library.report();
+    assert_eq!(report["classical_users"], serde_json::json!([]));
+    assert_eq!(report["classical_groups"], 0);
+    for holder in ["photo_metadata", "blob", "photo_library"] {
+        assert_eq!(report["grants"][holder]["classical"], 0, "{holder}");
+        assert_ne!(report["grants"][holder]["hybrid"], 0, "{holder}");
+    }
     for member in [&*ann, &*ben] {
         assert_eq!(library.readable(member), [true; 3]);
         assert!(library.opens_library_key(member));

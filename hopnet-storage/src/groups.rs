@@ -128,6 +128,13 @@ pub fn newest_key(conn: &Connection, group: &GroupRef) -> Result<Option<GroupKey
     .map_err(db_err("newest group key"))
 }
 
+/// Every key of every group, retired ones too.
+pub fn keys(conn: &Connection) -> Result<Vec<GroupKey>, StorageError> {
+    conn.prepare_cached(&format!("SELECT {COLUMNS} FROM group_keys"))
+        .and_then(|mut stmt| stmt.query_map([], group_key_row)?.collect())
+        .map_err(db_err("list group keys"))
+}
+
 /// The group key `id` names.
 pub fn key(conn: &Connection, id: &KeyId) -> Result<Option<GroupKey>, StorageError> {
     conn.prepare_cached(&format!(

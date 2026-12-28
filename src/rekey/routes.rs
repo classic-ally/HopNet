@@ -8,6 +8,9 @@ use axum::{
     Extension, Json, Router,
     routing::{get, post},
 };
+use hopnet_common::CustomUUID;
+use hopnet_crypto::{KemSuite, PublicKeyBundle};
+use hopnet_photos::db::libraries;
 use hopnet_projection::{rekey, user_keys};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -27,8 +30,13 @@ pub fn router() -> Router<AppState> {
 pub struct RekeyStatus {
     /// The generation everything is moving to.
     generation: u32,
+    /// Whether new data is sealed to it post-quantum. If not, the user has to
+    /// change their passphrase.
+    post_quantum: bool,
     /// The older ones not yet retired, newest first.
     older: Vec<OlderGeneration>,
+    /// The user's libraries that stay classical because of someone else.
+    waiting_libraries: Vec<WaitingLibrary>,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -36,6 +44,47 @@ pub struct OlderGeneration {
     generation: u32,
     /// Grants left, by the holder they are in; empty ones left out.
     remaining: BTreeMap<&'static str, u64>,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct WaitingLibrary {
+    library_id: CustomUUID,
+    /// Members and invitees who have yet to change their passphrase.
+    waiting_for: Vec<String>,
+}
+
+fn is_classical(key: &PublicKeyBundle) -> bool {
+    key.suite().kem() < Some(KemSuite::XWing768V1)
+}
+
+fn waiting_libraries(
+    conn: &Connection,
+    user_id: i32,
+) -> Result<Vec<WaitingLibrary>, DatabaseError> {
+    let mut waiting = Vec::new();
+    for library_id in libraries::libraries_for_member(conn, user_id)? {
+        let waiting_for = libraries::assertion_targets(conn, &library_id)?
+            .into_iter()
+            .filter(|(target, key)| *target != user_id && is_classical(key))
+            .map(|(target, _)| username(conn, target))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !waiting_for.is_empty() {
+            waiting.push(WaitingLibrary {
+                library_id,
+                waiting_for,
+            });
+        }
+    }
+    Ok(waiting)
+}
+
+fn username(conn: &Connection, user_id: i32) -> Result<String, DatabaseError> {
+    conn.query_row(
+        "SELECT username FROM users WHERE user_id = ?1",
+        [user_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
 }
 
 pub fn status(conn: &Connection, user_id: i32) -> Result<RekeyStatus, DatabaseError> {
@@ -58,7 +107,9 @@ pub fn status(conn: &Connection, user_id: i32) -> Result<RekeyStatus, DatabaseEr
     }
     Ok(RekeyStatus {
         generation: newest.generation,
+        post_quantum: !is_classical(&newest.public_key),
         older,
+        waiting_libraries: waiting_libraries(conn, user_id)?,
     })
 }
 

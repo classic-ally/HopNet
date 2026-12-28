@@ -1,7 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { currentUserStore, refreshCurrentUser } from '../../stores';
-    import { updateProfile, fetchRekeyStatus, rekeyRemaining } from '../../api/accounts';
+    import { updateProfile, fetchRekeyStatus, rekeyRemaining, rekeyStatusStore, waitingFor } from '../../api/accounts';
     import Button from '../../Button.svelte';
     import Card from '../../primitives/Card.svelte';
     import TextInput from '../../primitives/TextInput.svelte';
@@ -27,7 +27,8 @@
     let isAvatarModalOpen = $state(false);
     let isPassphraseModalOpen = $state(false);
     /// Keys not yet moved to the newest passphrase; 0 most of the time.
-    let remaining = $state(0);
+    const remaining = $derived($rekeyStatusStore ? rekeyRemaining($rekeyStatusStore) : 0);
+    const waiting = $derived($rekeyStatusStore ? waitingFor($rekeyStatusStore) : []);
 
     // Sync form fields to current user when the store updates (login,
     // refresh after save, cross-device flag flip).
@@ -45,7 +46,7 @@
     async function pollRekey() {
         clearTimeout(pollTimer);
         try {
-            remaining = rekeyRemaining(await fetchRekeyStatus());
+            await fetchRekeyStatus();
         } catch (_) { /* signed out, or no node: nothing to show */ }
         if (mounted && remaining > 0) pollTimer = setTimeout(pollRekey, REKEY_POLL_MS);
     }
@@ -167,6 +168,11 @@
             {#if remaining > 0}
                 <p class="text-xs text-muted" role="status">
                     Moving your files to the new passphrase: {remaining.toLocaleString()} left. Everything stays usable meanwhile.
+                </p>
+            {/if}
+            {#if waiting.length > 0}
+                <p class="text-xs text-muted" role="status">
+                    Shared photo libraries are waiting for {waiting.join(', ')} to change their passphrase before they are protected from quantum computers.
                 </p>
             {/if}
         </div>

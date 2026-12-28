@@ -121,8 +121,8 @@ pub(crate) fn require_private(group: Option<Extension<NegotiatedGroup>>) -> Resu
         {
             Err(Refusal(
                 StatusCode::UPGRADE_REQUIRED,
-                "This connection has no post-quantum protection. Use an up-to-date browser, \
-                 or change your passphrase on the node itself.",
+                "This connection has no post-quantum protection, and a passphrase would cross it. \
+                 Use an up-to-date browser, or do this on the node itself.",
             ))
         }
         _ => Ok(()),

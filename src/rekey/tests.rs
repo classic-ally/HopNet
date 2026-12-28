@@ -208,7 +208,7 @@ fn everything_moves_to_the_newest_key() {
     let left = serde_json::to_value(&before).unwrap();
     assert_eq!(
         left,
-        serde_json::json!({"generation": 1, "older": [{"generation": 0, "remaining":
+        serde_json::json!({"generation": 1, "post_quantum": true, "waiting_libraries": [], "older": [{"generation": 0, "remaining":
             {"blob": 1, "drive_share": 1, "drive_share_name": 1, "group_key": 1,
              "photo_library": 1, "photo_library_invite": 1, "photo_metadata": 1}}]})
     );
