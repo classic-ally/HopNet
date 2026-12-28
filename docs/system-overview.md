@@ -962,7 +962,7 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       Phase 4 bridge [~]: X-Wing wraps, users born with them, a prompt to
       change the passphrase for the others, libraries and the mesh key
       following once everybody has (`/api/debug/suites` counts what is
-      left) [x], migration of a large mesh measured [ ]; Phase 4b key
+      left) [x], checked on meshes [x] and on the Mac [ ]; Phase 4b key
       commitments [ ]; Phases 5–6 cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)

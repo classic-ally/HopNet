@@ -930,7 +930,12 @@ three consecutive releases.
     re-wrapping [x]
   - the client floor for `/api/photos/client`: 20261204 [x]
   - meshes: a mesh born classical migrates after its crossing
-    (`release-crossing`) [ ]; migration at the size of a real library [ ]
+    (`release-crossing`) [x]; at size: 20,000 grants re-wrapped in 2 minutes
+    on three nodes with one held to 20% of a core, which fell at most 13
+    blocks behind and caught up; uploads meanwhile took 0.3 to 4.5 s
+    (2026-12-28) [x]
+  - an isolated run of the Mac app: passphrase change, keychain, device
+    tokens [ ]
 - **Phase 4b: commitments** [ ]
   - user and node commitments to ML-DSA-65 and X-Wing keys; independent of
     phases 5 and 6
