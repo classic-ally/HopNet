@@ -921,7 +921,7 @@ three consecutive releases.
   - meshes [x]: `key-rotation`, `library-rotation`, and both on a mesh born
     on the previous release (`release-crossing`)
   - compromise rotation: blob lane, path rewrite [ ]
-- **Phase 4: bridge (release N)** [~]
+- **Phase 4: bridge (release N)** [x]
   - `XWing768V1` in `hopnet-crypto`, checked against the draft's vectors,
     Wycheproof's ML-KEM ones and RustCrypto's `x-wing` [x]
   - new generations hybrid; users and the founder born so; the prompt to
@@ -935,7 +935,7 @@ three consecutive releases.
     blocks behind and caught up; uploads meanwhile took 0.3 to 4.5 s
     (2026-12-28) [x]
   - an isolated run of the Mac app: passphrase change, keychain, device
-    tokens [ ]
+    tokens (2026-12-29) [x]
 - **Phase 4b: commitments** [ ]
   - user and node commitments to ML-DSA-65 and X-Wing keys; independent of
     phases 5 and 6

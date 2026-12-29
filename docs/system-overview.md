@@ -959,10 +959,10 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       client floor raised to it [x]; Phase 3 classical rotation [~]:
       passphrase change with background re-wrapping, group keys for shared
       libraries replaced on removal [x], compromise rotation [ ];
-      Phase 4 bridge [~]: X-Wing wraps, users born with them, a prompt to
+      Phase 4 bridge [x]: X-Wing wraps, users born with them, a prompt to
       change the passphrase for the others, libraries and the mesh key
       following once everybody has (`/api/debug/suites` counts what is
-      left) [x], checked on meshes [x] and on the Mac [ ]; Phase 4b key
+      left) [x], checked on meshes and on the Mac [x]; Phase 4b key
       commitments [ ]; Phases 5–6 cut, removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)
