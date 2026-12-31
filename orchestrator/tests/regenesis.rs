@@ -1908,7 +1908,7 @@ impl TestScenario for StragglerRejoin {
 pub struct ReleaseCrossing;
 
 /// The release the gate crosses FROM. Bump with every release tag.
-pub(crate) const PREVIOUS_RELEASE: &str = "2026.12.3";
+pub(crate) const PREVIOUS_RELEASE: &str = "2026.12.4";
 
 /// The version the crossing targets: this build's, or — while the
 /// workspace still carries the previous release's number — a synthetic
