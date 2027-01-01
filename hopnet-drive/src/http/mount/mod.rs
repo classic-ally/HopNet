@@ -378,6 +378,9 @@ pub async fn post_create(
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 let path = build_encrypted_path(&parent, &segment);
+                if crate::paths::sets_long_name(None, &path) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
                 ensure_vacant(&state, user_id, &path, &session)?;
                 created = Some((
                     Inode {
@@ -642,7 +645,9 @@ pub async fn patch_modify(
             .to_string(),
     };
     let new_encrypted_path = build_encrypted_path(&parent_path, &segment);
-    if new_encrypted_path == current_path {
+    if new_encrypted_path == current_path
+        || crate::paths::sets_long_name(Some(&current_path), &new_encrypted_path)
+    {
         return Err(StatusCode::BAD_REQUEST.into());
     }
     check_destination(

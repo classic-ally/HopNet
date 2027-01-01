@@ -85,3 +85,77 @@ pub fn build_encrypted_path(parent_path: &str, filename_segment: &str) -> String
         format!("{}/{}", parent_path, filename_segment)
     }
 }
+
+/// Longest name a client may give an item, in UTF-8 bytes: Linux's
+/// NAME_MAX, and within the 255 UTF-16 units Windows and APFS allow.
+pub const NAME_MAX: usize = 255;
+
+/// Bytes AES-SIV adds to every encrypted segment (its synthetic IV).
+const SIV_TAG_LEN: usize = 16;
+
+/// Whether moving an item from `old_path` (None: a new item) to
+/// `new_path` gives it a name over [`NAME_MAX`]. Judged on encrypted
+/// paths so consensus can apply it: a segment is hex(tag ‖ name), so its
+/// length fixes the name's. SIV is deterministic, so an unchanged name is
+/// an unchanged segment, and an item keeping a long name made before the
+/// limit (moved, or its content updated) is not refused.
+pub fn sets_long_name(old_path: Option<&str>, new_path: &str) -> bool {
+    let new_name = last_segment(new_path);
+    new_name.len() > 2 * (NAME_MAX + SIV_TAG_LEN)
+        && old_path.is_none_or(|old| last_segment(old) != new_name)
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod name_limit_tests {
+    use super::*;
+    use hopnet_crypto::{Custody, UserCustody};
+
+    fn cipher() -> PathCipher {
+        UserCustody::from_keychain(&[7u8; 32])
+            .path_cipher()
+            .expect("a user custody has a path cipher")
+    }
+
+    async fn seg(name: &str, paths: &PathCipher) -> String {
+        encrypt_part(name, paths).await.unwrap()
+    }
+
+    // Impact: consensus only ever sees encrypted paths, so the limit is
+    // read off the ciphertext; an off-by-one in the tag arithmetic would
+    // refuse legal names or admit illegal ones on every node at once.
+    // Should: allow a new name of exactly NAME_MAX bytes and refuse one
+    // byte more, counting UTF-8 bytes rather than characters.
+    #[tokio::test]
+    async fn new_names_are_limited_to_name_max_bytes() {
+        let paths = cipher();
+        let dir = seg("dir", &paths).await;
+        let at_max = seg(&"a".repeat(NAME_MAX), &paths).await;
+        let over = seg(&"a".repeat(NAME_MAX + 1), &paths).await;
+        // 128 two-byte characters: 128 chars, 256 bytes.
+        let wide = seg(&"é".repeat(128), &paths).await;
+
+        assert!(!sets_long_name(None, &format!("{dir}{at_max}")));
+        assert!(sets_long_name(None, &format!("{dir}{over}")));
+        assert!(sets_long_name(None, &format!("{dir}{wide}")));
+    }
+
+    // Should: refuse renaming an item to a long name.
+    // Should not: refuse moving or updating an item that keeps a long name
+    // it already had, nor judge its parent folders' names.
+    #[tokio::test]
+    async fn only_a_changed_name_is_judged() {
+        let paths = cipher();
+        let dir = seg("dir", &paths).await;
+        let short = seg("short", &paths).await;
+        let long = seg(&"b".repeat(NAME_MAX + 10), &paths).await;
+
+        assert!(sets_long_name(Some(&short), &long));
+        assert!(!sets_long_name(Some(&long), &format!("{dir}{long}")));
+        assert!(!sets_long_name(Some(&long), &long));
+        assert!(!sets_long_name(None, &format!("{long}{short}")));
+    }
+}

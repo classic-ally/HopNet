@@ -206,6 +206,20 @@ pub fn get_recent_files(
     }
 }
 
+fn path_exists(
+    db_tx: &rusqlite::Transaction,
+    owner_id: i32,
+    path: &str,
+) -> Result<bool, DatabaseError> {
+    db_tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM inodes WHERE owner_id = ? AND path = ?)",
+            params![owner_id, path],
+            |row| row.get(0),
+        )
+        .map_err(|e| DatabaseError::classified(&e, DatabaseError::RecallError))
+}
+
 pub fn insert_files(
     db_tx: &rusqlite::Transaction,
     blob_ops: &[hopnet_storage::store::BlobInsertOp],
@@ -251,6 +265,15 @@ pub fn insert_files(
         // Folders use INSERT OR IGNORE — concurrent transactions may pre-generate
         // the same parent folder, and the first one wins.
         let is_folder = matches!(inode.inode_type, hopnet_common::InodeType::Folder);
+
+        // Name limit, judged before any write. A pre-generated parent that
+        // already exists keeps whatever name it was made with.
+        if crate::paths::sets_long_name(None, &inode.path)
+            && !(is_folder && path_exists(db_tx, owner_id, &inode.path)?)
+        {
+            tracing::warn!("insert_files: name over NAME_MAX at {:?}", inode.path);
+            return Err(DatabaseError::InvalidPayload);
+        }
         if is_folder {
             let rows = db_tx.execute(
                 "INSERT OR IGNORE INTO inodes (id, owner_id, path, type, data_id) VALUES (?, ?, ?, ?, ?)",
@@ -518,6 +541,12 @@ pub fn modify_item(
         });
 
     if let Some(ref new_path) = new_encrypted_path {
+        // Name limit: only a name this modify changes is judged.
+        if crate::paths::sets_long_name(Some(&current_encrypted_path), new_path) {
+            tracing::warn!("modify_item: name over NAME_MAX at {new_path:?}");
+            return Err(DatabaseError::InvalidPayload);
+        }
+
         // Circular reference prevention for folders
         if item_type == hopnet_common::InodeType::Folder {
             // Check if new path would place folder inside itself or its descendants
@@ -1017,7 +1046,7 @@ mod busy_repro_tests {
     use std::time::Instant;
 
     /// Production pragmas, verbatim from `src/db/shared.rs`.
-    fn open(path: &std::path::Path) -> Connection {
+    pub(super) fn open(path: &std::path::Path) -> Connection {
         let conn = Connection::open(path).expect("open");
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -1030,7 +1059,7 @@ mod busy_repro_tests {
 
     /// Minimal slice of the real schema: just `users`, `inodes` and
     /// `modification_log`, DDL copied from `db::install_schema`.
-    fn install(conn: &Connection) {
+    pub(super) fn install(conn: &Connection) {
         conn.execute_batch(
             "CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT NOT NULL);
              CREATE TABLE inodes (
@@ -1190,5 +1219,133 @@ mod busy_repro_tests {
         log_ancestor_modifications(&tx, "/aa/bb/cc.txt", 0, 42)
             .expect("ancestor logging succeeds once the lock is held up front");
         tx.commit().expect("commit");
+    }
+}
+
+#[cfg(test)]
+mod name_limit_tests {
+    use super::busy_repro_tests::{install, open};
+    use super::*;
+    use crate::model::InodeOwner;
+    use crate::paths::NAME_MAX;
+
+    /// An encrypted segment for an `n`-byte name: hex of tag + name.
+    fn segment(n: usize) -> String {
+        format!("/{}", "ab".repeat(n + 16))
+    }
+
+    fn inode(path: &str, folder: bool) -> Inode {
+        Inode {
+            id: CustomUUID::new(None),
+            owner: InodeOwner::Id(0),
+            path: path.to_string(),
+            inode_type: if folder {
+                hopnet_common::InodeType::Folder
+            } else {
+                hopnet_common::InodeType::File
+            },
+            data_id: None,
+        }
+    }
+
+    fn insert(conn: &mut rusqlite::Connection, inodes: Vec<Inode>) -> Result<(), DatabaseError> {
+        let tx = conn.transaction().expect("tx");
+        let result = insert_files(&tx, &[], inodes, "", 7);
+        tx.commit().expect("commit");
+        result
+    }
+
+    fn rename(
+        conn: &mut rusqlite::Connection,
+        id: &CustomUUID,
+        new_path: &str,
+    ) -> Result<(), DatabaseError> {
+        let tx = conn.transaction().expect("tx");
+        let result = modify_item(
+            &tx,
+            0,
+            id.clone(),
+            Some(new_path.to_string()),
+            false,
+            None,
+            None,
+            "",
+            8,
+        );
+        tx.commit().expect("commit");
+        result
+    }
+
+    // Impact: every pathway (web, File Provider, mount, legacy upload)
+    // reaches the drive through these transactions, and only consensus
+    // runs on every node, so this is the one place the limit cannot be
+    // routed around.
+    // Should: refuse inserting a file or a new folder named over
+    // NAME_MAX bytes, and accept one of exactly NAME_MAX.
+    // Should not: refuse a pre-generated parent folder that already
+    // exists under a long name.
+    #[test]
+    fn inserts_refuse_new_names_over_name_max() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = open(&dir.path().join("t.db"));
+        install(&conn);
+        let file = false;
+        let folder = true;
+
+        let ok = format!("/aa{}", segment(NAME_MAX));
+        insert(&mut conn, vec![inode(&ok, file)]).expect("NAME_MAX bytes is allowed");
+        let long_file = format!("/aa{}", segment(NAME_MAX + 1));
+        assert!(matches!(
+            insert(&mut conn, vec![inode(&long_file, file)]),
+            Err(DatabaseError::InvalidPayload)
+        ));
+        let long_dir = segment(NAME_MAX + 1);
+        assert!(matches!(
+            insert(&mut conn, vec![inode(&long_dir, folder)]),
+            Err(DatabaseError::InvalidPayload)
+        ));
+
+        // A long-named folder from before the limit, then a file inside it
+        // whose payload pre-generates that folder again.
+        conn.execute(
+            "INSERT INTO inodes (id, owner_id, path, type, data_id) VALUES (?, 0, ?, 1, NULL)",
+            params![CustomUUID::new(None), long_dir],
+        )
+        .expect("legacy folder");
+        let inside = format!("{long_dir}{}", segment(4));
+        insert(
+            &mut conn,
+            vec![inode(&long_dir, folder), inode(&inside, file)],
+        )
+        .expect("existing long parent is not judged");
+    }
+
+    // Should: refuse renaming an item to a name over NAME_MAX bytes.
+    // Should not: refuse moving an item that keeps a long name it had
+    // before the limit.
+    #[test]
+    fn modify_refuses_only_a_changed_long_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = open(&dir.path().join("t.db"));
+        install(&conn);
+        let file = false;
+
+        let short = inode(&format!("/aa{}", segment(5)), file);
+        let legacy = inode(&segment(NAME_MAX + 20), file);
+        for item in [&short, &legacy] {
+            conn.execute(
+                "INSERT INTO inodes (id, owner_id, path, type, data_id) VALUES (?, 0, ?, 0, NULL)",
+                params![item.id, item.path],
+            )
+            .expect("seed");
+        }
+
+        let to_long = format!("/aa{}", segment(NAME_MAX + 1));
+        assert!(matches!(
+            rename(&mut conn, &short.id, &to_long),
+            Err(DatabaseError::InvalidPayload)
+        ));
+        let moved = format!("/aa{}", legacy.path);
+        rename(&mut conn, &legacy.id, &moved).expect("a move keeps the old name");
     }
 }

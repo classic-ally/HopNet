@@ -16,7 +16,7 @@ use fuser::{
 };
 
 use crate::transport::ItemKind;
-use crate::vfs::{CoreError, MountCore, NodeAttr};
+use crate::vfs::{CoreError, MountCore, NodeAttr, NAME_MAX};
 
 /// Kernel-side entry/attr TTL. Generous per RFC-018's cache-until-poked
 /// policy; S4's invalidation makes staleness poke-bounded rather than
@@ -123,6 +123,7 @@ fn errno(e: &CoreError) -> Errno {
         CoreError::Transport(_) => Errno::EIO,
         CoreError::Cache(_) => Errno::EIO,
         CoreError::NotReady => Errno::EAGAIN,
+        CoreError::NameTooLong => Errno::ENAMETOOLONG,
     }
 }
 
@@ -576,7 +577,16 @@ impl Filesystem for HopFs {
             const BLOCK: u64 = 4096;
             let blocks = info.total_bytes / BLOCK;
             let free = info.total_bytes.saturating_sub(info.used_bytes) / BLOCK;
-            reply.statfs(blocks, free, free, 0, 0, BLOCK as u32, 255, BLOCK as u32);
+            reply.statfs(
+                blocks,
+                free,
+                free,
+                0,
+                0,
+                BLOCK as u32,
+                NAME_MAX as u32,
+                BLOCK as u32,
+            );
         });
     }
 }

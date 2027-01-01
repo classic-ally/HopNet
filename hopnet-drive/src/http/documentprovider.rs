@@ -387,6 +387,10 @@ pub async fn patch_item(
         return Err(StatusCode::BAD_REQUEST);
     };
 
+    if crate::paths::sets_long_name(Some(&current_path), &new_encrypted_path) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
     // Drop db_lock before consensus
     drop(db_lock);
 

@@ -172,6 +172,19 @@ New mount `/api/integrations/mount`, `AuthClass::DeviceToken`, declared in
       as a remote change)
     - no fire-and-forget variant on this surface — one behavior to
       validate, no divergence risk from premature success
+    - names are limited to 255 UTF-8 bytes (NAME_MAX; within the 255
+      UTF-16 units Windows and APFS allow), judged only where a name is
+      set (create, or a modify that changes it):
+      - consensus enforces it on the encrypted path for creates and modifies
+        (`paths::sets_long_name`: an AES-SIV segment is hex(16-byte tag ‖
+        name), so its length fixes the name's), as `InvalidPayload`;
+        the routes that submit those also answer 400 first. Accepting a
+        share is not judged: its placement path may still set a longer name
+      - long names made before the limit stay usable: lookups, content
+        updates and moves that keep the name are not judged
+      - the daemon answers ENAMETOOLONG itself (the kernel only stops
+        FUSE names at 1024 bytes), including for a lookup or removal of
+        a long name that does not exist
   - `GET /health` — unauthenticated readiness (same contract as the
     fileprovider health route)
 - plumbing notes:

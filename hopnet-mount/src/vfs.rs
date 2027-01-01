@@ -39,6 +39,32 @@ pub enum CoreError {
     Cache(crate::cache::CacheError),
     /// Node has not produced an answer yet; retry later. (EAGAIN)
     NotReady,
+    /// A name component over NAME_MAX bytes. (ENAMETOOLONG)
+    NameTooLong,
+}
+
+/// Longest name component in bytes: Linux's NAME_MAX, and within the 255
+/// UTF-16 units Windows and APFS allow. The kernel only stops FUSE names
+/// at 1024 bytes, so the core enforces it; statfs reports it.
+pub const NAME_MAX: usize = 255;
+
+/// A name a mutation is about to give an item.
+fn check_new_name(name: &str) -> Result<(), CoreError> {
+    if name.len() > NAME_MAX {
+        return Err(CoreError::NameTooLong);
+    }
+    Ok(())
+}
+
+/// The error for a name with no item under its parent: a long one could
+/// never have been made here, so ENAMETOOLONG, as a local filesystem
+/// answers. Long names made by other clients still resolve.
+fn absent(name: &str) -> CoreError {
+    if name.len() > NAME_MAX {
+        CoreError::NameTooLong
+    } else {
+        CoreError::NotFound
+    }
 }
 
 impl std::fmt::Display for CoreError {
@@ -54,6 +80,7 @@ impl std::fmt::Display for CoreError {
             CoreError::Transport(e) => write!(f, "transport: {e}"),
             CoreError::Cache(e) => write!(f, "cache: {e}"),
             CoreError::NotReady => write!(f, "not ready"),
+            CoreError::NameTooLong => write!(f, "name too long"),
         }
     }
 }
@@ -231,7 +258,7 @@ impl MountCore {
     pub async fn lookup(&self, parent_ino: u64, name: &str) -> Result<NodeAttr, CoreError> {
         let parent = self.ids.get(parent_ino).ok_or(CoreError::NotFound)?;
         match self.transport.lookup(parent, name.to_string()).await? {
-            None => Err(CoreError::NotFound),
+            None => Err(absent(name)),
             Some(item) => {
                 self.attrs.insert(item.clone());
                 let node = NodeAttr {
@@ -881,6 +908,7 @@ impl MountCore {
 
     /// mkdir: strict — the folder exists mesh-wide when this returns.
     pub async fn mkdir(&self, parent_ino: u64, name: &str) -> Result<NodeAttr, CoreError> {
+        check_new_name(name)?;
         let parent = self.ids.get(parent_ino).ok_or(CoreError::NotFound)?;
         let mutated = self
             .transport
@@ -902,6 +930,7 @@ impl MountCore {
         parent_ino: u64,
         name: &str,
     ) -> Result<(NodeAttr, u64), CoreError> {
+        check_new_name(name)?;
         let parent = self.ids.get(parent_ino).ok_or(CoreError::NotFound)?;
         let empty: crate::transport::ByteSource =
             Box::pin(tokio_stream::empty::<std::io::Result<bytes::Bytes>>());
@@ -927,13 +956,17 @@ impl MountCore {
         new_name: &str,
         replace: bool,
     ) -> Result<(), CoreError> {
+        // A move keeping a long name another client made is not judged.
+        if new_name != name {
+            check_new_name(new_name)?;
+        }
         let parent = self.ids.get(parent_ino).ok_or(CoreError::NotFound)?;
         let new_parent = self.ids.get(new_parent_ino).ok_or(CoreError::NotFound)?;
         let child = self
             .transport
             .lookup(parent, name.to_string())
             .await?
-            .ok_or(CoreError::NotFound)?;
+            .ok_or_else(|| absent(name))?;
         let ItemId::Inode(uuid) = &child.id else {
             return Err(CoreError::NotFound);
         };
@@ -983,7 +1016,7 @@ impl MountCore {
             .transport
             .lookup(parent, name.to_string())
             .await?
-            .ok_or(CoreError::NotFound)?;
+            .ok_or_else(|| absent(name))?;
         match (&child.kind, dir) {
             (ItemKind::Folder, false) => return Err(CoreError::IsADirectory),
             (ItemKind::File { .. }, true) => return Err(CoreError::NotADirectory),

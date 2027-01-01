@@ -1358,6 +1358,58 @@ async fn upload_failure_retains_staging_then_retries() {
     assert!(wait_until(2000, || staging_pairs(dir.path()) == 0).await);
 }
 
+// Impact: statfs advertises a 255-byte NAME_MAX, but the kernel only
+// stops FUSE names at 1024 bytes, so longer names reached the node
+// (pjdfstest */02.t, issue #75).
+// Should: refuse to create, make or rename to a name over 255 bytes with
+// NameTooLong, and accept one of exactly 255.
+// Should: report NameTooLong rather than NotFound for a lookup or
+// removal of a long name that does not exist.
+// Should: keep a long name made by another client reachable, movable,
+// renameable and removable.
+#[tokio::test]
+async fn names_over_name_max_are_refused_but_existing_ones_stay_reachable() {
+    let (core, handle, _dir) = setup_writable();
+    let long = "x".repeat(256);
+    let max = "y".repeat(255);
+
+    assert!(matches!(
+        core.create(ROOT_INO, &long).await,
+        Err(CoreError::NameTooLong)
+    ));
+    assert!(matches!(
+        core.mkdir(ROOT_INO, &long).await,
+        Err(CoreError::NameTooLong)
+    ));
+    let (_, fh) = core.create(ROOT_INO, &max).await.unwrap();
+    core.release(fh);
+    assert!(matches!(
+        core.rename(ROOT_INO, &max, ROOT_INO, &long, true).await,
+        Err(CoreError::NameTooLong)
+    ));
+    assert!(matches!(
+        core.lookup(ROOT_INO, &long).await,
+        Err(CoreError::NameTooLong)
+    ));
+    assert!(matches!(
+        core.remove(ROOT_INO, &long, false).await,
+        Err(CoreError::NameTooLong)
+    ));
+
+    let foreign = "z".repeat(300);
+    handle.add_file(ItemId::Root, &foreign, 0);
+    core.lookup(ROOT_INO, &foreign).await.unwrap();
+    let dir = core.mkdir(ROOT_INO, "dir").await.unwrap();
+    core.rename(ROOT_INO, &foreign, dir.ino, &foreign, false)
+        .await
+        .unwrap();
+    core.rename(dir.ino, &foreign, ROOT_INO, "short.txt", false)
+        .await
+        .unwrap();
+    handle.add_file(ItemId::Root, &foreign, 0);
+    core.remove(ROOT_INO, &foreign, false).await.unwrap();
+}
+
 fn orphaned_pairs(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir.join("staging").join("orphaned"))
         .map(|entries| {

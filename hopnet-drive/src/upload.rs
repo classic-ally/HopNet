@@ -104,6 +104,9 @@ pub async fn assemble_file_inode<R: AsyncRead + Unpin>(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let encrypted_path = encrypted_parent_path.to_string() + &encrypted_filename;
+    if crate::paths::sets_long_name(None, &encrypted_path) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let dataid = CustomUUID::new(None);
 

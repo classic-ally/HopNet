@@ -526,6 +526,9 @@ pub async fn post_files(
             // Old API approach - path already contains the full folder path
             path
         };
+        if crate::paths::sets_long_name(None, &folder_path) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         tracing::debug!("CREATING: '{}'", &folder_path);
         let folder_inode = Inode {
             id: CustomUUID::new(None),
