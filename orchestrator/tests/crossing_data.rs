@@ -6,9 +6,9 @@
 //! accepted share, a pending one (whose file name is sealed too), a
 //! shared photo library with members, a pending library invite, a photo of a
 //! user's own, and a paired device. On this build it then changes a passphrase
-//! and removes a library member. Then everyone else changes theirs too, which
-//! moves the mesh and all of its data to post-quantum keys (RFC-028 Phase 4),
-//! and the next crossing carries the result.
+//! and removes a library member. Everybody commits to their post-quantum keys as
+//! they are, and again once all the others have changed their passphrase too (RFC-028
+//! Phase 4b), and the next crossing carries the result.
 
 use anyhow::{Context, Result};
 use bollard::Docker;
@@ -21,7 +21,7 @@ use crate::tests::device_tokens::{
     poll_until_token_accepted, poll_until_token_rejected, register_device,
 };
 use crate::tests::files::{download_file, list_files, modify_file, upload_file};
-use crate::tests::key_rotation::change_passphrase;
+use crate::tests::key_rotation::{change_passphrase, wait_retired};
 use crate::tests::multi_user::create_user;
 use crate::tests::photos_shared_library::{
     base_url, create_library, fetch_matching_resource, get_user_id, ingest_into_library,
@@ -40,15 +40,15 @@ const EDITED_BYTES: &[u8] = b"edited on this build";
 const LIBRARY: &str = "Library before upgrade";
 const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
-/// Workers look for grants to move every 30 s, and pause between batches.
-const MIGRATES_WITHIN: Duration = Duration::from_secs(300);
+/// A node commits once it is up, a user when their worker looks, every 30 s.
+const COMMITS_WITHIN: Duration = Duration::from_secs(300);
 
 /// How far the seeded data has come when it is read back.
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
     /// As the previous release left it.
     Seeded,
-    /// After `check_continues` and `check_migrates`: file edited, share and
+    /// After `check_continues` and `check_commits`: file edited, share and
     /// invite accepted, every passphrase changed, dave removed from the library.
     Continued,
 }
@@ -439,11 +439,11 @@ impl SeededData {
         }
     }
 
-    /// Everyone still on the previous release's keys changes their passphrase,
-    /// and with the last of them the library and the mesh key follow. Runs
+    /// Users born post-quantum on the previous release commit to their keys as
+    /// they are, and again once everyone has changed their passphrase. Runs
     /// once, after `check_continues`. `nodes` carry the owner's session, and
     /// get the one that replaces it.
-    pub(crate) async fn check_migrates(
+    pub(crate) async fn check_commits(
         &mut self,
         result: &mut TestResult,
         docker: &Docker,
@@ -452,14 +452,23 @@ impl SeededData {
     ) {
         let client = crate::insecure_client();
 
-        let mixed = async {
+        let committed = async {
             let suites = suites(&client, &nodes[0]).await?;
-            let classical = suites["classical_users"].as_array().map_or(0, Vec::len);
             anyhow::ensure!(
-                classical == 3 && suites["classical_groups"] == 2,
-                "owner, carol and dave, the library and the mesh should be classical: {suites}"
+                is_post_quantum(&suites),
+                "born on a post-quantum release, yet classical: {suites}"
             );
-            // Their own key is post-quantum from the start; the library's not yet.
+            wait_committed(&client, nodes, COMMITS_WITHIN).await
+        }
+        .await;
+        record(
+            result,
+            "Users from the previous release and every node commit to their keys, with no passphrase changed",
+            committed,
+            |_| None,
+        );
+
+        let joined = async {
             let passphrase = create_user(&nodes[0], "erin").await?;
             let erin = login_with_retry(&nodes[1], "erin", &passphrase).await?;
             dev_seed::enable_sidecar(&client, &base_url(&erin), &erin.jwt_token).await?;
@@ -478,12 +487,7 @@ impl SeededData {
             Ok(erin)
         }
         .await;
-        let Some(erin) = record(
-            result,
-            "A new user joins the library while some members are still classical",
-            mixed,
-            |_| None,
-        ) else {
+        let Some(erin) = record(result, "A new user joins the library", joined, |_| None) else {
             return;
         };
 
@@ -517,31 +521,56 @@ impl SeededData {
 
         let started = std::time::Instant::now();
         let moved = async {
+            // Born with generation 1, so this is their second.
             for node in nodes.iter() {
-                loop {
-                    let suites = suites(&client, node).await?;
-                    if is_post_quantum(&suites) {
-                        break;
-                    }
-                    anyhow::ensure!(
-                        started.elapsed() < MIGRATES_WITHIN,
-                        "node {} still has {suites}",
-                        node.node_id
-                    );
-                    tokio::time::sleep(POLL).await;
-                }
+                wait_retired(&client, node, 2).await?;
+                let suites = suites(&client, node).await?;
+                anyhow::ensure!(is_post_quantum(&suites), "classical again: {suites}");
             }
-            // A session from before the library's key was replaced goes on.
+            // A session from before those changes goes on.
             expect_photo(&client, &erin, &self.library_photo_id, &self.library_photo).await
         }
         .await;
         record(
             result,
-            "Every grant, the library and the mesh key move to post-quantum keys on every node",
+            "What was sealed to the owner's old keys moves to the new ones on every node",
             moved,
             |_| Some(format!("{:.0?}", started.elapsed())),
         );
+        record(
+            result,
+            "Every user commits again, to their new keys",
+            wait_committed(&client, nodes, COMMITS_WITHIN).await,
+            |_| None,
+        );
     }
+}
+
+/// Poll until every node knows a commitment to the post-quantum keys of every
+/// user and node. Everybody needs to have been signed in since their last
+/// passphrase change, and every node up.
+pub(crate) async fn wait_committed(
+    client: &Client,
+    nodes: &[NodeInfo],
+    within: Duration,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    for node in nodes {
+        loop {
+            let suites = suites(client, node).await?;
+            let none = serde_json::json!([]);
+            if suites["uncommitted_users"] == none && suites["uncommitted_nodes"] == none {
+                break;
+            }
+            anyhow::ensure!(
+                started.elapsed() < within,
+                "node {} still misses commitments: {suites}",
+                node.node_id
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    Ok(())
 }
 
 /// What is still sealed classically, as the owner is told.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::NodeInfo;
 use crate::tests::crossing_data::{
-    accept_pending, expect_file, expect_photo, share_with, wait_pending_share,
+    accept_pending, expect_file, expect_photo, share_with, wait_committed, wait_pending_share,
 };
 use crate::tests::device_tokens::{
     poll_until_token_accepted, poll_until_token_rejected, register_device,
@@ -85,7 +85,7 @@ async fn rekey_status(client: &Client, user: &NodeInfo) -> Result<serde_json::Va
 }
 
 /// Poll until nothing is sealed to an older generation and all are retired.
-async fn wait_retired(client: &Client, user: &NodeInfo, generation: u64) -> Result<()> {
+pub(crate) async fn wait_retired(client: &Client, user: &NodeInfo, generation: u64) -> Result<()> {
     let deadline = Instant::now() + RETIRES_WITHIN;
     loop {
         let status = rekey_status(client, user).await?;
@@ -403,6 +403,12 @@ impl TestScenario for KeyRotation {
             .await
         );
 
+        step!(
+            result,
+            start,
+            "Everybody's post-quantum keys are committed to, on every node",
+            wait_committed(&client, nodes, WAIT * 2).await
+        );
         // Asked twice: while the worker is moving the grants, and once the old
         // generation is gone.
         let check_reads = async || {

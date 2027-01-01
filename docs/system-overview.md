@@ -967,7 +967,7 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       onto it (sessions hold a `UserCustody`, projections get
       `Arc<dyn Custody>`), old code deleted, tripwire on (cargo-deny
       `bans` + clippy `disallowed-methods`) [x]; Phase 2 format boundary
-      [~]: grants in every wrap table, envelope and client DTO [x],
+      [x]: grants in every wrap table, envelope and client DTO [x],
       transaction v2 (bound to chain, nonce and key), tagged signatures,
       `node_keys` and compat generation 2 [x], in 2026.12.3 with the photos
       client floor raised to it [x]; Phase 3 classical rotation [~]:
@@ -976,8 +976,9 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       Phase 4 bridge [x]: X-Wing wraps, users born with them, a prompt to
       change the passphrase for the others, libraries and the mesh key
       following once everybody has (`/api/debug/suites` counts what is
-      left) [x], checked on meshes and on the Mac [x]; Phase 4b key
-      commitments [ ]; Phases 5–6 cut, removal [ ]; Phase 7 legacy removal,
+      left) [x], checked on meshes and on the Mac [x]; Phase 4b key commitments,
+      published by every user and node on their own [x]; Phases 5–6 cut,
+      removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)
 - [ ] Key rotation and recovery mechanisms (rotation: [RFC-028](specs/crypto-agility.md))

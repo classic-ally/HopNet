@@ -2150,7 +2150,7 @@ impl TestScenario for ReleaseCrossing {
             data.check_reads(&mut result, node, Stage::Seeded).await;
         }
         data.check_continues(&mut result, &all_nodes).await;
-        data.check_migrates(&mut result, &docker, mesh_id, &mut all_nodes)
+        data.check_commits(&mut result, &docker, mesh_id, &mut all_nodes)
             .await;
         // The owner's old sessions ended with their passphrase.
         crossed = all_nodes[..2].to_vec();

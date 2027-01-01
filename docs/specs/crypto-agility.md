@@ -350,14 +350,31 @@ Leans on I3, I5, I6, I7.
     stored on the mesh, so nothing could be re-hashed. What they reveal is
     whether a known cloud id is in the library
 - **Commitments** (Phase 4b)
-  - `commit_pq_keys { subject, generation, commitment }`, signed with the
-    subject's current Ed25519 key
-  - `commitment`: BLAKE3 over the subject's ML-DSA-65 and X-Wing public keys
-  - nodes: with the suite it commits to, from the node
-    key, which never leaves its machine
-  - users: from generation 1 on, derived from its root, so no new passphrase;
-    a generation 0 commitment would be reachable through a harvested
-    passphrase
+  - `commit_pq_keys { subject, generation, commitment }`, where `subject` is
+    `User` or `Node`; whose id is the verified signer's, never the payload's
+  - `commitment`: signature suite ‖ KEM suite ‖ hash, the hash being BLAKE3
+    `derive_key("hopnet-crypto key_commitment v1")` over the canonical bundles
+    of the subject's `Ed25519MlDsa65V1` key (Ed25519, then ML-DSA-65) and its
+    `XWing768V1` key
+  - users: the ML-DSA key derives from the root, so no new passphrase. From
+    generation 1 on, and only where the KEM key is hybrid: a generation 0
+    commitment would be reachable through a harvested passphrase
+  - nodes: the ML-DSA and X-Wing keys derive from the seed of the node key,
+    which never leaves its machine. Breaking Ed25519 gives the scalar a key
+    signs with, not the seed it was hashed from
+  - signed with the key of the very generation it is for, which must be the
+    newest: an older key signs other transactions until it retires, but its
+    root may have leaked
+  - one per subject and generation (`key_commitments`), with the height it was
+    decided at, and never changed. Nobody can check what it stands for before
+    the keys are shown; a wrong one costs its own subject only
+  - brought without anyone asking: a user's by their re-key worker, a node's at
+    boot and by its upgrade tick. `GET /api/debug/suites` lists who is missing
+  - **how an activation may use them**: a commitment proves something only if
+    Ed25519 could not be forged yet when it was decided, and the same goes for
+    the generation it belongs to. An activation picks a height and trusts those
+    up to it; a later one also needs a signature by the ML-DSA key the subject
+    had committed to before
 
 ## Transport
 
@@ -660,7 +677,7 @@ Status: done [x] (`hopnet-consensus/src/transaction.rs`).
 
 Leans on I1, I2, I6. Builds the seam; activates nothing.
 
-Status: done [x], but for commitments (Phase 4b).
+Status: done [x]; commitments followed in Phase 4b [x].
 
 - **Before**
   - one Ed25519 key: iroh endpoint, peer allow-list, transaction signer,
@@ -887,7 +904,7 @@ three consecutive releases.
     onto it (§The Projection Seam, minus its Phase 2 items); the old code
     is deleted; the CI tripwire turns on (cargo-deny and clippy,
     §The Projection Seam)
-- **Phase 2: the format boundary** [~] (one regenesis)
+- **Phase 2: the format boundary** [x] (one regenesis)
   - data formats [x]:
     - `Grant`s in every wrap table and envelope: `blob_access` and
       the mesh key's grants keyed by `KeyId`
@@ -936,7 +953,7 @@ three consecutive releases.
     (2026-12-28) [x]
   - an isolated run of the Mac app: passphrase change, keychain, device
     tokens (2026-12-29) [x]
-- **Phase 4b: commitments** [ ]
+- **Phase 4b: commitments** [x]
   - user and node commitments to ML-DSA-65 and X-Wing keys; independent of
     phases 5 and 6
 - **Phase 5: cut (release N+1)**
