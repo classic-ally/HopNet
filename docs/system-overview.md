@@ -777,6 +777,12 @@ Cross-platform desktop application providing file management and network adminis
       RFC-025 release constraint (in-place ModifyItemPayload change,
       boundary activation only). Remaining: S10 desktop
       polish/packaging)
+- [ ] Item metadata and symlinks
+      ([RFC-030](specs/item-metadata.md), Draft 2027-01-01): mode and times
+      persisted on drive items, sealed by `hopnet-crypto`, and symlinks as
+      a third item type, for every client; ships in one release that raises
+      the minimum client version. Slice S0 hardens the mount's staging
+      (`fsync` per file, retries, power cuts) and may ship earlier
 - [ ] Client API compatibility — CalVer identity + skew enforcement
       ([RFC-023](specs/client-compat.md), spec 2026-08-16: per-surface
       `min_client` in the RFC-016 manifest, per-request version header
