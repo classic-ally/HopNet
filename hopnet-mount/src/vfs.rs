@@ -99,6 +99,9 @@ impl From<TransportError> for CoreError {
 pub struct NodeAttr {
     pub ino: u64,
     pub item: Item,
+    /// An open file this mount unlinked: the node no longer has it, the
+    /// open handles do (nlink 0).
+    pub unlinked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +133,13 @@ struct OpenFile {
     /// (copy-up); `dirty` tracks unuploaded bytes.
     write: tokio::sync::Mutex<Option<crate::staging::StagedFile>>,
     dirty: std::sync::atomic::AtomicBool,
+    /// The node's item at open: what getattr answers once the file is
+    /// unlinked and only this handle still has it.
+    item: Item,
+    /// Set when this mount unlinks the file (or replaces it by a rename)
+    /// while the handle is open: fsync then has nothing to persist and
+    /// the content is discarded at release, as POSIX does.
+    unlinked: std::sync::atomic::AtomicBool,
     /// Released content still uploading when this handle opened: the
     /// handle's snapshot instead of `blob`, which the node has not yet
     /// replaced.
@@ -153,8 +163,9 @@ pub struct MountCore {
     /// an upload older than one already landed is skipped.
     upload_seq: AtomicU64,
     /// Inodes this mount deleted (unlink, or replaced by a rename) while
-    /// they had staged content: an upload finding one gone discards it,
-    /// as POSIX discards writes to an unlinked file at its last close.
+    /// released content was still uploading: that upload finds the inode
+    /// gone and discards the content, as POSIX discards writes to an
+    /// unlinked file. (Open handles carry their own `unlinked` flag.)
     /// Content of inodes deleted elsewhere is parked instead.
     deleted_here: Mutex<HashSet<hopnet_common::CustomUUID>>,
     /// Per inode, the newest content released dirty whose background
@@ -264,6 +275,7 @@ impl MountCore {
                 let node = NodeAttr {
                     ino: self.ids.ino(&item.id),
                     item,
+                    unlinked: false,
                 };
                 Ok(self.with_staged_size(node).await)
             }
@@ -273,8 +285,24 @@ impl MountCore {
     /// The node's item, with the size of any staged content not yet
     /// uploaded (a dirty session or a pending upload).
     pub async fn getattr(&self, ino: u64) -> Result<NodeAttr, CoreError> {
-        let node = self.node_attr(ino).await?;
+        let node = match self.node_attr(ino).await {
+            Err(CoreError::NotFound) => self.unlinked_attr(ino).ok_or(CoreError::NotFound)?,
+            other => other?,
+        };
         Ok(self.with_staged_size(node).await)
+    }
+
+    /// An open file this mount unlinked, as its handles last saw it.
+    fn unlinked_attr(&self, ino: u64) -> Option<NodeAttr> {
+        let files = self.files.lock().expect("file table poisoned");
+        let state = files
+            .values()
+            .find(|f| f.ino == ino && f.unlinked.load(Ordering::Acquire))?;
+        Some(NodeAttr {
+            ino,
+            item: state.item.clone(),
+            unlinked: true,
+        })
     }
 
     async fn with_staged_size(&self, mut node: NodeAttr) -> NodeAttr {
@@ -290,13 +318,21 @@ impl MountCore {
     async fn node_attr(&self, ino: u64) -> Result<NodeAttr, CoreError> {
         let id = self.ids.get(ino).ok_or(CoreError::NotFound)?;
         if let Some(item) = self.attrs.get(&id) {
-            return Ok(NodeAttr { ino, item });
+            return Ok(NodeAttr {
+                ino,
+                item,
+                unlinked: false,
+            });
         }
         match self.transport.item(id).await? {
             None => Err(CoreError::NotFound),
             Some(item) => {
                 self.attrs.insert(item.clone());
-                Ok(NodeAttr { ino, item })
+                Ok(NodeAttr {
+                    ino,
+                    item,
+                    unlinked: false,
+                })
             }
         }
     }
@@ -416,6 +452,8 @@ impl MountCore {
                 write: tokio::sync::Mutex::new(None),
                 dirty: std::sync::atomic::AtomicBool::new(false),
                 released,
+                item: attr.item.clone(),
+                unlinked: std::sync::atomic::AtomicBool::new(false),
             }),
         );
         Ok(fh)
@@ -639,7 +677,11 @@ impl MountCore {
         };
         drop(write);
         let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
-        self.upload_staged(&staged, seq).await?;
+        match self.upload_staged(&staged, seq).await {
+            // Unlinked here: there is nothing left to persist into.
+            Err(CoreError::NotFound) if state.unlinked.load(Ordering::Acquire) => {}
+            other => other?,
+        }
         state
             .dirty
             .store(false, std::sync::atomic::Ordering::Release);
@@ -699,7 +741,7 @@ impl MountCore {
                         return;
                     }
                     Err(CoreError::NotFound) => {
-                        this.settle_deleted(&staged);
+                        this.settle_deleted(&staged, state.unlinked.load(Ordering::Acquire));
                         this.clear_pending(state.ino, &staged);
                         return;
                     }
@@ -715,15 +757,16 @@ impl MountCore {
     }
 
     /// The upload found its inode gone: discard the content if this
-    /// mount deleted it, park it under orphaned/ otherwise.
-    fn settle_deleted(&self, staged: &crate::staging::StagedFile) {
+    /// mount deleted it (`unlinked`: while its handle was open), park it
+    /// under orphaned/ otherwise.
+    fn settle_deleted(&self, staged: &crate::staging::StagedFile, unlinked: bool) {
         let inode_id = &staged.meta.inode_id;
-        let here = self
+        let released_here = self
             .deleted_here
             .lock()
             .expect("deleted set poisoned")
             .remove(inode_id);
-        if here {
+        if unlinked || released_here {
             tracing::debug!(inode = %inode_id, "file deleted through this mount; staged content discarded");
             staged.finish();
         } else {
@@ -735,8 +778,9 @@ impl MountCore {
         }
     }
 
-    /// Note a deletion through this mount, if the inode has staged
-    /// content an upload could still find gone.
+    /// Note a deletion through this mount: open handles are flagged
+    /// unlinked, and released content still uploading is marked for
+    /// discarding when its upload finds the inode gone.
     fn note_deleted(&self, id: &ItemId) {
         let ItemId::Inode(uuid) = id else {
             return;
@@ -744,18 +788,21 @@ impl MountCore {
         let Some(ino) = self.ids.peek(id) else {
             return;
         };
-        let staged = self
+        for state in self
+            .files
+            .lock()
+            .expect("file table poisoned")
+            .values()
+            .filter(|f| f.ino == ino)
+        {
+            state.unlinked.store(true, Ordering::Release);
+        }
+        let pending = self
             .pending
             .lock()
             .expect("pending table poisoned")
-            .contains_key(&ino)
-            || self
-                .files
-                .lock()
-                .expect("file table poisoned")
-                .values()
-                .any(|f| f.ino == ino);
-        if staged {
+            .contains_key(&ino);
+        if pending {
             self.deleted_here
                 .lock()
                 .expect("deleted set poisoned")
@@ -920,6 +967,7 @@ impl MountCore {
         Ok(NodeAttr {
             ino: self.ids.ino(&item.id),
             item,
+            unlinked: false,
         })
     }
 
@@ -943,7 +991,14 @@ impl MountCore {
         self.attrs.insert(item.clone());
         let ino = self.ids.ino(&item.id);
         let fh = self.open_rw(ino, true).await?;
-        Ok((NodeAttr { ino, item }, fh))
+        Ok((
+            NodeAttr {
+                ino,
+                item,
+                unlinked: false,
+            },
+            fh,
+        ))
     }
 
     /// rename/move: strict. `replace` = POSIX semantics (false is

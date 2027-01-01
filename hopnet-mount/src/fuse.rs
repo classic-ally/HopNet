@@ -64,7 +64,12 @@ impl HopFs {
         let (uid, gid) = (self.uid, self.gid);
         move |node: &NodeAttr| {
             let (kind, perm, size, nlink) = match node.item.kind {
-                ItemKind::File { size } => (FileType::RegularFile, 0o644, size, 1),
+                ItemKind::File { size } => (
+                    FileType::RegularFile,
+                    0o644,
+                    size,
+                    u32::from(!node.unlinked),
+                ),
                 ItemKind::Folder => (FileType::Directory, 0o755, 0, 2),
             };
             FileAttr {

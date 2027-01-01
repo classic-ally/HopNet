@@ -1410,6 +1410,57 @@ async fn names_over_name_max_are_refused_but_existing_ones_stay_reachable() {
     core.remove(ROOT_INO, &foreign, false).await.unwrap();
 }
 
+// Impact: unlinking a file another fd still has open is how temp files
+// and atomic replaces work; the fd outlives the name (pjdfstest
+// unlink/14.t, issue #75), and fstat on it answered ENOENT.
+// Should: keep answering getattr for an open file unlinked through this
+// mount, with no links and the size of its staged writes.
+// Should: keep reads, writes and fsync working on the unlinked file's
+// open handle, and discard its content once the handle closes.
+// Should not: answer for the unlinked file once its last handle closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_files_outlive_their_unlink() {
+    let (core, handle, dir) = setup_writable();
+    handle.add_file_with_content(ItemId::Root, "kept.txt", b"original");
+    let node = core.lookup(ROOT_INO, "kept.txt").await.unwrap();
+    let reader = core.open(node.ino).await.unwrap();
+    let writer = core.open_rw(node.ino, false).await.unwrap();
+    core.write(writer, 0, b"Hello, unlinked World")
+        .await
+        .unwrap();
+
+    core.remove(ROOT_INO, "kept.txt", false).await.unwrap();
+
+    let attr = core.getattr(node.ino).await.unwrap();
+    assert!(attr.unlinked, "no links left");
+    assert_eq!(attr.item.kind, ItemKind::File { size: 21 });
+    assert_eq!(core.read(reader, 0, 64).await.unwrap(), b"original");
+    core.write(writer, 7, b"UNLINKED").await.unwrap();
+    assert_eq!(
+        core.read(writer, 0, 64).await.unwrap(),
+        b"Hello, UNLINKED World"
+    );
+    core.fsync(writer)
+        .await
+        .expect("fsync on an unlinked file succeeds");
+
+    core.release(reader);
+    core.release(writer);
+    assert!(
+        wait_until(3000, || staging_pairs(dir.path()) == 0).await,
+        "the unlinked file's content settles"
+    );
+    assert_eq!(
+        orphaned_pairs(dir.path()),
+        0,
+        "and is discarded, not parked"
+    );
+    assert!(matches!(
+        core.getattr(node.ino).await,
+        Err(CoreError::NotFound)
+    ));
+}
+
 fn orphaned_pairs(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir.join("staging").join("orphaned"))
         .map(|entries| {
