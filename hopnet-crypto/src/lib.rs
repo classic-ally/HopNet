@@ -13,6 +13,7 @@
 #![allow(clippy::disallowed_methods)]
 
 mod blob;
+mod commitment;
 mod custody;
 mod error;
 mod fingerprint;
@@ -40,6 +41,7 @@ pub use blob::{
     CHUNK_SEGMENT, IntegrityHasher, decrypt_chunk, encrypt_chunk, encrypted_chunk_len,
     integrity_hash, integrity_hasher,
 };
+pub use commitment::{KeyCommitment, node_key_commitment};
 pub use custody::{Custody, FingerprintScope};
 pub use error::CryptoError;
 pub use fingerprint::FingerprintKey;

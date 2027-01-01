@@ -36,3 +36,10 @@ path = "fuzz_targets/sig.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "key_commitment"
+path = "fuzz_targets/key_commitment.rs"
+test = false
+doc = false
+bench = false

@@ -13,7 +13,7 @@ pub enum Suite {
     Ed25519V1,
     /// X25519 + ML-KEM-768 wraps (X-Wing).
     XWing768V1,
-    /// Ed25519 + ML-DSA-65. Registered, not yet supported.
+    /// Ed25519 + ML-DSA-65. Registered and committed to, not yet supported.
     Ed25519MlDsa65V1,
 }
 
@@ -68,8 +68,8 @@ impl Suite {
         match self {
             Suite::X25519V1 | Suite::Ed25519V1 => 32,
             Suite::XWing768V1 => crate::xwing::PUBLIC_KEY_LEN,
-            // Ed25519 (32) + ML-DSA-65 (1952).
-            Suite::Ed25519MlDsa65V1 => 1984,
+            // Ed25519, then ML-DSA-65.
+            Suite::Ed25519MlDsa65V1 => crate::commitment::HYBRID_SIG_KEY_LEN,
         }
     }
 }

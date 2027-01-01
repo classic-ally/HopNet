@@ -18,8 +18,9 @@ blake3 = "1.8.2"
 chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 ed25519-dalek = "3.0.0"
 hex = "0.4"
-# X-Wing (src/xwing.rs). No default features: they add the other parameter sets
+# X-Wing (src/xwing.rs) and ML-DSA (src/commitment.rs). No default features: they add the other parameter sets
 # and an RNG of their own.
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["mldsa65"] }
 libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"] }
 libcrux-sha3 = "0.0.13"
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -39,5 +40,6 @@ proptest = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0"
-# An independent X-Wing to compare with.
+# An independent ML-DSA and X-Wing to compare with.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc"] }
 x-wing = "0.1.1"

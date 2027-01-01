@@ -8,7 +8,7 @@ use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
-use crate::{CryptoError, Grant, KeyId, PublicKeyBundle, Sig};
+use crate::{CryptoError, Grant, KeyCommitment, KeyId, PublicKeyBundle, Sig};
 
 /// A type with one canonical byte encoding.
 trait Canonical: Sized {
@@ -57,6 +57,16 @@ impl Canonical for KeyId {
             .try_into()
             .map_err(|_| CryptoError::Malformed("key id"))?;
         Ok(KeyId::from_bytes(bytes))
+    }
+}
+
+impl Canonical for KeyCommitment {
+    const EXPECTING: &'static str = "a canonical key commitment";
+    fn encode(&self) -> Vec<u8> {
+        self.to_bytes()
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, CryptoError> {
+        KeyCommitment::from_bytes(bytes)
     }
 }
 
@@ -146,7 +156,7 @@ macro_rules! persisted {
     )*};
 }
 
-persisted!(Grant, PublicKeyBundle, Sig, KeyId);
+persisted!(Grant, PublicKeyBundle, Sig, KeyId, KeyCommitment);
 
 #[cfg(test)]
 mod tests {

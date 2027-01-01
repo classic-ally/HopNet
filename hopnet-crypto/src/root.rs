@@ -17,7 +17,9 @@ use ed25519_dalek::SigningKey;
 use zeroize::Zeroizing;
 
 use crate::kem::KemSecret;
-use crate::{CryptoError, FingerprintKey, KemSuite, PathCipher, PublicKeyBundle};
+use crate::{
+    CryptoError, FingerprintKey, KemSuite, KeyCommitment, PathCipher, PublicKeyBundle, Suite,
+};
 
 const X25519_CONTEXT: &str = "hopnet x25519_secret";
 const SIV_KEY_CONTEXT: &str = "hopnet file_path siv_key";
@@ -28,6 +30,7 @@ const DEVICE_WRAP_CONTEXT: &str = "hopnet-device-key-wrap-v1";
 const ROOT_ED25519_CONTEXT: &str = "hopnet-crypto root ed25519 v1";
 const ROOT_X25519_CONTEXT: &str = "hopnet-crypto root x25519 v1";
 const ROOT_XWING_CONTEXT: &str = "hopnet-crypto root xwing768 v1";
+const ROOT_MLDSA_CONTEXT: &str = "hopnet-crypto root mldsa65 v1";
 const ROOT_CARRY_CONTEXT: &str = "hopnet-crypto root carry v1";
 const PASSPHRASE_WRAP_AAD: &[u8] = b"hopnet-crypto passphrase wrap v1";
 
@@ -300,6 +303,22 @@ impl Root {
             signing: SigningKey::from_bytes(&self.derive::<32>(ROOT_ED25519_CONTEXT)),
             kem: KemSecret::from_seed(kem, &self.derive::<32>(context)),
         }
+    }
+
+    pub(crate) fn ml_dsa_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.derive::<32>(ROOT_MLDSA_CONTEXT)
+    }
+
+    /// The commitment to what this generation will sign with, `keys` being its
+    /// key pairs. None = generation 0, whose root may be open to whoever copied
+    /// its passphrase wrap, or one whose KEM key is not hybrid.
+    pub(crate) fn key_commitment(&self, keys: &RootKeys) -> Option<KeyCommitment> {
+        let ed25519 = keys.signing.verifying_key().to_bytes();
+        let kem = keys.kem_key();
+        if self.generation == 0 || kem.suite() != Suite::XWing768V1 {
+            return None;
+        }
+        crate::commitment::commit(&ed25519, &self.ml_dsa_seed(), &kem)
     }
 
     /// Generation 0's path and fingerprint keys, which every later

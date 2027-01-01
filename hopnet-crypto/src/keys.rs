@@ -38,6 +38,14 @@ impl PublicKeyBundle {
         }
     }
 
+    /// An Ed25519 key followed by an ML-DSA-65 one.
+    pub(crate) fn ed25519_mldsa65_v1(bytes: &[u8; crate::commitment::HYBRID_SIG_KEY_LEN]) -> Self {
+        PublicKeyBundle {
+            suite: Suite::Ed25519MlDsa65V1,
+            bytes: bytes.to_vec(),
+        }
+    }
+
     /// The suite this key belongs to.
     pub fn suite(&self) -> Suite {
         self.suite

@@ -9,7 +9,7 @@ use crate::grant::{open, open_display_name};
 use crate::kem::KemSecret;
 use crate::root::{Carried, Root, RootKeys, passphrase_kib};
 use crate::{
-    CryptoError, FingerprintKey, Grant, KemSuite, KeyId, PassphraseWrap, PathCipher,
+    CryptoError, FingerprintKey, Grant, KemSuite, KeyCommitment, KeyId, PassphraseWrap, PathCipher,
     PublicKeyBundle, RootRecord, Sig, SymKey, WrapDomain,
 };
 
@@ -179,6 +179,13 @@ impl UserCustody {
     /// The key signatures verify under.
     pub fn sig_key(&self) -> PublicKeyBundle {
         self.newest().sig_key()
+    }
+
+    /// The commitment to what the newest generation will sign with (RFC-028
+    /// Phase 4b). None = it has no post-quantum keys worth committing to.
+    /// Generates an ML-DSA key pair each time.
+    pub fn key_commitment(&self) -> Option<KeyCommitment> {
+        self.root.key_commitment(self.newest())
     }
 
     fn newest(&self) -> &RootKeys {

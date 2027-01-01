@@ -3,7 +3,9 @@
 
 use proptest::prelude::*;
 
-use crate::{Custody, Grant, PublicKeyBundle, Sig, SymKey, UserCustody, WrapDomain, seal};
+use crate::{
+    Custody, Grant, KeyCommitment, PublicKeyBundle, Sig, SymKey, UserCustody, WrapDomain, seal,
+};
 
 proptest! {
     // Should: never panic on arbitrary input, and re-encode whatever decodes
@@ -17,7 +19,10 @@ proptest! {
             prop_assert_eq!(key.to_bytes(), bytes.clone());
         }
         if let Ok(sig) = Sig::from_bytes(&bytes) {
-            prop_assert_eq!(sig.to_bytes(), bytes);
+            prop_assert_eq!(sig.to_bytes(), bytes.clone());
+        }
+        if let Ok(commitment) = KeyCommitment::from_bytes(&bytes) {
+            prop_assert_eq!(commitment.to_bytes(), bytes);
         }
     }
 

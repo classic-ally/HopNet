@@ -1,6 +1,7 @@
 # hopnet-crypto fuzz targets
 
-One target per decoder: `grant`, `public_key`, `sig`. Each asserts the
+One target per decoder: `grant`, `public_key`, `sig`,
+`key_commitment`. Each asserts the
 decoder never panics and that whatever decodes re-encodes to the same bytes.
 CI covers the same properties with proptest (`src/proptests.rs`); these run
 without a time budget and need a nightly toolchain:
