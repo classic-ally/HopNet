@@ -426,6 +426,8 @@
       # on demand:
       #   nix build .#checks.x86_64-linux.upgrade-vm-test
       #   nix build .#checks.x86_64-linux.mount-upgrade-vm-test
+      #   nix build .#checks.x86_64-linux.pjdfstest-vm-test
+      #   nix build .#checks.x86_64-linux.pjdfstest-gate
       checks = forAllSystems (pkgs:
         pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           upgrade-vm-test = pkgs.testers.runNixOSTest (
@@ -436,6 +438,23 @@
           mount-upgrade-vm-test = pkgs.testers.runNixOSTest (
             import ./nix/mount-upgrade-vm-test.nix { inherit self; }
           );
+          # Issue #75: pjdfstest against a root mount on a single-seat
+          # node. The VM test only collects (TAP + summary in result/);
+          # the gate compares that with the checked-in expectations, so
+          # a failing gate leaves the data in the store to regenerate
+          # from.
+          pjdfstest-vm-test = pkgs.testers.runNixOSTest (
+            import ./nix/pjdfstest/vm-test.nix { inherit self; }
+          );
+          pjdfstest-gate = pkgs.runCommand "pjdfstest-gate" { } ''
+            if ! ${pkgs.python3}/bin/python3 -I ${./nix/pjdfstest/conformance.py} gate \
+              ${self.checks.${pkgs.stdenv.hostPlatform.system}.pjdfstest-vm-test}/pjdfstest \
+              ${./nix/pjdfstest/expectations.txt} > $out; then
+              cat $out
+              exit 1
+            fi
+            cat $out
+          '';
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux (
           # RFC-029 S2: each static artifact answers exactly the workspace
           # version (RFC-026 S1's honest bytes, checked at build time). The

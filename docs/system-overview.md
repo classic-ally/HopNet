@@ -775,7 +775,10 @@ Cross-platform desktop application providing file management and network adminis
       unbroken, RENAME_NOREPLACE honoured, dir-over-empty-dir replaces,
       ENOTEMPTY discriminated via coded 409 bodies; ships behind the
       RFC-025 release constraint (in-place ModifyItemPayload change,
-      boundary activation only). Remaining: S10 desktop
+      boundary activation only). pjdfstest conformance gate (issue
+      #75): `pjdfstest-gate` holds the mount to a checked-in
+      per-assertion baseline (3,116 of 8,792 pass; the rest by-design
+      causes, the four bugs it found fixed); not yet in CI. Remaining: S10 desktop
       polish/packaging)
 - [ ] Item metadata and symlinks
       ([RFC-030](specs/item-metadata.md), Draft 2027-01-01): mode and times

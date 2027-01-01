@@ -476,8 +476,8 @@ implements that contract. Each slice is PR-sized and lands green.
 
 Testing mirrors RFC-010: `HOPNET_EPHEMERAL_DB=1`, a test-mode route
 minting a throwaway device token, poke counters (the signal-count
-pattern); integration tests against a live mountpoint; pjdfstest subset
-later. `HOPNET_EPHEMERAL_DB=1` puts the node's whole state tree —
+pattern); integration tests against a live mountpoint; pjdfstest as a
+conformance gate (see POSIX conformance below). `HOPNET_EPHEMERAL_DB=1` puts the node's whole state tree —
 database, TLS identity and fragment store — under
 `$HOPNET_EPHEMERAL_ROOT/hopnet-<checkout>/<pid>` (see `src/paths.rs`),
 so a test node never touches the developer's real data directory. The
@@ -512,6 +512,42 @@ together as a stack:
   to the manual `#[ignore]` kernel smokes, and the only harness that
   exercises the mount against real multi-node consensus (S4 height
   determinism, S6 forwarder path)
+- **POSIX conformance** — see below
+
+### POSIX conformance (issue #75)
+
+[pjdfstest](https://github.com/pjd/pjdfstest), pinned in
+`nix/pjdfstest/default.nix`, runs every chapter against a root-owned
+mount on a single-seat node inside a NixOS VM
+(`checks.x86_64-linux.pjdfstest-vm-test`, ~15 min of tests). The
+`pjdfstest-gate` check compares the result with
+`nix/pjdfstest/expectations.txt`, which lists each test file's assertion
+count and every assertion expected to fail with its cause. Any
+difference fails the gate: an unexpected failure is a regression, an
+unexpected pass means a fix landed and the file is regenerated in the
+same change (`nix/pjdfstest/conformance.py expectations`, see its
+header), so the file's diff is the change's conformance delta.
+
+The file doubles as the mount's supported envelope. Of 8,792
+assertions, 3,116 pass. The rest, by cause:
+
+| Cause | Assertions | Status |
+|---|---|---|
+| `other-uid`: ops as a second uid hit EACCES (no `allow_other`) | 1,354 | by design: single-user mount |
+| `unsupported-type`: `mknod`, `mkfifo`, `symlink`, `link`, sockets (EPERM/ENOSYS) | 1,003 | non-goal (symlinks, hardlinks) |
+| `metadata`: mode, owner and times are synthesized, not stored | 695 | planned (exec bit + mtime) |
+| `test-check`: pjdfstest's detail-less checks, mostly ctime/mtime changes | 149 | as `metadata`; includes parent directory times not moving on entry changes |
+| `upstream-todo`: marked TODO by pjdfstest for Linux | 24 | upstream |
+| `cascade`: after an earlier failure in the same test file | 2,449 | follows the cause above it |
+| `flaky`: `open/00.t` mtime/ctime checks across an O_TRUNC; the synthesized times follow upload timing (either outcome accepted) | 2 | as `metadata` |
+
+The phase 0 run also found four mount bugs, since fixed: size and
+content read stale after close until the background upload landed;
+names over 255 bytes were not refused; fstat on an open, unlinked file
+answered ENOENT; and uploads of deleted files retried and kept their
+staging (not measured by pjdfstest). The rename matrix of issue #62 is
+covered by the 1,780 `rename` assertions that pass; every `rename`
+failure falls under the causes above.
 
 ## Open Questions
 
