@@ -10,7 +10,7 @@ use crate::attrs::DEFAULT_TTL;
 use crate::idmap::ROOT_INO;
 use crate::mock::{CallRecord, MockHandle, MockTransport};
 use crate::transport::{Height, ItemId, ItemKind, NodeTransport};
-use crate::vfs::{CoreError, Invalidation, MountCore};
+use crate::vfs::{CoreError, Invalidation, MountCore, NodeAttr};
 use crate::watch::{KernelInvalidator, Watcher};
 
 fn setup() -> (Arc<MountCore>, MockHandle) {
@@ -1020,6 +1020,71 @@ async fn dirty_handles_read_their_own_writes() {
     core.release(fh);
 }
 
+// Impact: write-back returns from close before the upload lands; until
+// it does, the node still has the old item, and a stat or reopen that
+// fell through to it saw the old size and bytes (pjdfstest truncate/
+// ftruncate, issue #75).
+// Should: report the released content's size through getattr and lookup
+// while its upload is still in flight.
+// Should: serve a reopen, and the copy-up of a new write session, from
+// the released content rather than the node's old blob.
+// Should: upload the sessions in order and drop the overlay once the
+// last upload has landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn released_content_is_visible_before_its_upload_lands() {
+    let (core, handle, _dir) = setup_writable();
+    handle.add_file_with_content(ItemId::Root, "doc.txt", b"original");
+    let node = core.lookup(ROOT_INO, "doc.txt").await.unwrap();
+    let file_size = |attr: NodeAttr| match attr.item.kind {
+        ItemKind::File { size } => size,
+        ItemKind::Folder => panic!("doc.txt is a file"),
+    };
+
+    handle.hold_uploads();
+    let fh = core.open_rw(node.ino, false).await.unwrap();
+    core.write(fh, 0, b"REWRITTEN LONGER").await.unwrap();
+    core.release(fh);
+
+    assert_eq!(file_size(core.getattr(node.ino).await.unwrap()), 16);
+    assert_eq!(
+        file_size(core.lookup(ROOT_INO, "doc.txt").await.unwrap()),
+        16
+    );
+
+    let reader = core.open(node.ino).await.unwrap();
+    assert_eq!(core.read(reader, 0, 64).await.unwrap(), b"REWRITTEN LONGER");
+    assert!(
+        core.backing_for(reader).is_none(),
+        "the node's blob is stale; no passthrough"
+    );
+    core.release(reader);
+
+    let fh = core.open_rw(node.ino, false).await.unwrap();
+    core.write(fh, 0, b"r").await.unwrap();
+    core.release(fh);
+    assert_eq!(file_size(core.getattr(node.ino).await.unwrap()), 16);
+
+    handle.release_uploads();
+    assert!(
+        wait_until(5000, || upload_records(&handle)
+            == vec![b"REWRITTEN LONGER".to_vec(), b"rEWRITTEN LONGER".to_vec()])
+        .await,
+        "both sessions upload in order, got {:?}",
+        upload_records(&handle)
+    );
+    for _ in 0..500 {
+        if core.staged_size(node.ino).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(core.staged_size(node.ino).await, None, "overlay dropped");
+    assert_eq!(file_size(core.getattr(node.ino).await.unwrap()), 16);
+    let reader = core.open(node.ino).await.unwrap();
+    assert_eq!(core.read(reader, 0, 64).await.unwrap(), b"rEWRITTEN LONGER");
+    core.release(reader);
+}
+
 // Should: make fsync block until the upload is recorded while release
 // alone returns immediately with the upload still parked.
 // Impact: the two-tier durability contract — only fsync promises
@@ -1131,6 +1196,93 @@ async fn conflict_is_detected_and_lww_proceeds() {
     core.release(fh);
 }
 
+// Impact: the gauge is issue #26's paper trail for clobbered content;
+// heights also move on renames and on this mount's own uploads, which
+// counted conflicts where no other writer existed.
+// Should not: count a conflict for a rename during the write session.
+// Should not: count a conflict for a release after an fsync on the same
+// handle, or for a session opened on content still uploading.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_uploads_and_renames_are_not_conflicts() {
+    let (core, handle, _dir) = setup_writable();
+    handle.add_file_with_content(ItemId::Root, "draft.txt", b"base");
+    let node = core.lookup(ROOT_INO, "draft.txt").await.unwrap();
+
+    let fh = core.open_rw(node.ino, false).await.unwrap();
+    core.write(fh, 0, b"one").await.unwrap();
+    core.rename(ROOT_INO, "draft.txt", ROOT_INO, "final.txt", false)
+        .await
+        .unwrap();
+    core.fsync(fh).await.unwrap();
+    core.write(fh, 0, b"two").await.unwrap();
+    core.release(fh);
+
+    handle.hold_uploads();
+    let fh = core.open_rw(node.ino, false).await.unwrap();
+    core.write(fh, 0, b"thr").await.unwrap();
+    core.release(fh);
+    handle.release_uploads();
+
+    assert!(
+        wait_until(5000, || upload_records(&handle).len() == 3).await,
+        "fsync, release and the next session each upload, got {:?}",
+        upload_records(&handle)
+    );
+    for _ in 0..500 {
+        if core.staged_size(node.ino).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(core.staged_size(node.ino).await, None, "uploads settle");
+    assert_eq!(core.conflicts(), 0, "no other writer touched the file");
+}
+
+// Impact: a failed upload retries after a backoff with the inode's
+// upload lock released; a newer release could land in between and the
+// retry would then overwrite it with older content.
+// Should: upload only the newest released content when a newer release
+// replaces one still waiting to upload.
+// Should not: upload the replaced content after the newer one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_release_replaces_a_waiting_upload() {
+    let (core, handle, dir) = setup_writable();
+    handle.add_file_with_content(ItemId::Root, "doc.txt", b"base");
+    let node = core.lookup(ROOT_INO, "doc.txt").await.unwrap();
+
+    handle.set_upload_fail(true);
+    let fh = core.open_rw(node.ino, false).await.unwrap();
+    core.write(fh, 0, b"old!").await.unwrap();
+    core.release(fh);
+    assert!(
+        wait_until(3000, || !upload_records(&handle).is_empty()).await,
+        "first attempt runs and fails"
+    );
+
+    let fh = core.open_rw(node.ino, false).await.unwrap();
+    core.write(fh, 0, b"new!").await.unwrap();
+    handle.set_upload_fail(false);
+    core.release(fh);
+
+    assert!(
+        wait_until(5000, || upload_records(&handle).last()
+            == Some(&b"new!".to_vec()))
+        .await,
+        "the newer release uploads, got {:?}",
+        upload_records(&handle)
+    );
+    // Past the replaced upload's first backoff (1 s).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let uploads = upload_records(&handle);
+    assert_eq!(
+        uploads.iter().filter(|u| u.as_slice() == b"old!").count(),
+        1,
+        "only the failed first attempt of the replaced content, got {uploads:?}"
+    );
+    assert_eq!(uploads.last().unwrap(), b"new!");
+    assert_eq!(staging_pairs(dir.path()), 0, "both staging pairs settle");
+}
+
 // Should: re-upload staging pairs left by a previous run, and park pairs
 // whose inode no longer exists under orphaned/ without deleting bytes.
 // Impact: the durability story for crash-before-upload — user data may
@@ -1148,7 +1300,7 @@ async fn recovery_uploads_leftover_staging() {
     let staged = staging
         .begin(crate::staging::StagedMeta {
             inode_id: inode_uuid,
-            base_height: 1,
+            base_blob: None,
         })
         .unwrap();
     staged
@@ -1160,7 +1312,7 @@ async fn recovery_uploads_leftover_staging() {
     let ghost = staging
         .begin(crate::staging::StagedMeta {
             inode_id: CustomUUID::new(None),
-            base_height: 1,
+            base_blob: None,
         })
         .unwrap();
     ghost.write_at(0, b"orphan bytes".to_vec()).await.unwrap();
@@ -1204,6 +1356,81 @@ async fn upload_failure_retains_staging_then_retries() {
         "retry must eventually upload"
     );
     assert!(wait_until(2000, || staging_pairs(dir.path()) == 0).await);
+}
+
+fn orphaned_pairs(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir.join("staging").join("orphaned"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("data"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+// Impact: unlink and atomic save delete files whose last upload is often
+// still in flight; that upload then retried a gone inode three times and
+// kept its pair, which the next start parked under orphaned/ (pjdfstest
+// left them by the hundred, issue #75).
+// Should: discard the content of a file this mount unlinked, or replaced
+// by a rename, once its upload finds the file gone.
+// Should: still upload the content renamed over the replaced file.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_of_locally_deleted_files_are_discarded() {
+    let (core, handle, dir) = setup_writable();
+    handle.hold_uploads();
+    let (_, fh) = core.create(ROOT_INO, "gone.txt").await.unwrap();
+    core.write(fh, 0, b"unlinked").await.unwrap();
+    core.release(fh);
+    let (_, fh) = core.create(ROOT_INO, "target.txt").await.unwrap();
+    core.write(fh, 0, b"replaced").await.unwrap();
+    core.release(fh);
+    let (_, fh) = core.create(ROOT_INO, "target.tmp").await.unwrap();
+    core.write(fh, 0, b"saved").await.unwrap();
+    core.release(fh);
+
+    core.remove(ROOT_INO, "gone.txt", false).await.unwrap();
+    core.rename(ROOT_INO, "target.tmp", ROOT_INO, "target.txt", true)
+        .await
+        .unwrap();
+    handle.release_uploads();
+
+    assert!(
+        wait_until(4000, || staging_pairs(dir.path()) == 0).await,
+        "all three pairs settle"
+    );
+    assert_eq!(
+        orphaned_pairs(dir.path()),
+        0,
+        "deleted content is discarded"
+    );
+    let target = core.lookup(ROOT_INO, "target.txt").await.unwrap();
+    let fh = core.open(target.ino).await.unwrap();
+    assert_eq!(core.read(fh, 0, 64).await.unwrap(), b"saved");
+    core.release(fh);
+}
+
+// Should: park the content of a file deleted by another writer under
+// orphaned/ as soon as its upload finds the file gone, without retrying.
+// Should not: delete those bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_of_remotely_deleted_files_are_parked() {
+    let (core, handle, dir) = setup_writable();
+    let (node, fh) = core.create(ROOT_INO, "remote.txt").await.unwrap();
+    core.write(fh, 0, b"keep me").await.unwrap();
+    handle.hold_uploads();
+    core.release(fh);
+    handle.remove(&node.item.id);
+    handle.release_uploads();
+
+    // One failed attempt, a 1 s backoff, then gone: well before the
+    // 7 s the three retries took.
+    assert!(
+        wait_until(3000, || orphaned_pairs(dir.path()) == 1).await,
+        "parked under orphaned/"
+    );
+    assert_eq!(staging_pairs(dir.path()), 0);
 }
 
 // Should: emit exactly one lookup per component and one enumerate walk

@@ -5,14 +5,14 @@
 //! transport with no kernel and no node. (Module is named `vfs` rather
 //! than `core` to avoid shadowing the `core` prelude crate.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::attrs::AttrCache;
 use crate::idmap::{IdMap, ROOT_INO};
-use crate::transport::{Height, Item, ItemId, ItemKind, NodeTransport, TransportError};
+use crate::transport::{Item, ItemId, ItemKind, NodeTransport, TransportError};
 
 /// statfs numbers refresh at most this often (node-side full-table scan).
 const STATFS_TTL: Duration = Duration::from_secs(15);
@@ -95,15 +95,18 @@ struct OpenFile {
     /// Item identity (files only reach this table, never Root).
     id: ItemId,
     ino: u64,
+    /// The node's blob at open: the snapshot, and the base a write
+    /// session's conflict detection compares against at upload.
     blob: Option<hopnet_common::CustomUUID>,
     size: u64,
-    /// Height of the item state this session is based on (conflict
-    /// detection at upload).
-    base_height: Height,
     /// Write-back state (S7): staging appears on first mutation
     /// (copy-up); `dirty` tracks unuploaded bytes.
     write: tokio::sync::Mutex<Option<crate::staging::StagedFile>>,
     dirty: std::sync::atomic::AtomicBool,
+    /// Released content still uploading when this handle opened: the
+    /// handle's snapshot instead of `blob`, which the node has not yet
+    /// replaced.
+    released: Option<crate::staging::StagedFile>,
 }
 
 pub struct MountCore {
@@ -116,8 +119,21 @@ pub struct MountCore {
     staging: Option<Arc<crate::staging::Staging>>,
     files: Mutex<HashMap<u64, Arc<OpenFile>>>,
     next_file_handle: AtomicU64,
-    /// Serializes uploads per inode across write sessions.
-    upload_locks: Mutex<HashMap<hopnet_common::CustomUUID, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes uploads per inode across write sessions; the slot
+    /// records what the last one landed.
+    upload_locks: Mutex<HashMap<hopnet_common::CustomUUID, Arc<tokio::sync::Mutex<UploadSlot>>>>,
+    /// Orders uploads by when their content was released (or fsynced):
+    /// an upload older than one already landed is skipped.
+    upload_seq: AtomicU64,
+    /// Inodes this mount deleted (unlink, or replaced by a rename) while
+    /// they had staged content: an upload finding one gone discards it,
+    /// as POSIX discards writes to an unlinked file at its last close.
+    /// Content of inodes deleted elsewhere is parked instead.
+    deleted_here: Mutex<HashSet<hopnet_common::CustomUUID>>,
+    /// Per inode, the newest content released dirty whose background
+    /// upload has not landed: getattr, lookup and open see it, not the
+    /// node's older item, until the upload finishes or gives up.
+    pending: Mutex<HashMap<u64, crate::staging::StagedFile>>,
     /// LWW conflicts observed at upload (issue #26 owns resolution).
     conflicts: AtomicU64,
     /// statfs TTL cache (S8): file managers hammer statfs, and the
@@ -126,6 +142,16 @@ pub struct MountCore {
     statfs: Mutex<StatfsState>,
     /// Daemon-mediated read count (S9 signal: passthrough bypasses it).
     reads: AtomicU64,
+}
+
+/// One inode's upload state, behind the lock that serializes its uploads.
+#[derive(Default)]
+struct UploadSlot {
+    /// Sequence number of the newest upload landed (0: none yet).
+    landed: u64,
+    /// The blob that upload produced (None for empty content): the item
+    /// carrying it is this mount's own write, not another writer's.
+    blob: Option<hopnet_common::CustomUUID>,
 }
 
 #[derive(Default)]
@@ -148,6 +174,9 @@ impl MountCore {
             files: Mutex::new(HashMap::new()),
             next_file_handle: AtomicU64::new(1),
             upload_locks: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            upload_seq: AtomicU64::new(1),
+            deleted_here: Mutex::new(HashSet::new()),
             conflicts: AtomicU64::new(0),
             statfs: Mutex::new(StatfsState::default()),
             reads: AtomicU64::new(0),
@@ -205,15 +234,33 @@ impl MountCore {
             None => Err(CoreError::NotFound),
             Some(item) => {
                 self.attrs.insert(item.clone());
-                Ok(NodeAttr {
+                let node = NodeAttr {
                     ino: self.ids.ino(&item.id),
                     item,
-                })
+                };
+                Ok(self.with_staged_size(node).await)
             }
         }
     }
 
+    /// The node's item, with the size of any staged content not yet
+    /// uploaded (a dirty session or a pending upload).
     pub async fn getattr(&self, ino: u64) -> Result<NodeAttr, CoreError> {
+        let node = self.node_attr(ino).await?;
+        Ok(self.with_staged_size(node).await)
+    }
+
+    async fn with_staged_size(&self, mut node: NodeAttr) -> NodeAttr {
+        if let ItemKind::File { size } = &mut node.item.kind {
+            if let Some(staged) = self.staged_size(node.ino).await {
+                *size = staged;
+            }
+        }
+        node
+    }
+
+    /// The node's item as last fetched, without staged content.
+    async fn node_attr(&self, ino: u64) -> Result<NodeAttr, CoreError> {
         let id = self.ids.get(ino).ok_or(CoreError::NotFound)?;
         if let Some(item) = self.attrs.get(&id) {
             return Ok(NodeAttr { ino, item });
@@ -315,11 +362,22 @@ impl MountCore {
     }
 
     async fn open_inner(&self, ino: u64, _truncate: bool) -> Result<u64, CoreError> {
-        let attr = self.getattr(ino).await?;
-        let size = match attr.item.kind {
+        let attr = self.node_attr(ino).await?;
+        let mut size = match attr.item.kind {
             ItemKind::Folder => return Err(CoreError::IsADirectory),
             ItemKind::File { size } => size,
         };
+        let released = self
+            .pending
+            .lock()
+            .expect("pending table poisoned")
+            .get(&ino)
+            .cloned();
+        if let Some(staged) = &released {
+            size = staged
+                .size()
+                .map_err(|e| CoreError::Staging(e.to_string()))?;
+        }
         let fh = self.next_file_handle.fetch_add(1, Ordering::Relaxed);
         self.files.lock().expect("file table poisoned").insert(
             fh,
@@ -328,9 +386,9 @@ impl MountCore {
                 ino,
                 blob: attr.item.blob.clone(),
                 size,
-                base_height: attr.item.height,
                 write: tokio::sync::Mutex::new(None),
                 dirty: std::sync::atomic::AtomicBool::new(false),
+                released,
             }),
         );
         Ok(fh)
@@ -353,13 +411,13 @@ impl MountCore {
 
     /// Passthrough eligibility (S9): the handle's snapshot blob, IF the
     /// cache holds it complete right now. `None` for empty files (no
-    /// blob), dirty handles (staged bytes must stay daemon-served), or
-    /// any missing/in-flight segment. No hydration here — the RFC's
+    /// blob), dirty handles and handles on a pending upload (staged bytes
+    /// must stay daemon-served), or any missing/in-flight segment. No hydration here — the RFC's
     /// "subsequent open" semantics: a cold first open stays
     /// daemon-mediated and completes the bitmap as it reads.
     pub fn backing_for(&self, fh: u64) -> Option<crate::cache::Backing> {
         let state = self.handle(fh).ok()?;
-        if state.dirty.load(Ordering::Acquire) {
+        if state.dirty.load(Ordering::Acquire) || state.released.is_some() {
             return None;
         }
         let blob = state.blob.as_ref()?;
@@ -367,7 +425,8 @@ impl MountCore {
     }
 
     /// Read from an open handle. Dirty handles serve staged bytes
-    /// (read-your-writes); otherwise the snapshot blob via the cache.
+    /// (read-your-writes); otherwise the snapshot: released content
+    /// still uploading, or the blob via the cache.
     pub async fn read(&self, fh: u64, offset: u64, len: u64) -> Result<Vec<u8>, CoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let state = self.handle(fh)?;
@@ -379,6 +438,12 @@ impl MountCore {
                     .await
                     .map_err(|e| CoreError::Staging(e.to_string()));
             }
+        }
+        if let Some(released) = &state.released {
+            return released
+                .read_at(offset, len)
+                .await
+                .map_err(|e| CoreError::Staging(e.to_string()));
         }
         let Some(blob) = state.blob.clone() else {
             return Ok(Vec::new());
@@ -415,14 +480,32 @@ impl MountCore {
         let staged = staging
             .begin(crate::staging::StagedMeta {
                 inode_id: inode_id.clone(),
-                base_height: state.base_height,
+                base_blob: state.blob.clone(),
             })
             .map_err(|e| CoreError::Staging(e.to_string()))?;
 
         // Copy-up: whole-file (the substrate's whole-blob-rewrite
         // semantic; deltas are issue #25).
         if !truncate && state.size > 0 {
-            if let Some(blob) = &state.blob {
+            if let Some(released) = &state.released {
+                const COPY_CHUNK: u64 = 4 * 1024 * 1024;
+                let mut offset = 0u64;
+                while offset < state.size {
+                    let chunk = released
+                        .read_at(offset, COPY_CHUNK)
+                        .await
+                        .map_err(|e| CoreError::Staging(e.to_string()))?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let advanced = chunk.len() as u64;
+                    staged
+                        .write_at(offset, chunk)
+                        .await
+                        .map_err(|e| CoreError::Staging(e.to_string()))?;
+                    offset += advanced;
+                }
+            } else if let Some(blob) = &state.blob {
                 let cache = self.cache.as_ref().ok_or_else(|| {
                     CoreError::Cache(crate::cache::CacheError::Io(
                         "no cache attached".to_string(),
@@ -488,7 +571,8 @@ impl MountCore {
     }
 
     /// Staged-size overlay for getattr: the freshest size the kernel
-    /// should see while a write session is dirty.
+    /// should see while a write session is dirty or its released
+    /// content is still uploading.
     pub async fn staged_size(&self, ino: u64) -> Option<u64> {
         let handles: Vec<Arc<OpenFile>> = self
             .files
@@ -506,7 +590,13 @@ impl MountCore {
                 }
             }
         }
-        None
+        let pending = self
+            .pending
+            .lock()
+            .expect("pending table poisoned")
+            .get(&ino)
+            .cloned();
+        pending.and_then(|staged| staged.size().ok())
     }
 
     /// The strict tier: upload the staged content NOW and return only on
@@ -521,7 +611,8 @@ impl MountCore {
             return Ok(());
         };
         drop(write);
-        self.upload_staged(&staged).await?;
+        let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
+        self.upload_staged(&staged, seq).await?;
         state
             .dirty
             .store(false, std::sync::atomic::Ordering::Release);
@@ -544,19 +635,45 @@ impl MountCore {
             });
             return;
         }
+        // Publish the released content as pending before returning, so a
+        // stat or open right after close sees it. The handle is out of
+        // the table, so only a staged_size that found it just before
+        // can hold the lock; then the task publishes it instead.
+        let published = state
+            .write
+            .try_lock()
+            .ok()
+            .and_then(|write| write.as_ref().cloned());
+        if let Some(staged) = &published {
+            self.set_pending(state.ino, staged);
+        }
+        let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
         let this = self.clone();
         tokio::spawn(async move {
-            let write = state.write.lock().await;
-            let Some(staged) = write.as_ref().cloned() else {
-                return;
+            let staged = match published {
+                Some(staged) => staged,
+                None => {
+                    let write = state.write.lock().await;
+                    let Some(staged) = write.as_ref().cloned() else {
+                        return;
+                    };
+                    drop(write);
+                    this.set_pending(state.ino, &staged);
+                    staged
+                }
             };
-            drop(write);
             // Bounded retries; failures leave the durable pair for the
             // next recovery scan.
             for attempt in 0..3u32 {
-                match this.upload_staged(&staged).await {
+                match this.upload_staged(&staged, seq).await {
                     Ok(()) => {
                         staged.finish();
+                        this.clear_pending(state.ino, &staged);
+                        return;
+                    }
+                    Err(CoreError::NotFound) => {
+                        this.settle_deleted(&staged);
+                        this.clear_pending(state.ino, &staged);
                         return;
                     }
                     Err(e) => {
@@ -566,30 +683,111 @@ impl MountCore {
                 }
             }
             tracing::error!("background upload gave up; staging retained for recovery");
+            this.clear_pending(state.ino, &staged);
         });
     }
 
+    /// The upload found its inode gone: discard the content if this
+    /// mount deleted it, park it under orphaned/ otherwise.
+    fn settle_deleted(&self, staged: &crate::staging::StagedFile) {
+        let inode_id = &staged.meta.inode_id;
+        let here = self
+            .deleted_here
+            .lock()
+            .expect("deleted set poisoned")
+            .remove(inode_id);
+        if here {
+            tracing::debug!(inode = %inode_id, "file deleted through this mount; staged content discarded");
+            staged.finish();
+        } else {
+            tracing::error!(
+                inode = %inode_id,
+                "staged content's inode was deleted elsewhere; parking under orphaned/"
+            );
+            staged.orphan();
+        }
+    }
+
+    /// Note a deletion through this mount, if the inode has staged
+    /// content an upload could still find gone.
+    fn note_deleted(&self, id: &ItemId) {
+        let ItemId::Inode(uuid) = id else {
+            return;
+        };
+        let Some(ino) = self.ids.peek(id) else {
+            return;
+        };
+        let staged = self
+            .pending
+            .lock()
+            .expect("pending table poisoned")
+            .contains_key(&ino)
+            || self
+                .files
+                .lock()
+                .expect("file table poisoned")
+                .values()
+                .any(|f| f.ino == ino);
+        if staged {
+            self.deleted_here
+                .lock()
+                .expect("deleted set poisoned")
+                .insert(uuid.clone());
+        }
+    }
+
+    fn set_pending(&self, ino: u64, staged: &crate::staging::StagedFile) {
+        self.pending
+            .lock()
+            .expect("pending table poisoned")
+            .insert(ino, staged.clone());
+    }
+
+    /// Drop `staged` from the pending table once its upload is settled,
+    /// unless a newer release has replaced it there.
+    fn clear_pending(&self, ino: u64, staged: &crate::staging::StagedFile) {
+        let mut pending = self.pending.lock().expect("pending table poisoned");
+        if pending.get(&ino).is_some_and(|p| p.same_pair(staged)) {
+            pending.remove(&ino);
+        }
+    }
+
     /// Upload one staged file's content (shared by fsync, release, and
-    /// recovery). Per-inode lock serializes concurrent sessions.
-    async fn upload_staged(&self, staged: &crate::staging::StagedFile) -> Result<(), CoreError> {
+    /// recovery). Per-inode lock serializes concurrent sessions; `seq`
+    /// orders them, and content older than an upload already landed is
+    /// skipped (Ok) rather than written back over it.
+    async fn upload_staged(
+        &self,
+        staged: &crate::staging::StagedFile,
+        seq: u64,
+    ) -> Result<(), CoreError> {
         let inode_id = staged.meta.inode_id.clone();
         let lock = {
             let mut locks = self.upload_locks.lock().expect("upload locks poisoned");
             locks
                 .entry(inode_id.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(UploadSlot::default())))
                 .clone()
         };
-        let _guard = lock.lock().await;
+        let mut slot = lock.lock().await;
+        if slot.landed > seq {
+            tracing::debug!(inode = %inode_id, "newer content already uploaded; skipping");
+            return Ok(());
+        }
 
-        // Conflict detection (LWW per RFC; rollback is issue #26).
+        // Conflict detection (LWW per RFC; rollback is issue #26): the
+        // content changed since the session's base, and not by this
+        // mount. Heights would also count renames and our own uploads.
         match self.transport.item(ItemId::Inode(inode_id.clone())).await {
-            Ok(Some(current)) if current.height > staged.meta.base_height => {
+            Ok(Some(current))
+                if current.blob != staged.meta.base_blob
+                    && !(slot.landed > 0 && current.blob == slot.blob) =>
+            {
                 self.conflicts.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     inode = %inode_id,
-                    base = staged.meta.base_height,
-                    current = current.height,
+                    base = ?staged.meta.base_blob,
+                    current = ?current.blob,
                     "remote modification during local write session — last writer wins (issue #26)"
                 );
             }
@@ -607,6 +805,8 @@ impl MountCore {
             .update_content(inode_id, size, staged.byte_source())
             .await
             .map_err(CoreError::Transport)?;
+        slot.landed = seq;
+        slot.blob = mutated.item.as_ref().and_then(|item| item.blob.clone());
         if let Some(item) = mutated.item {
             self.attrs.insert(item);
         }
@@ -622,7 +822,8 @@ impl MountCore {
         };
         for recovered in staging.scan() {
             let staged = recovered.staged;
-            match self.upload_staged(&staged).await {
+            let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
+            match self.upload_staged(&staged, seq).await {
                 Ok(()) => {
                     tracing::info!(inode = %staged.meta.inode_id, "recovered staged upload");
                     staged.finish();
@@ -765,6 +966,7 @@ impl MountCore {
             .map_err(|e| Self::map_rename_err(replace, e))?;
         self.attrs.invalidate(&child.id);
         if let Some(occupant_id) = occupant_id {
+            self.note_deleted(&occupant_id);
             self.attrs.invalidate(&occupant_id);
         }
         if let Some(item) = mutated.item {
@@ -797,6 +999,7 @@ impl MountCore {
                 TransportError::Conflict(_) => CoreError::NotEmpty,
                 other => CoreError::Transport(other),
             })?;
+        self.note_deleted(&child.id);
         self.attrs.invalidate(&child.id);
         Ok(())
     }

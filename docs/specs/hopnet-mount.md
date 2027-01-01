@@ -298,13 +298,25 @@ Per-blob sparse files in `$XDG_CACHE_HOME/hopnet/content/{blob_id}`.
   - `release()` (close) kicks a background upload and returns; the file
     stays readable locally from staging (read-your-writes); durable
     staging means a crash before upload completes loses nothing
+  - until the upload lands, getattr/lookup report the released size and
+    a reopen reads (and copies up from) the released content, not the
+    node's older item
+  - an upload that finds its file deleted settles at once: content of a
+    file this mount unlinked or replaced by a rename is discarded (POSIX:
+    writes to an unlinked file die with it); content of a file deleted
+    elsewhere is parked under `orphaned/`, never deleted
   - `fsync()` is the strict barrier: returns only after upload complete
     AND the modify transaction is decided by consensus
   - matches the POSIX contract — only fsync promises persistence — and
     avoids serializing bulk copies on per-file consensus rounds
 - conflict policy — LWW + height-based rollback (no conflict copies):
-  - detection: staged-base height vs current item height at upload time;
-    always detected and logged
+  - detection: the session's base blob vs the item's blob at upload
+    time, unless that blob is this mount's own last upload; always
+    detected and logged. Content, not height: heights also move on
+    renames and on the mount's own earlier uploads (fsync, then close)
+  - ordering: uploads carry the order their content was released or
+    fsynced in, and one older than an upload already landed is skipped,
+    so a retry after its backoff cannot write older content back
   - clobbered content is the inode's content at a prior consensus
     height; rollback/restore is provided by version-aware GC + blob
     retention (issue #26, an RFC-002 slice)

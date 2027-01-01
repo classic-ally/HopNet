@@ -173,15 +173,9 @@ impl Filesystem for HopFs {
         let core = self.core.clone();
         let attr_of = self.attr_of();
         self.rt.spawn(async move {
+            // The core overlays staged sizes (dirty or still uploading).
             match core.getattr(ino.0).await {
-                Ok(node) => {
-                    let mut attr = attr_of(&node);
-                    // Dirty write sessions overlay the freshest size.
-                    if let Some(staged) = core.staged_size(ino.0).await {
-                        attr.size = staged;
-                    }
-                    reply.attr(&KERNEL_TTL, &attr);
-                }
+                Ok(node) => reply.attr(&KERNEL_TTL, &attr_of(&node)),
                 Err(e) => reply.error(errno(&e)),
             }
         });
@@ -415,13 +409,7 @@ impl Filesystem for HopFs {
                 }
             }
             match core.getattr(ino.0).await {
-                Ok(node) => {
-                    let mut attr = attr_of(&node);
-                    if let Some(staged) = core.staged_size(ino.0).await {
-                        attr.size = staged;
-                    }
-                    reply.attr(&KERNEL_TTL, &attr);
-                }
+                Ok(node) => reply.attr(&KERNEL_TTL, &attr_of(&node)),
                 Err(e) => reply.error(errno(&e)),
             }
         });

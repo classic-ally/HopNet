@@ -1353,3 +1353,146 @@ async fn passthrough_smoke_against_live_node() {
 
     drop(session);
 }
+
+/// Poll until `name` under the root holds exactly `expected` on the node.
+/// On timeout, the error names the last state seen (absent, size, wrong
+/// bytes) so a failure says whether content is missing, stale or short.
+async fn wait_for_root_content(
+    transport: &HttpTransport,
+    name: &str,
+    expected: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = String::from("never looked");
+    while tokio::time::Instant::now() < deadline {
+        match transport.lookup(ItemId::Root, name.to_string()).await {
+            Ok(Some(item)) => {
+                let ItemKind::File { size } = item.kind else {
+                    return Err(format!("{name} is not a file"));
+                };
+                match item.blob {
+                    Some(blob) if size == expected.len() as u64 => {
+                        let bytes = transport
+                            .read_blob(blob, 0, size)
+                            .await
+                            .map_err(|e| format!("read {name}: {e}"))?;
+                        if bytes == expected {
+                            return Ok(());
+                        }
+                        last = format!("{size} bytes, wrong content");
+                    }
+                    blob => last = format!("{size} bytes, blob present: {}", blob.is_some()),
+                }
+            }
+            Ok(None) => last = "absent".to_string(),
+            Err(e) => last = format!("lookup error: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(format!(
+        "{name}: expected {} bytes, last saw {last}",
+        expected.len()
+    ))
+}
+
+// Impact: atomic save (write a temp file, close, rename it into place) is
+// how editors, rsync and package managers replace files. close() returns
+// before the background upload lands, so the rename races an upload that
+// addresses the inode by id; pjdfstest's phase 0 run (issue #75) logged
+// uploads giving up with "not found" around renames.
+// Should: leave a file renamed straight after close holding the bytes
+// written before close.
+// Should: leave the destination of a replacing rename (an atomic save over
+// an existing file) holding the new bytes, not the old ones or nothing.
+// Should: upload a file renamed while still open to its new name once it
+// is closed.
+// Should not: count any of these renames as a write conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_after_close_keeps_the_pending_upload() {
+    let node = boot_node().await;
+    let (api_key, _jwt) = provision(&node).await;
+    let transport = std::sync::Arc::new(HttpTransport::new(&node.base(), &api_key).unwrap());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let staging = std::sync::Arc::new(
+        hopnet_mount::staging::Staging::new(dir.path().join("staging")).expect("staging"),
+    );
+    let core = std::sync::Arc::new(
+        hopnet_mount::vfs::MountCore::new(transport.clone(), Duration::from_secs(1))
+            .with_staging(staging),
+    );
+    let root = hopnet_mount::idmap::ROOT_INO;
+
+    // Large enough that the upload is still in flight when the rename
+    // lands; the assertions hold whichever of the two finishes first.
+    const CHUNK: usize = 1024 * 1024;
+    let payload: Vec<u8> = (0..8 * CHUNK).map(|i| (i % 251) as u8).collect();
+
+    // Plain rename straight after close.
+    let (_, fh) = core
+        .create(root, "plain.tmp")
+        .await
+        .expect("create plain.tmp");
+    for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+        core.write(fh, (i * CHUNK) as u64, chunk)
+            .await
+            .expect("write plain.tmp");
+    }
+    core.release(fh);
+    core.rename(root, "plain.tmp", root, "plain.txt", true)
+        .await
+        .expect("rename plain.tmp -> plain.txt");
+
+    // Atomic save over an existing, durable file.
+    let (_, fh) = core
+        .create(root, "target.txt")
+        .await
+        .expect("create target.txt");
+    core.write(fh, 0, b"old contents")
+        .await
+        .expect("write target.txt");
+    core.fsync(fh).await.expect("fsync target.txt");
+    core.release(fh);
+    let (_, fh) = core
+        .create(root, "target.tmp")
+        .await
+        .expect("create target.tmp");
+    for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+        core.write(fh, (i * CHUNK) as u64, chunk)
+            .await
+            .expect("write target.tmp");
+    }
+    core.release(fh);
+    core.rename(root, "target.tmp", root, "target.txt", true)
+        .await
+        .expect("rename target.tmp -> target.txt");
+
+    // Rename while still open: the upload can only start after the rename,
+    // the ordering the two cases above leave to timing.
+    let (_, fh) = core
+        .create(root, "open.tmp")
+        .await
+        .expect("create open.tmp");
+    for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+        core.write(fh, (i * CHUNK) as u64, chunk)
+            .await
+            .expect("write open.tmp");
+    }
+    core.rename(root, "open.tmp", root, "open.txt", true)
+        .await
+        .expect("rename open.tmp -> open.txt");
+    core.release(fh);
+
+    let timeout = Duration::from_secs(60);
+    let plain = wait_for_root_content(&transport, "plain.txt", &payload, timeout).await;
+    let atomic = wait_for_root_content(&transport, "target.txt", &payload, timeout).await;
+    let open = wait_for_root_content(&transport, "open.txt", &payload, timeout).await;
+    assert!(
+        plain.is_ok() && atomic.is_ok() && open.is_ok(),
+        "pending upload lost across rename: plain={plain:?} atomic-save={atomic:?} \
+         renamed-while-open={open:?}"
+    );
+    // A rename bumps the item's height but not its content: whichever
+    // ordering ran, no upload may count it as another writer's.
+    assert_eq!(core.conflicts(), 0, "a rename is not a content conflict");
+}

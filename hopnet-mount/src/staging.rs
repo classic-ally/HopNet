@@ -10,7 +10,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::transport::Height;
 use hopnet_common::CustomUUID;
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +18,11 @@ pub struct StagedMeta {
     /// The node inode this content belongs to (files are created empty
     /// on the node BEFORE content stages, so this always exists).
     pub inode_id: CustomUUID,
-    /// The item height the write session was based on — conflict
-    /// detection compares this against the item at upload time.
-    pub base_height: Height,
+    /// The blob the write session was based on (None for an empty
+    /// file) — conflict detection compares it with the item's blob at
+    /// upload time. Pairs staged before this field existed read None.
+    #[serde(default)]
+    pub base_blob: Option<CustomUUID>,
 }
 
 pub struct Staging {
@@ -153,6 +154,11 @@ impl StagedFile {
 
     pub fn size(&self) -> std::io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    /// Whether both handles are the same staging pair.
+    pub fn same_pair(&self, other: &StagedFile) -> bool {
+        self.id == other.id
     }
 
     /// Streaming read of the whole staged content for upload.
