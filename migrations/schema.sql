@@ -116,6 +116,16 @@ CREATE TABLE user_roots (
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
 
+CREATE TABLE key_commitments (
+    subject_kind     TEXT NOT NULL,    -- 'user' or 'node'
+    subject_id       INTEGER NOT NULL, -- user_id or node_id
+    generation       INTEGER NOT NULL, -- of the key it was signed with (user_keys, node_keys)
+    commitment       BLOB NOT NULL,    -- canonical KeyCommitment (two suites, hash)
+    committed_height INTEGER NOT NULL, -- one made after Ed25519 falls proves nothing
+
+    PRIMARY KEY (subject_kind, subject_id, generation)
+);
+
 CREATE TABLE metrics (
                 from_node       INTEGER NOT NULL,
                 to_node         INTEGER NOT NULL,

@@ -582,6 +582,7 @@ mod leave_tests {
             payload: &payload,
             submitter_node: submitter,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -624,6 +625,7 @@ mod leave_tests {
             payload: &payload,
             submitter_node: 3,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -714,6 +716,7 @@ mod leave_tests {
             payload: &payload,
             submitter_node: 1,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -802,6 +805,7 @@ mod genesis_tests {
             payload: &encoded,
             submitter_node: 0,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -888,6 +892,7 @@ mod vote_out_tests {
             payload: &payload,
             submitter_node: submitter,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -1026,6 +1031,7 @@ mod activation_batch_tests {
             payload: &payload,
             submitter_node: submitter,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;

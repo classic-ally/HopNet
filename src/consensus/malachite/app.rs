@@ -776,6 +776,7 @@ pub(crate) fn build_value_with_budget(
                         payload: &tx.rpc.payload,
                         submitter_node: tx.submitter_node(),
                         user_id: tx.user_id(),
+                        user_key: tx.user_key(),
                     };
                     let notifier = crate::handlers::HostNotifier {
                         test_mode: app_state.test_mode,

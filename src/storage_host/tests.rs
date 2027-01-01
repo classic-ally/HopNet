@@ -535,6 +535,7 @@ mod lifecycle_handlers {
             payload,
             submitter_node: 1,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -648,6 +649,7 @@ mod lifecycle_handlers {
             payload,
             submitter_node: 1,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -739,6 +741,7 @@ mod lifecycle_handlers {
             payload: &payload,
             submitter_node: 1,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;

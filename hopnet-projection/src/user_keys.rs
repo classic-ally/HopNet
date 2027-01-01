@@ -138,6 +138,33 @@ pub fn kem_keys(conn: &Connection, user_id: i32) -> Result<Vec<KemKey>, Database
     .map_err(|e| recall("kem keys", user_id, &e))
 }
 
+/// The id and generation of a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigKey {
+    pub generation: u32,
+    pub key_id: KeyId,
+}
+
+/// The live key `user_id` signs with since their last passphrase change. None =
+/// unknown user.
+pub fn newest_sig_key(conn: &Connection, user_id: i32) -> Result<Option<SigKey>, DatabaseError> {
+    conn.prepare_cached(
+        "SELECT generation, key_id FROM user_keys
+         WHERE user_id = ?1 AND purpose = 'sig' AND revoked_height IS NULL
+         ORDER BY generation DESC LIMIT 1",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([user_id], |r| {
+            Ok(SigKey {
+                generation: r.get(0)?,
+                key_id: r.get(1)?,
+            })
+        })
+        .optional()
+    })
+    .map_err(|e| recall("sig key", user_id, &e))
+}
+
 /// Whose `kem` key `key` is, and of which generation.
 pub fn kem_key_owner(conn: &Connection, key: &KeyId) -> Result<Option<(i32, u32)>, DatabaseError> {
     conn.prepare_cached(

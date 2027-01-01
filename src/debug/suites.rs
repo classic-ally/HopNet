@@ -2,6 +2,8 @@
 //!
 //! `GET /api/debug/suites` (owner only) reports, from the replicated tables:
 //! - `classical_users`: who has yet to change their passphrase;
+//! - `uncommitted_users`, `uncommitted_nodes`: who has no commitment to the
+//!   keys they will sign with (Phase 4b);
 //! - `classical_groups`: how many libraries, or the mesh itself, seal to an
 //!   X25519 key;
 //! - `grants`: stored grants by holder, those under X25519 and those under
@@ -23,7 +25,7 @@ use hopnet_storage::groups;
 use rusqlite::Connection;
 
 use crate::AppState;
-use crate::db::DatabaseError;
+use crate::db::{DatabaseError, commitments};
 
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 struct Grants {
@@ -34,6 +36,8 @@ struct Grants {
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct SuitesReport {
     classical_users: Vec<String>,
+    uncommitted_users: Vec<String>,
+    uncommitted_nodes: Vec<String>,
     classical_groups: usize,
     grants: BTreeMap<&'static str, Grants>,
 }
@@ -86,6 +90,8 @@ pub(crate) fn report(conn: &Connection) -> Result<SuitesReport, DatabaseError> {
     }
     Ok(SuitesReport {
         classical_users,
+        uncommitted_users: commitments::uncommitted_users(conn)?,
+        uncommitted_nodes: commitments::uncommitted_nodes(conn)?,
         classical_groups,
         grants,
     })

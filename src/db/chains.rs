@@ -28,6 +28,11 @@ pub static IDENTITY_CHAIN: Chain = Chain {
             include_str!("../../migrations/identity/0001_schema_ordinals.sql"),
         ),
         Step::rust(2, "keys", step_0002_keys::keys),
+        Step::sql(
+            3,
+            "key_commitments",
+            include_str!("../../migrations/identity/0003_key_commitments.sql"),
+        ),
     ],
 };
 
@@ -1724,6 +1729,25 @@ mod tests {
             .unwrap();
         assert!(nodes > 0);
         assert_eq!(keys, 2 * nodes);
+    }
+
+    // Impact: 2026.12.3 and 2026.12.4 sealed identity@2; a joiner or straggler
+    // holding one must still build it, and every user and node commits after.
+    // Should: resolve an identity@2 artifact to the frozen v2 spec at
+    // ordinal 2, build and verify it against its own hash, keep every key, and
+    // leave key_commitments there and empty after step 0003.
+    #[test]
+    fn identity_v2_artifact_builds_against_its_own_hash() {
+        let built = build_module_artifact(&crate::db::snapshot::PRE_COMMITMENTS_IDENTITY_SECTION);
+        let counts: (i64, i64, i64) = built
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM node_keys), (SELECT COUNT(*) FROM user_keys),
+                        (SELECT COUNT(*) FROM key_commitments)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (4, 2, 0));
     }
 
     // Impact: 2026.10.14 to 2026.12.2 sealed drive@1, whose pending

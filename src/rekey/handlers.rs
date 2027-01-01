@@ -16,6 +16,7 @@ use crate::db::{DatabaseError, roots};
 use crate::handlers::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 
 pub const TX_FUNCTIONS: &[&str] = &[
+    super::commit::COMMIT_PQ_KEYS,
     "create_root_generation",
     "grant_rewrap",
     "mesh_rotate_key",

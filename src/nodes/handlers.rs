@@ -114,6 +114,7 @@ mod tests {
             payload: &payload,
             submitter_node: 0,
             user_id: Some(user_id),
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;
@@ -215,6 +216,7 @@ mod tests {
             payload: &payload,
             submitter_node: 0,
             user_id: None,
+            user_key: None,
         };
         let notifier = NullNotifier;
         let scheduler = NullScheduler;

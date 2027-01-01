@@ -30,6 +30,8 @@ pub enum AttestationOutcome {
 pub struct UpgradeTickReport {
     pub polled_provider: bool,
     pub attestation: AttestationOutcome,
+    /// Whether the mesh has this node's commitment to its post-quantum keys.
+    pub keys_committed: bool,
 }
 
 /// Poll the configured provider (if any) into UpgradeState.last. Skipped
@@ -257,13 +259,16 @@ pub async fn run_version_attestation(app_state: &AppState) -> AttestationOutcome
     }
 }
 
-/// One full tick: provider poll + attestation reconcile.
+/// One full tick: provider poll, then the version attestation and the key
+/// commitment reconciled.
 pub async fn run_upgrade_tick(app_state: &AppState) -> UpgradeTickReport {
     let polled_provider = poll_provider(app_state).await;
     let attestation = run_version_attestation(app_state).await;
+    let keys_committed = crate::rekey::commit::commit_node_keys(app_state).await;
     UpgradeTickReport {
         polled_provider,
         attestation,
+        keys_committed,
     }
 }
 
@@ -276,14 +281,16 @@ pub async fn handle_upgrade_tick(
 ) -> Result<(), Error> {
     let report = run_upgrade_tick(&data).await;
     tracing::info!(
-        "upgrade tick: polled_provider={} attestation={:?}",
+        "upgrade tick: polled_provider={} attestation={:?} keys_committed={}",
         report.polled_provider,
-        report.attestation
+        report.attestation,
+        report.keys_committed
     );
     Ok(())
 }
 
-/// Boot task: attest as soon as the node can, then get out of the way.
+/// Boot task: attest, and commit to the node's post-quantum keys, as soon as
+/// the node can, then get out of the way.
 /// Covers both a restarted node (node_id preset) and a fresh one
 /// (setup/join sets node_id mid-loop); the 15s cadence lands the first
 /// attestation within seconds of mesh formation — which is also what
@@ -297,14 +304,16 @@ pub async fn attest_until_converged(app_state: AppState) {
     // only when a newer release is already out, which the tick would run
     // anyway); in test mode without a release URL it returns at once.
     poll_provider(&app_state).await;
+    let mut committed = false;
     for _ in 0..240 {
+        committed = committed || crate::rekey::commit::commit_node_keys(&app_state).await;
         match run_version_attestation(&app_state).await {
-            AttestationOutcome::Converged => return,
-            AttestationOutcome::Submitted | AttestationOutcome::NotReady => {}
+            AttestationOutcome::Converged if committed => return,
+            _ => {}
         }
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     }
-    tracing::warn!("boot version attestation never converged; cron will keep trying");
+    tracing::warn!("boot attestations never converged; cron will keep trying");
 }
 
 #[cfg(test)]

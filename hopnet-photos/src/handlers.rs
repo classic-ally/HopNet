@@ -1476,6 +1476,7 @@ mod tests {
             payload,
             submitter_node: 0,
             user_id,
+            user_key: None,
         };
         handler.process(&meta, false, &ctx("/tmp/fragments"), &tx)
     }
@@ -1494,6 +1495,7 @@ mod tests {
             payload,
             submitter_node: 0,
             user_id,
+            user_key: None,
         };
         handler
             .process(&meta, true, &ctx("/tmp/fragments"), &tx)

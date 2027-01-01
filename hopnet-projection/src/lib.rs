@@ -22,6 +22,7 @@ pub use host::{
     BoxFuture, SessionAccess, SessionError, TxGateway, TxSigner, TxSpec, TxSubmitError, UserSession,
 };
 
+use hopnet_crypto::KeyId;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
@@ -141,6 +142,9 @@ pub struct TxMeta<'a> {
     pub submitter_node: i32,
     /// Authenticated user, when the transaction is user-signed.
     pub user_id: Option<i32>,
+    /// The key of theirs that signed it: any live one may. None on the v1
+    /// format, which does not name it.
+    pub user_key: Option<KeyId>,
 }
 
 /// Host-provided post-apply side effects. Fire-and-forget — the host owns

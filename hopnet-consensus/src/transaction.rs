@@ -343,6 +343,15 @@ impl Transaction {
         }
     }
 
+    /// The key a user operation was signed with. None for a node's own, and on
+    /// format 1, which does not name it.
+    pub fn user_key(&self) -> Option<KeyId> {
+        match &self.auth {
+            TxAuth::V1 { .. } => None,
+            TxAuth::V2 { authority, .. } => authority.as_ref().map(|a| a.key_id),
+        }
+    }
+
     /// Whether the signatures bind the chain and the nonce. Format 1 does
     /// not: a new block or a forward carrying it is refused.
     pub fn is_chain_bound(&self) -> bool {

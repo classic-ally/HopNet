@@ -10,6 +10,7 @@ pub use {
 pub use hopnet_common::CustomUUID;
 
 pub mod chains;
+pub mod commitments;
 pub mod consensus;
 pub mod debug;
 pub mod devices;

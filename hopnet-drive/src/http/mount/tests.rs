@@ -116,6 +116,7 @@ impl TxGateway for ApplyTx {
                         crate::host::TxSigner::User(uid) => Some(uid),
                         crate::host::TxSigner::Node => None,
                     },
+                    user_key: None,
                 };
                 let ctx = hopnet_projection::HandlerCtx {
                     fragments_dir: &self.fragments_dir,

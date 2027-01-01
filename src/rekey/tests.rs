@@ -41,6 +41,7 @@ pub(super) fn process_bytes(
         payload,
         submitter_node: 1,
         user_id: Some(user_id),
+        user_key: None,
     };
     let ctx = HandlerCtx {
         fragments_dir: "",

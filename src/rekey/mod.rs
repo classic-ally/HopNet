@@ -4,10 +4,9 @@
 //! Only a session holds the keys, so the worker lives as long as the user has
 //! one: it is started with the session, takes its keys from the session store
 //! on every pass, and ends when the session is gone. Each pass derives its
-//! work from the database, and only how long a generation has been empty is
-//! remembered between passes, so a
-//! crash, a rejected transaction, or the same user signed in on another node
-//! costs a repeated batch at most.
+//! work from the database, and remembers only how long a generation has been
+//! empty, and that its commitment is in. So a crash, a rejected transaction, or
+//! the same user signed in on another node costs a repeated batch at most.
 //!
 //! Lanes:
 //! - **Grants** to a key that has a newer generation move to the newest, in
@@ -15,7 +14,9 @@
 //! - **Retirement** of a generation nothing is sealed to any more.
 //! - **Photo library access** follows membership ([`crate::photos::converge`]).
 //! - **The mesh key** is replaced once every user could open a stronger one.
+//! - **The commitment** to the keys the user will sign with ([`commit`]).
 
+pub mod commit;
 pub mod handlers;
 pub mod holders;
 #[cfg(test)]
@@ -105,8 +106,17 @@ impl RekeyHost {
     }
 }
 
+/// What a worker remembers between passes.
+#[derive(Default)]
+struct Progress {
+    /// A generation nothing is sealed to any more, and since when.
+    empty: Option<(u32, Instant)>,
+    /// The generation whose commitment needs no more looking after.
+    committed: Option<u32>,
+}
+
 async fn worker(app_state: AppState, user_id: i32, wake: Arc<Notify>) {
-    let mut empty = None;
+    let mut progress = Progress::default();
     while let Some(custody) = app_state.rekey.custody_or_leave(&app_state, user_id).await {
         let newest = blocking(&app_state, move |conn| {
             crate::db::roots::newest_generation(conn, user_id)
@@ -120,7 +130,7 @@ async fn worker(app_state: AppState, user_id: i32, wake: Arc<Notify>) {
             app_state.drop_stale_session(user_id, newest).await;
             continue;
         }
-        let more = match pass(&app_state, user_id, custody, &mut empty).await {
+        let more = match pass(&app_state, user_id, custody, &mut progress).await {
             Ok(more) => more,
             Err(e) => {
                 // The state moved under the pass, or the mesh is not taking
@@ -159,8 +169,12 @@ async fn pass(
     app_state: &AppState,
     user_id: i32,
     ring: Arc<KeyRing>,
-    empty: &mut Option<(u32, Instant)>,
+    progress: &mut Progress,
 ) -> Result<bool, String> {
+    // First: moving grants can take hours.
+    if let Err(e) = commit_keys(app_state, user_id, &ring, &mut progress.committed).await {
+        tracing::debug!(%user_id, "{e}");
+    }
     let moves = {
         let ring = ring.clone();
         blocking(app_state, move |conn| {
@@ -175,9 +189,39 @@ async fn pass(
         tracing::debug!(%user_id, "{e}");
     }
     if !more {
-        retire(app_state, user_id, empty).await?;
+        retire(app_state, user_id, &mut progress.empty).await?;
     }
     Ok(more)
+}
+
+/// Record the commitment to the keys the user's newest generation will sign
+/// with, once.
+async fn commit_keys(
+    app_state: &AppState,
+    user_id: i32,
+    ring: &KeyRing,
+    committed: &mut Option<u32>,
+) -> Result<(), String> {
+    let user = ring.user().clone();
+    let generation = user.generation();
+    if *committed == Some(generation) {
+        return Ok(());
+    }
+    let step = blocking(app_state, move |conn| {
+        commit::user_step(conn, user_id, &user)
+    })
+    .await?;
+    if let commit::Step::Submit(payload) = step {
+        let bytes = bincode::serde::encode_to_vec(&payload, bincode::config::standard())
+            .map_err(|e| format!("encode: {e}"))?;
+        Submitter::new(Arc::new(app_state.clone()), user_id)
+            .submit_transaction(commit::COMMIT_PQ_KEYS, bytes)
+            .await
+            .map_err(|e| format!("key commitment refused: {e}"))?;
+        tracing::info!(%user_id, generation, "committed to post-quantum keys");
+    }
+    *committed = Some(generation);
+    Ok(())
 }
 
 /// Give the mesh a stronger key once every user could open one. Of several

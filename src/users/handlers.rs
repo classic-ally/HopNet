@@ -199,6 +199,7 @@ mod tests {
             payload: &payload,
             submitter_node: 1,
             user_id: Some(0),
+            user_key: None,
         };
         let ctx = HandlerCtx {
             fragments_dir: "",

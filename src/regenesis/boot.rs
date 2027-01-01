@@ -3059,6 +3059,7 @@ pub(crate) mod tests {
             FOREIGN KEY (photo_id) REFERENCES photos(id),
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
+                 DROP TABLE key_commitments;
                  DROP TABLE node_keys;
                  DROP TABLE user_keys;
                  DROP TABLE user_roots;
