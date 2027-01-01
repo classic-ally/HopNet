@@ -734,7 +734,16 @@ pub(crate) fn spawn_driver(
                     let Some(ev) = maybe else { break };
                     match ev {
                         HostEvent::NeedValue { height, round } => {
-                            handle_need_value(&app_state, &pool, &input_tx, &mut build_conn, height, round).await;
+                            handle_need_value(
+                                &app_state,
+                                &pool,
+                                &input_tx,
+                                &decided,
+                                &mut build_conn,
+                                height,
+                                round,
+                            )
+                            .await;
                         }
                         HostEvent::SyncNeeded { target, hint_peer } => {
                             if sync_inflight.swap(true, Ordering::SeqCst) {
@@ -953,10 +962,21 @@ async fn handle_need_value(
     app_state: &AppState,
     pool: &Arc<crate::consensus::queue::PendingPool>,
     input_tx: &mpsc::Sender<HostInput>,
+    decided: &tokio::sync::watch::Receiver<u64>,
     build_conn: &mut Option<r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>>,
     height: Height,
     round: hopnet_consensus::Round,
 ) {
+    // Requests queue up behind a slow build. One whose height has since
+    // decided (through the other validators) can only waste the build: the
+    // consensus drops a value for a past height.
+    if *decided.borrow() >= height.0 {
+        tracing::debug!(
+            "skipping a proposal for height {}: already decided",
+            height.0
+        );
+        return;
+    }
     if app_state.test_mode {
         app_state
             .consensus_barriers
@@ -978,6 +998,10 @@ async fn handle_need_value(
         .await;
     }
 
+    // Being asked again at this height means our earlier proposal lost its
+    // round. Nothing else releases its entries until the height decides, and
+    // in a moratorium an undrained pool is what keeps it from deciding.
+    pool.reclaim_undecided(height.0);
     let entries =
         pool.take_for_proposal(MAX_BATCH_SIZE, crate::consensus::queue::BATCH_BYTE_BUDGET);
     let mut candidates: Vec<crate::consensus::types::Transaction> =
@@ -1121,6 +1145,12 @@ async fn handle_need_value(
                 pool.restage(resolved.restage);
             }
             pool.mark_inflight(resolved.inflight, height.0);
+            // The height may have decided while this was building, its settle
+            // already past: settle again, or the entries wait for a next
+            // decide that a moratorium never brings.
+            if *decided.borrow() >= height.0 {
+                pool.kick_settle();
+            }
 
             if input_tx
                 .send(HostInput::Propose {
@@ -1220,5 +1250,144 @@ mod tests {
         assert_eq!(short.prevote, Duration::from_millis(666));
         assert_eq!(short.propose_delta, Duration::from_millis(333));
         assert_eq!(short.rebroadcast, Duration::from_millis(3_332));
+    }
+
+    /// One validator, and a transaction of its own that any block may carry,
+    /// staged in `pool`.
+    struct Proposer {
+        network: crate::consensus::tests::MockNetwork,
+        pool: Arc<crate::consensus::queue::PendingPool>,
+        input_tx: mpsc::Sender<HostInput>,
+        input_rx: mpsc::Receiver<HostInput>,
+        next: u64,
+    }
+
+    impl Proposer {
+        fn with_staged_work() -> Self {
+            let network = crate::consensus::tests::MockNetwork::setup_with_validators(1);
+            let node = &network.nodes[0];
+            let conn = node.app_state.db_pool.get().unwrap();
+            hopnet_consensus::store::install_schema(&conn).unwrap();
+            conn.execute("UPDATE nodes SET running_version_code = 20260800", [])
+                .unwrap();
+            let next = hopnet_consensus::store::last_decided_height(&conn)
+                .unwrap()
+                .map_or(0, |h| h.0)
+                + 1;
+            let tx = crate::consensus::types::Transaction::new(
+                &node.chain_id(),
+                "regenesis_start".to_string(),
+                bincode::serde::encode_to_vec(
+                    &crate::regenesis::RegenesisStart {
+                        target_version_code: 20260800,
+                    },
+                    bincode::config::standard(),
+                )
+                .unwrap(),
+                node.node_id,
+                &node.signing_key,
+            )
+            .unwrap();
+            let pool = Arc::new(crate::consensus::queue::PendingPool::default());
+            pool.push(crate::consensus::queue::QueuedTransaction::new(tx).0);
+            let (input_tx, input_rx) = mpsc::channel(8);
+            Self {
+                network,
+                pool,
+                input_tx,
+                input_rx,
+                next,
+            }
+        }
+
+        async fn need_value(&self, decided: &tokio::sync::watch::Receiver<u64>, round: u32) {
+            handle_need_value(
+                &self.network.nodes[0].app_state,
+                &self.pool,
+                &self.input_tx,
+                decided,
+                &mut None,
+                Height(self.next),
+                Round::new(round),
+            )
+            .await;
+        }
+
+        /// How many transactions the next proposal carries, if there is one.
+        fn proposed(&mut self) -> Option<usize> {
+            match self.input_rx.try_recv() {
+                Ok(HostInput::Propose { block, .. }) => Some(block.data.transactions.len()),
+                _ => None,
+            }
+        }
+    }
+
+    // Impact: 2026.12.4 crossing. A slow validator answered a backlog of value
+    // requests for heights its peers had long decided, parking transactions
+    // in a proposal nobody could accept.
+    // Should: leave staged work where it is when the height already decided.
+    // Should not: build or propose anything for that height.
+    #[test]
+    fn a_decided_height_gets_no_proposal() {
+        let mut proposer = Proposer::with_staged_work();
+        crate::consensus::tests::test_iroh_rt().block_on(async move {
+            let (_tx, decided) = tokio::sync::watch::channel(proposer.next);
+
+            proposer.need_value(&decided, 0).await;
+
+            assert_eq!(proposer.proposed(), None);
+            assert_eq!(proposer.pool.staged_len(), 1);
+            assert_eq!(proposer.pool.inflight_len(), 0);
+        });
+    }
+
+    // Impact: 2026.12.4 crossing. Thirteen transactions stayed in flight for a
+    // height that had decided while their block was being built. In a
+    // moratorium no later decide settles them, so the validator refused the
+    // seal for seven hours.
+    // Should: settle again when the height decides during the build, which
+    // returns the transactions to staging.
+    #[test]
+    fn a_height_decided_during_the_build_strands_nothing() {
+        let proposer = Proposer::with_staged_work();
+        crate::consensus::tests::test_iroh_rt().block_on(async move {
+            let (tx, decided) = tokio::sync::watch::channel(proposer.next - 1);
+
+            // The request is past its first check (and waiting for more work to
+            // batch) when the height decides.
+            tokio::join!(proposer.need_value(&decided, 0), async {
+                tx.send(proposer.next).unwrap();
+            });
+            assert_eq!(proposer.pool.inflight_len(), 1);
+
+            tokio::time::timeout(Duration::from_secs(1), proposer.pool.settle_kicked())
+                .await
+                .expect("the settler is woken");
+            let conn = proposer.network.nodes[0].app_state.db_pool.get().unwrap();
+            proposer.pool.settle(&conn, proposer.next);
+            assert_eq!(proposer.pool.inflight_len(), 0);
+            assert_eq!(proposer.pool.staged_len(), 1);
+        });
+    }
+
+    // Impact: in a moratorium a proposer whose first proposal lost its round
+    // had nothing staged and something in flight: it proposed neither its work
+    // nor the seal, and refused everyone else's seal.
+    // Should: propose the same work again in its next round at that height.
+    #[test]
+    fn a_lost_round_is_proposed_again_at_the_same_height() {
+        let mut proposer = Proposer::with_staged_work();
+        crate::consensus::tests::test_iroh_rt().block_on(async move {
+            let (_tx, decided) = tokio::sync::watch::channel(proposer.next - 1);
+
+            proposer.need_value(&decided, 0).await;
+            let first = proposer.proposed().expect("first proposal");
+            proposer.need_value(&decided, 3).await;
+
+            assert_eq!(proposer.proposed(), Some(first));
+            assert!(first > 0);
+            assert_eq!(proposer.pool.inflight_len(), 1);
+            assert_eq!(proposer.pool.staged_len(), 0);
+        });
     }
 }

@@ -347,6 +347,23 @@ impl PendingPool {
         }));
     }
 
+    /// Return entries proposed at `height` or below to the front of staging.
+    /// For a proposer asked again at `height`: its earlier round there failed.
+    /// If that older proposal decides after all, the committed-nonce check at
+    /// preflight and at settle keeps the entries from applying twice.
+    pub fn reclaim_undecided(&self, height: u64) {
+        let mut inflight = self.inflight.lock().unwrap();
+        let (lost, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *inflight)
+            .into_iter()
+            .partition(|item| item.proposed_at <= height);
+        *inflight = keep;
+        if !lost.is_empty() {
+            // Still under the inflight lock: a duplicate push must find the
+            // entries in one list or the other.
+            self.restage(lost.into_iter().map(|item| item.entry).collect());
+        }
+    }
+
     /// Resolve a rejected candidate (preflight refusal) — notifies the
     /// submitter immediately.
     pub fn reject(&self, entry: QueuedTransaction, reason: String) {
@@ -376,6 +393,12 @@ impl PendingPool {
     /// committed_tx_nonces (RFC-018 S6 — decided means applied HERE).
     pub fn stage_for_settle(&self, entries: Vec<QueuedTransaction>) {
         self.queued.lock().unwrap().extend(entries);
+        self.settle_kick.notify_one();
+    }
+
+    /// Have the settler run again at the current decided height, for entries
+    /// that reached the pool after that height's own settle.
+    pub fn kick_settle(&self) {
         self.settle_kick.notify_one();
     }
 

@@ -171,6 +171,11 @@ an audit found a view-change safety hole. See RFC-013 for the full design
     again for a value the WAL never held. The crossing out of 2026.10.13
     runs its old seal code and needs the hand-held procedure recorded in
     the bug entry.
+  - **Nothing left in flight at a seal** (after 2026.12.4, consensus-bugs.md
+    26): a slow validator kept transactions in flight for a height that had
+    already decided and refused the seal for seven hours. Such work now
+    returns to staging. The outgoing release runs the seal, so the crossing
+    out of 2026.12.4 still needs the watch described in the bug entry.
   - **RFC-020 redesigned post-regenesis**
     ([RFC-020](specs/module-versioning.md), Draft 2026-08-16): schema
     evolution via per-module append-only migration chains — replay is
