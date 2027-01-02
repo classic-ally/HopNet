@@ -14,6 +14,7 @@ fn start_payload(target: u32) -> Vec<u8> {
     bincode::serde::encode_to_vec(
         RegenesisStart {
             target_version_code: target,
+            accepted: Vec::new(),
         },
         bincode::config::standard(),
     )

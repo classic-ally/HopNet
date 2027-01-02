@@ -18,6 +18,9 @@ pub use hopnet_common::version::{
     code_is_valid, effective_running_code, format_code, parse_code, test_mode,
 };
 
+use crate::upgrade::Staged;
+use hopnet_crypto::SuiteFloors;
+
 /// The node's version string, verbatim from Cargo.toml.
 pub fn running_version_str() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -47,11 +50,21 @@ pub fn running_version_code() -> u32 {
 /// regenesis start precondition for an upgrade target it never really
 /// staged); otherwise staging is the upgrade provider's business and
 /// this returns None — the v1 git-release provider never stages.
-pub fn effective_staged_code() -> Option<u32> {
+///
+/// What it retires comes from `HOPNET_UPGRADE_STAGED_SUITES_OVERRIDE` (what
+/// `hopnet --suites` would print), or is nothing this build does not.
+pub fn effective_staged() -> Option<Staged> {
     if test_mode()
         && let Ok(v) = std::env::var("HOPNET_UPGRADE_STAGED_OVERRIDE")
     {
-        return parse_code(&v);
+        let suites = std::env::var("HOPNET_UPGRADE_STAGED_SUITES_OVERRIDE")
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or(SuiteFloors::CURRENT);
+        return parse_code(&v).map(|code| Staged {
+            code,
+            suites: Some(suites),
+        });
     }
     None
 }
@@ -91,10 +104,16 @@ mod tests {
         crate::test_env::remove(&guard, "HOPNET_UPGRADE_VERSION_OVERRIDE");
         assert_eq!(effective_running_code(), running_version_code());
 
-        assert_eq!(effective_staged_code(), None);
+        assert_eq!(effective_staged(), None);
         crate::test_env::set(&guard, "HOPNET_UPGRADE_STAGED_OVERRIDE", "2031.4.3");
-        assert_eq!(effective_staged_code(), Some(20310403));
+        assert_eq!(
+            effective_staged(),
+            Some(Staged {
+                code: 20310403,
+                suites: Some(SuiteFloors::CURRENT)
+            })
+        );
         crate::test_env::remove(&guard, "HOPNET_UPGRADE_STAGED_OVERRIDE");
-        assert_eq!(effective_staged_code(), None);
+        assert_eq!(effective_staged(), None);
     }
 }

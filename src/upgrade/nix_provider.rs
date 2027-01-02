@@ -309,7 +309,8 @@ async fn staged_binary_version(link: &Path) -> Result<String, ProviderError> {
 /// agree. Split from `report()` so tests can drive it without HTTP.
 pub(crate) fn mark_staged(env: &NixEnv, available: &mut [AvailableVersion]) {
     for v in available.iter_mut() {
-        v.staged = verify_staged(env, &v.version).is_ok();
+        let verified = verify_staged(env, &v.version);
+        super::mark_verified(v, verified.map(|out| out.join("bin/hopnet")));
     }
 }
 
@@ -621,16 +622,19 @@ pub(crate) mod tests {
                 version: "2026.9.0".into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             },
             AvailableVersion {
                 version: "2026.9.1".into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             },
             AvailableVersion {
                 version: "2026.10.0".into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             },
         ];
         mark_staged(&env, &mut available);

@@ -12,7 +12,7 @@
 //! - `HOPNET_UPGRADE_VERSION_OVERRIDE` feeds `effective_running_code()`,
 //!   which the boot version gate, the status view's `awaiting_upgrade`, the
 //!   peer handshake and the upgrade view all read.
-//! - `HOPNET_UPGRADE_STAGED_OVERRIDE` feeds `effective_staged_code()`.
+//! - `HOPNET_UPGRADE_STAGED_OVERRIDE` feeds `effective_staged()`.
 //!
 //! They share ONE lock rather than getting one each, because the reads
 //! interleave: `get_regenesis_status` consults the data dir and the running
@@ -37,6 +37,7 @@ const GUARDED: &[&str] = &[
     "XDG_DATA_HOME",
     "HOPNET_UPGRADE_VERSION_OVERRIDE",
     "HOPNET_UPGRADE_STAGED_OVERRIDE",
+    "HOPNET_UPGRADE_STAGED_SUITES_OVERRIDE",
     // The disposable-node seams (`crate::paths`). They resolve against the
     // same directory tree as `XDG_DATA_HOME`, so they share its lock.
     "HOPNET_EPHEMERAL_DB",

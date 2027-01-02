@@ -39,7 +39,7 @@ CREATE TABLE nodes (
                 -- precondition later (S5).
                 running_version_code    INTEGER,
                 staged_version_code     INTEGER,
-                version_attested_height INTEGER,
+                version_attested_height INTEGER, staged_kem_write_floor INTEGER, staged_kem_read_floor INTEGER,
 
                 FOREIGN KEY (owner) REFERENCES users(user_id)
             );

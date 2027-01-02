@@ -26,6 +26,9 @@ use super::git_release::GitReleaseProvider;
 use super::{AvailableVersion, ProviderError, ProviderReport, UpgradeProvider};
 use hopnet_common::release_feed;
 
+/// The program inside the bundle.
+const BINARY_IN_BUNDLE: &str = "Contents/MacOS/HopNet";
+
 /// Deployment contract (mirrors the nix provider's env names where the
 /// semantics match; tool paths are overridable so tests substitute stubs —
 /// the fake-nix pattern — which also keeps this module compiling and
@@ -219,6 +222,7 @@ impl UpgradeProvider for MacAppProvider {
                     version: r.version,
                     staged: false,
                     prerelease: r.prerelease,
+                    suites: None,
                 })
                 .collect();
             mark_staged(&self.env, &mut available);
@@ -311,7 +315,7 @@ async fn run_tool(bin: &Path, args: &[&str], what: &str) -> Result<(), ProviderE
 
 /// The staged bundle's own `--version` answer (async flavor, stage-time).
 async fn staged_binary_version(bundle: &Path) -> Result<String, ProviderError> {
-    let binary = bundle.join("Contents/MacOS/HopNet");
+    let binary = bundle.join(BINARY_IN_BUNDLE);
     let output = tokio::process::Command::new(&binary)
         .arg("--version")
         .output()
@@ -331,7 +335,8 @@ async fn staged_binary_version(bundle: &Path) -> Result<String, ProviderError> {
 /// not that a stage once succeeded).
 pub(crate) fn mark_staged(env: &MacEnv, available: &mut [AvailableVersion]) {
     for v in available.iter_mut() {
-        v.staged = verify_staged(env, &v.version).is_ok();
+        let verified = verify_staged(env, &v.version);
+        super::mark_verified(v, verified.map(|bundle| bundle.join(BINARY_IN_BUNDLE)));
     }
 }
 
@@ -359,7 +364,7 @@ pub(crate) fn verify_staged(env: &MacEnv, version: &str) -> Result<PathBuf, Stri
             bundle.display()
         ));
     }
-    let binary = bundle.join("Contents/MacOS/HopNet");
+    let binary = bundle.join(BINARY_IN_BUNDLE);
     let output = std::process::Command::new(&binary)
         .arg("--version")
         .output()
@@ -586,16 +591,19 @@ pub(crate) mod tests {
                 version: "2026.9.1".into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             },
             AvailableVersion {
                 version: "2026.9.2".into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             },
             AvailableVersion {
                 version: "2026.9.3".into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             },
         ];
         let direct = verify_staged(&env, "2026.9.1");

@@ -376,6 +376,19 @@ pub struct NodeVersionsView {
     /// Staged-but-not-running; None until a staging-capable provider
     /// exists.
     pub staged: Option<String>,
+    /// The weakest encryption suites the staged version works with, as it says.
+    pub staged_suites: Option<SuiteFloorsView>,
+}
+
+/// The weakest key-encapsulation suites a release still works with, as codes
+/// (RFC-028 §Suite Floor).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[typeshare]
+pub struct SuiteFloorsView {
+    /// Nothing new is sealed under a weaker suite.
+    pub kem_write_floor: u16,
+    /// Nothing sealed under a weaker suite opens.
+    pub kem_read_floor: u16,
 }
 
 /// One upstream release the provider reported.

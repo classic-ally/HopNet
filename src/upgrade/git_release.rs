@@ -321,6 +321,7 @@ fn parse_releases(releases: Vec<ForgejoRelease>) -> Vec<AvailableVersion> {
             version: r.version,
             staged: false,
             prerelease: r.prerelease,
+            suites: None,
         })
         .collect()
 }
@@ -384,11 +385,13 @@ mod tests {
                     version: "2026.8.1".into(),
                     staged: false,
                     prerelease: true,
+                    suites: None,
                 },
                 AvailableVersion {
                     version: "2026.8.0".into(),
                     staged: false,
                     prerelease: false,
+                    suites: None,
                 },
             ]
         );

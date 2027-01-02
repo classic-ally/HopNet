@@ -9,6 +9,7 @@ mod forward_dedup;
 mod malachite_integration;
 mod preflight_budget;
 mod regenesis;
+mod regenesis_cut;
 mod signatures;
 mod stale_proposal;
 mod sync_fetch;

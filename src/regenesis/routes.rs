@@ -4,15 +4,24 @@
 //! exists). Mounted in the /consensus jwt-or-rpc block beside
 //! post_leave, whose shape these follow.
 
+use std::collections::HashMap;
+
+use axum::Extension;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json};
 use hopnet_common::views::{RegenesisRefusalView, RegenesisStatusView};
-use serde::Deserialize;
+use hopnet_crypto::SuiteFloors;
+use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::consensus::dispatch::create_signed_transaction;
+use crate::consensus::dispatch::{
+    ConsensusError, create_signed_transaction, create_signed_user_transaction,
+};
 use crate::consensus::queue::ConsensusSubmitError;
+use crate::consensus::types::Transaction;
+use crate::db::DatabaseError;
+use crate::regenesis::cut::{self, Affected};
 use crate::regenesis::{RegenesisAbort, RegenesisStart};
 
 /// Build the structured 503 body from a queue refusal.
@@ -35,15 +44,15 @@ fn refusal_response(phase: &str, target_version_code: Option<u32>) -> axum::resp
         .into_response()
 }
 
-/// Submit a node-signed boundary tx and await the commit (post_leave
+/// Submit a signed boundary tx and await the commit (post_leave
 /// shape: queue-internal 120 s bound, HTTP capped at 60 s).
 async fn submit_boundary_tx(
     app_state: &AppState,
     function: &str,
-    payload: Vec<u8>,
+    tx: Result<Transaction, ConsensusError>,
     ok_body: serde_json::Value,
 ) -> axum::response::Response {
-    let tx = match create_signed_transaction(app_state, function.to_string(), payload) {
+    let tx = match tx {
         Ok(t) => t,
         Err(e) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("sign: {e:?}")).into_response();
@@ -80,13 +89,74 @@ async fn submit_boundary_tx(
 pub struct StartRequest {
     /// CalVer version string the next epoch requires, e.g. "2026.8.0".
     pub target_version: String,
+    /// Who the target cuts off, as an earlier refusal listed them.
+    #[serde(default)]
+    pub accept: Vec<Affected>,
+}
+
+/// 409 body: the target retires encryption some still depend on.
+#[derive(Serialize)]
+struct CutRefusal {
+    message: &'static str,
+    /// What each validator's staged version still works with.
+    target_suites: Vec<SuiteFloors>,
+    /// What `accept` has to be.
+    affected: Vec<AffectedView>,
+    /// Devices this node last saw without a post-quantum handshake. Advisory:
+    /// other nodes may have seen more.
+    devices: Vec<crate::tls::DeviceKx>,
+}
+
+#[derive(Serialize)]
+struct AffectedView {
+    #[serde(flatten)]
+    who: Affected,
+    username: Option<String>,
+}
+
+/// The refusal `accept` earns for `target`. None if it names exactly who is
+/// affected, or if the target can't be started at all: then the transaction's
+/// own refusal says why.
+fn cut_refusal(
+    conn: &rusqlite::Connection,
+    target: u32,
+    accept: &[Affected],
+) -> Result<Option<CutRefusal>, DatabaseError> {
+    let Ok(target_suites) = cut::target_floors(conn, target) else {
+        return Ok(None);
+    };
+    let affected = cut::affected(conn, &SuiteFloors::CURRENT, &target_suites)?;
+    if affected == accept {
+        return Ok(None);
+    }
+    let mut usernames: HashMap<Affected, Option<String>> = cut::key_holders(conn)?
+        .into_iter()
+        .map(|holder| (holder.who, holder.username))
+        .collect();
+    Ok(Some(CutRefusal {
+        message: "the target retires encryption that these still depend on; \
+                  send `affected` back as `accept` to start anyway",
+        target_suites,
+        affected: affected
+            .into_iter()
+            .map(|who| AffectedView {
+                username: usernames.remove(&who).flatten(),
+                who,
+            })
+            .collect(),
+        devices: crate::tls::device_kx_snapshot()
+            .into_iter()
+            .filter(|device| !device.hybrid)
+            .collect(),
+    }))
 }
 
 /// POST /consensus/regenesis/start
 pub async fn post_regenesis_start(
     State(app_state): State<AppState>,
+    Extension(user_id): Extension<i32>,
     Json(body): Json<StartRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let Some(target_version_code) = crate::version::parse_code(&body.target_version) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -94,24 +164,56 @@ pub async fn post_regenesis_start(
         )
             .into_response();
     };
-    let payload = match bincode::serde::encode_to_vec(
-        &RegenesisStart {
-            target_version_code,
-        },
-        bincode::config::standard(),
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("encode: {e}")).into_response();
-        }
-    };
+    if !body.accept.is_empty()
+        && let Err(status) = crate::auth::require_owner(&app_state, user_id)
+    {
+        return status.into_response();
+    }
+    let (pool, accept) = (app_state.db_pool.clone(), body.accept.clone());
+    let refusal = tokio::task::spawn_blocking(move || {
+        let conn = pool.get().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        cut_refusal(&conn, target_version_code, &accept)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await
+    .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR));
+    match refusal {
+        Ok(None) => {}
+        Ok(Some(refusal)) => return (StatusCode::CONFLICT, Json(refusal)).into_response(),
+        Err(status) => return status.into_response(),
+    }
+
+    let tx = start_transaction(&app_state, user_id, target_version_code, body.accept).await;
     submit_boundary_tx(
         &app_state,
         "regenesis_start",
-        payload,
+        tx,
         serde_json::json!({ "started": true, "target_version": body.target_version }),
     )
     .await
+}
+
+/// The start of `target`, signed by this node, and by `user_id` if they accept
+/// that it cuts someone off.
+pub(crate) async fn start_transaction(
+    app_state: &AppState,
+    user_id: i32,
+    target_version_code: u32,
+    accepted: Vec<Affected>,
+) -> Result<Transaction, ConsensusError> {
+    let function = "regenesis_start".to_string();
+    let by_owner = !accepted.is_empty();
+    let start = RegenesisStart {
+        target_version_code,
+        accepted,
+    };
+    let payload = bincode::serde::encode_to_vec(&start, bincode::config::standard())
+        .map_err(|_| ConsensusError::SigningError)?;
+    if by_owner {
+        create_signed_user_transaction(app_state, function, payload, user_id).await
+    } else {
+        create_signed_transaction(app_state, function, payload)
+    }
 }
 
 /// POST /consensus/regenesis/abort
@@ -126,7 +228,7 @@ pub async fn post_regenesis_abort(State(app_state): State<AppState>) -> impl Int
     submit_boundary_tx(
         &app_state,
         "regenesis_abort",
-        payload,
+        create_signed_transaction(&app_state, "regenesis_abort".to_string(), payload),
         serde_json::json!({ "aborted": true }),
     )
     .await

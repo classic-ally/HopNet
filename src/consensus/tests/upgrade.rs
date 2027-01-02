@@ -4,7 +4,7 @@ use super::*;
 use crate::consensus::dispatch::process_transaction;
 use crate::consensus::types::Transaction;
 use crate::db::DatabaseError;
-use crate::upgrade::NodeStagedVersion;
+use crate::upgrade::{NodeStagedVersion, Staged};
 
 fn payload(report: &NodeStagedVersion) -> Vec<u8> {
     bincode::serde::encode_to_vec(report, bincode::config::standard()).unwrap()
@@ -32,7 +32,7 @@ fn attestation(node_id: i32, running: u32, staged: Option<u32>, height: u64) -> 
     NodeStagedVersion {
         node_id,
         running_code: running,
-        staged_code: staged,
+        staged: staged.map(|code| Staged { code, suites: None }),
         attested_height: height,
     }
 }
@@ -173,4 +173,44 @@ fn node_staged_version_rejects_malformed_claims() {
         )
         .unwrap();
     assert_eq!(running, None);
+}
+
+// Should: record what the staged version still works with, and drop it with the
+// claim.
+#[test]
+fn node_staged_version_records_the_suites() {
+    let node = MockNode::new(3);
+    register_node(&node);
+    let mut conn = node.app_state.db_pool.get().unwrap();
+    let staged = Staged {
+        code: 20260801,
+        suites: Some(hopnet_crypto::SuiteFloors {
+            kem_write_floor: 2,
+            kem_read_floor: 0,
+        }),
+    };
+    for staged in [Some(staged), None] {
+        let report = NodeStagedVersion {
+            staged,
+            ..attestation(3, 20260800, None, 5)
+        };
+        let tx = Transaction::new(
+            &node.chain_id(),
+            "node_staged_version".to_string(),
+            payload(&report),
+            3,
+            &node.signing_key,
+        )
+        .unwrap();
+        let db_tx = conn.transaction().unwrap();
+        process_transaction(&tx, &node.app_state, true, 0, &db_tx).unwrap();
+        db_tx.commit().unwrap();
+        assert_eq!(
+            crate::db::versions::read_node_version(&conn, 3).unwrap(),
+            Some((Some(20260800), staged))
+        );
+        let mesh = crate::db::versions::read_mesh_versions(&conn).unwrap();
+        assert_eq!(mesh[0].staged, staged);
+        assert_eq!(mesh[0].attested_height, Some(5));
+    }
 }

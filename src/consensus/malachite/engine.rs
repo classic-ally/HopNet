@@ -1280,6 +1280,7 @@ mod tests {
                 bincode::serde::encode_to_vec(
                     &crate::regenesis::RegenesisStart {
                         target_version_code: 20260800,
+                        accepted: Vec::new(),
                     },
                     bincode::config::standard(),
                 )

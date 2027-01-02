@@ -30,8 +30,8 @@ pub static IDENTITY_CHAIN: Chain = Chain {
         Step::rust(2, "keys", step_0002_keys::keys),
         Step::sql(
             3,
-            "key_commitments",
-            include_str!("../../migrations/identity/0003_key_commitments.sql"),
+            "post_quantum_keys",
+            include_str!("../../migrations/identity/0003_post_quantum_keys.sql"),
         ),
     ],
 };

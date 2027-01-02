@@ -3,7 +3,7 @@
 //! db::versions, provider state in upgrade::UpgradeState.
 
 use hopnet_common::views::{
-    ActivationView, AvailableReleaseView, NodeVersionsView, ProviderStatusView,
+    ActivationView, AvailableReleaseView, NodeVersionsView, ProviderStatusView, SuiteFloorsView,
     UpgradeReadinessView,
 };
 
@@ -40,7 +40,14 @@ pub fn upgrade_view(
             node_id: node.node_id,
             name: node.name,
             running: node.running_code.map(crate::version::format_code),
-            staged: node.staged_code.map(crate::version::format_code),
+            staged: node.staged.map(|s| crate::version::format_code(s.code)),
+            staged_suites: node
+                .staged
+                .and_then(|s| s.suites)
+                .map(|suites| SuiteFloorsView {
+                    kem_write_floor: suites.kem_write_floor,
+                    kem_read_floor: suites.kem_read_floor,
+                }),
         })
         .collect();
 
@@ -95,14 +102,14 @@ mod tests {
                 node_id: 1,
                 name: "n1".into(),
                 running_code: Some(20260800),
-                staged_code: None,
+                staged: None,
                 attested_height: Some(3),
             },
             MeshNodeVersions {
                 node_id: 2,
                 name: "n2".into(),
                 running_code: None,
-                staged_code: None,
+                staged: None,
                 attested_height: None,
             },
         ];
@@ -115,11 +122,13 @@ mod tests {
                         version: "2027.1.0".into(),
                         staged: false,
                         prerelease: false,
+                        suites: None,
                     },
                     AvailableVersion {
                         version: "0.1.0-rc.2".into(),
                         staged: false,
                         prerelease: true,
+                        suites: None,
                     },
                 ],
             }),

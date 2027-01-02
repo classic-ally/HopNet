@@ -1454,6 +1454,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // `hopnet --suites` prints the weakest suites this build works with, as
+    // JSON, and exits: the release before it asks, to tell who the upgrade
+    // would cut off (RFC-028 §Suite Floor). Like --version, about the bytes.
+    if std::env::args().nth(1).as_deref() == Some("--suites") {
+        let floors = hopnet_crypto::SuiteFloors::CURRENT;
+        println!("{}", serde_json::to_string(&floors)?);
+        return Ok(());
+    }
+
     // `hopnet seed-guard --candidate <ver>`: the NixOS module's seeding
     // clamp (RFC-025) — may the profile advance to <ver>? Read-only,
     // exits before the instance lock (ExecStartPre runs with the daemon

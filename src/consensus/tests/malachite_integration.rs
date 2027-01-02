@@ -1001,6 +1001,7 @@ fn seal_mesh_end_to_end(label: &str, compute_delay: Duration) {
             bincode::serde::encode_to_vec(
                 &crate::regenesis::RegenesisStart {
                     target_version_code: 20260800,
+                    accepted: Vec::new(),
                 },
                 bincode::config::standard(),
             )
@@ -1203,6 +1204,7 @@ fn regenesis_transition_restarts_into_epoch_2() {
             bincode::serde::encode_to_vec(
                 &crate::regenesis::RegenesisStart {
                     target_version_code: 20260800,
+                    accepted: Vec::new(),
                 },
                 bincode::config::standard(),
             )
@@ -1520,6 +1522,7 @@ fn straggler_rejoins_across_an_epoch_boundary() {
                         bincode::serde::encode_to_vec(
                             &crate::regenesis::RegenesisStart {
                                 target_version_code: 20260800,
+                                accepted: Vec::new(),
                             },
                             bincode::config::standard(),
                         )

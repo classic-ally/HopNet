@@ -10,3 +10,8 @@ CREATE TABLE key_commitments (
 
     PRIMARY KEY (subject_kind, subject_id, generation)
 );
+
+-- The weakest suites a node's staged version still works with (RFC-028 §Suite
+-- Floor), as that version says; NULL without one, or if it is not newer.
+ALTER TABLE nodes ADD COLUMN staged_kem_write_floor INTEGER;
+ALTER TABLE nodes ADD COLUMN staged_kem_read_floor INTEGER;

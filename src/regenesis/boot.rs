@@ -3060,6 +3060,8 @@ pub(crate) mod tests {
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
                  DROP TABLE key_commitments;
+                 ALTER TABLE nodes DROP COLUMN staged_kem_write_floor;
+                 ALTER TABLE nodes DROP COLUMN staged_kem_read_floor;
                  DROP TABLE node_keys;
                  DROP TABLE user_keys;
                  DROP TABLE user_roots;

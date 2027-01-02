@@ -8,7 +8,7 @@
 use hopnet_projection::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 
 use crate::db::DatabaseError;
-use crate::upgrade::NodeStagedVersion;
+use crate::upgrade::{NodeStagedVersion, Staged};
 
 pub struct NodeStagedVersionHandler;
 
@@ -48,7 +48,7 @@ impl TransactionHandler for NodeStagedVersionHandler {
         if !crate::version::code_is_valid(report.running_code) {
             return Err(DatabaseError::InvalidPayload);
         }
-        if let Some(staged) = report.staged_code
+        if let Some(Staged { code: staged, .. }) = report.staged
             && (!crate::version::code_is_valid(staged) || staged == report.running_code)
         {
             return Err(DatabaseError::InvalidPayload);

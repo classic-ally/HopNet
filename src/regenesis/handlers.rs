@@ -8,13 +8,14 @@
 //! packed into one block die at apply against the first one's write.
 //! Behavioral tests live in src/consensus/tests/regenesis.rs.
 
+use hopnet_crypto::SuiteFloors;
 use hopnet_projection::{HandlerCtx, HandlerResult, TransactionHandler, TxMeta};
 
 use crate::db::DatabaseError;
 use crate::db::regenesis::{
     RegenesisPhase, clear_to_normal_tx, read_regenesis_state, set_moratorium_tx, set_sealed_tx,
 };
-use crate::regenesis::{RegenesisAbort, RegenesisCommit, RegenesisStart};
+use crate::regenesis::{RegenesisAbort, RegenesisCommit, RegenesisStart, cut};
 
 /// Seated-validator check shared by the boundary handlers.
 fn require_seated(
@@ -63,33 +64,22 @@ impl TransactionHandler for RegenesisStartHandler {
             return Err(DatabaseError::ProcessingError);
         }
 
-        // The precondition (RFC-019): every SEATED validator has target
-        // staged in committed state — running counts as trivially staged.
-        // A mesh cannot decide a regenesis it visibly cannot complete.
-        // (The v1 provider never stages, so only a same-version
-        // housekeeping regenesis is startable today — recorded in the
-        // S3/S5 landing notes.)
-        let committed_height = crate::db::consensus::get_current_consensus_height(db_tx)?;
-        let seated = hopnet_consensus::validators::get_validators(db_tx, committed_height)
-            .map_err(|_| DatabaseError::RecallError)?;
-        let versions: std::collections::HashMap<i32, (Option<u32>, Option<u32>)> =
-            crate::db::versions::read_mesh_versions(db_tx)?
-                .into_iter()
-                .map(|v| (v.node_id, (v.running_code, v.staged_code)))
-                .collect();
-        for validator in &seated {
-            let (running, staged) = versions
-                .get(&validator.node_id)
-                .copied()
-                .unwrap_or((None, None));
-            if running != Some(req.target_version_code) && staged != Some(req.target_version_code) {
-                tracing::warn!(
-                    "regenesis_start refused: seated validator {} has not staged target {}",
-                    validator.node_id,
-                    req.target_version_code
-                );
-                return Err(DatabaseError::ProcessingError);
-            }
+        let floors = cut::target_floors(db_tx, req.target_version_code)?;
+        let affected = cut::affected(db_tx, &SuiteFloors::CURRENT, &floors)?;
+        if req.accepted != affected {
+            tracing::warn!(
+                "regenesis_start refused: target {} cuts off {affected:?}, accepted were {:?}",
+                req.target_version_code,
+                req.accepted
+            );
+            return Err(DatabaseError::ProcessingError);
+        }
+        // Who loses something is a person's decision, not a node's.
+        if !affected.is_empty()
+            && (tx.user_id.is_none()
+                || tx.user_id != crate::db::consensus::get_node_owner(db_tx, tx.submitter_node)?)
+        {
+            return Err(DatabaseError::AuthorizationError);
         }
 
         if !execute {

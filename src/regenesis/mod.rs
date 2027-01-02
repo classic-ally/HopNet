@@ -13,6 +13,7 @@ pub mod artifact_cache;
 pub mod boot;
 pub mod compat_g1;
 pub mod compat_g2;
+pub mod cut;
 pub mod gate;
 pub mod genesis;
 pub mod handlers;
@@ -31,6 +32,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegenesisStart {
     pub target_version_code: u32,
+    /// Exactly who the target cuts off ([`cut::affected`]), as its owner
+    /// accepted them; empty for most upgrades.
+    pub accepted: Vec<cut::Affected>,
 }
 
 /// `regenesis_commit` payload: the snapshot identity every validator

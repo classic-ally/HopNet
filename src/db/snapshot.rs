@@ -28,7 +28,8 @@ pub const IDENTITY_SECTION: SectionSpec = SectionSpec {
     //     its root generation (RFC-028 Phases 2 and 3, step 0002) —
     //     replicated, so identity@1 artifacts import through the frozen v1
     //     spec below before the step derives the keys from nodes and users.
-    // v3: key_commitments joined (RFC-028 Phase 4b, step 0003) — replicated, so
+    // v3: key_commitments joined, and nodes the floors of their staged version
+    //     (RFC-028 Phase 4b and §Suite Floor, step 0003) — replicated, so
     //     identity@2 artifacts import through the frozen v2 spec below before
     //     the step creates it empty.
     format_version: 3,
@@ -468,8 +469,9 @@ pub(crate) mod tests {
             "INSERT INTO sequences VALUES ('users', 2);
              INSERT INTO users (user_id, username, pubkey, x25519_pubkey, encrypted_privkey, key_salt)
              VALUES (1, 'alice', X'20A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1', X'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', X'CC03', X'DD04');
-             INSERT INTO nodes VALUES (1, 'n1', 1, X'20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 20260800, NULL, 3);
-             INSERT INTO nodes VALUES (2, 'n2', 1, X'20BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', NULL, NULL, NULL);
+             INSERT INTO nodes (node_id, name, owner, pubkey, running_version_code, staged_version_code, version_attested_height)
+             VALUES (1, 'n1', 1, X'20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 20260800, NULL, 3);
+             INSERT INTO nodes (node_id, name, owner, pubkey) VALUES (2, 'n2', 1, X'20BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB');
              INSERT INTO metrics VALUES (1, 2, '2026-01-01T00:00:00Z', 10.5, 0.25, 0.125, 1000, 5, 1, 100, 50);
              INSERT INTO fragment_request_metrics VALUES (1, 1, 2, 5, 10, 9);
              INSERT INTO device_tokens (id, user_id, api_key_hash, encrypted_device_name, wrapped_user_key)
@@ -568,8 +570,8 @@ pub(crate) mod tests {
         seed_commitment(conn);
     }
 
-    /// User 1's commitment for that root, where the shape has it (identity step
-    /// 0003 on).
+    /// User 1's commitment for that root, and what node 1's staged version works
+    /// with, where the shape has them (identity step 0003 on).
     fn seed_commitment(conn: &rusqlite::Connection) {
         let has_commitments: bool = conn
             .query_row(
@@ -584,6 +586,11 @@ pub(crate) mod tests {
             conn.execute(
                 "INSERT INTO key_commitments VALUES ('user', 1, 1, ?, 5)",
                 [commitment],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "UPDATE nodes SET staged_version_code = 20260801, staged_kem_write_floor = 2,
+                                  staged_kem_read_floor = 0 WHERE node_id = 1",
             )
             .unwrap();
         }
@@ -833,11 +840,11 @@ pub(crate) mod tests {
         assert_eq!(report.manifest.top_hash.to_hex(), EMPTY_TOP_HASH);
     }
 
-    const EMPTY_TOP_HASH: &str = "11fefd669fe0b4d02a74100707c08b634f4c60671fb5a9dbda3a598749e895b0";
+    const EMPTY_TOP_HASH: &str = "9dabd1253032d6f15e9b553b67749420672d5f9552d876234b204f1def87431c";
     const EMPTY_SECTION_HASHES: &[(&str, &str)] = &[
         (
             "identity",
-            "cfb370f7db3e1e15198b32c94e689ecdb5c15da554b8c186fb12718c8ad2c64e",
+            "e935beeb146bbc8e5e2f3e22cac901a41f2e46caa132316475ff7f3ae7f2c166",
         ),
         (
             "telemetry",
@@ -888,9 +895,9 @@ pub(crate) mod tests {
     }
 
     const SEEDED_TOP_HASH: &str =
-        "bfcae4ae86ce0f12b6ee9e4b3c3c352e4d30fed2d9c0f26ba002ddb564310f92";
+        "bdc30f7483d722b9aac2141facd317f639bf109c0cbe7b220136e6b59e18e88c";
     const SEEDED_ARTIFACT_HASH: &str =
-        "5fd31f07dd72cd5894bb0cef4d625d447ec91f0d4ecbd51d38b05704b812fc11";
+        "fd2a04579b66e2acb8fd5cc06f41b4e31f23900b47e608843e5e480dd681f5a9";
     // 5159 pre-split + 25: the "host" section header (16 bytes) became
     // identity (20) + telemetry (21) headers. Row bytes unchanged — the
     // delta being exactly the header arithmetic is the cheap proof the
@@ -910,8 +917,9 @@ pub(crate) mod tests {
     // length (31); + 178 as group_keys (245) and group_key_access (282) take
     // over from mesh_key (125) and mesh_key_access (224); + 82 as two photos
     // tables name a key id where they named a user (41 each).
-    // + 194 at Phase 4b: key_commitments, with one user's.
-    const SEEDED_ARTIFACT_LEN: usize = 7631;
+    // + 194 at Phase 4b: key_commitments, with one user's; + 79 for what node
+    // 1's staged version works with.
+    const SEEDED_ARTIFACT_LEN: usize = 7710;
 
     // Should: report identical manifests from the hash-only walk and the
     // full export, and byte-identical artifacts from two independently

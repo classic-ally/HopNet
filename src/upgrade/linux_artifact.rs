@@ -186,6 +186,7 @@ impl UpgradeProvider for ArtifactProvider {
                     version: r.version,
                     staged: false,
                     prerelease: r.prerelease,
+                    suites: None,
                 })
                 .collect();
             mark_staged(&self.env, &mut available);
@@ -368,14 +369,19 @@ async fn answered_version_async(binary: &Path, timeout: Duration) -> Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The same answer from synchronous callers (`report`'s marking and
-/// activation): the timeout by polling, since std has none.
+/// [`answer_sync`] to `--version`.
 pub(crate) fn answered_version_sync(binary: &Path, timeout: Duration) -> Result<String, String> {
+    answer_sync(binary, "--version", timeout)
+}
+
+/// A binary's answer to `flag`, for synchronous callers (`report`'s marking and
+/// activation): the timeout by polling, since std has none.
+pub(crate) fn answer_sync(binary: &Path, flag: &str, timeout: Duration) -> Result<String, String> {
     use std::io::Read;
     let mut attempts = 0;
     let mut child = loop {
         let spawned = std::process::Command::new(binary)
-            .arg("--version")
+            .arg(flag)
             .env_clear()
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -396,7 +402,7 @@ pub(crate) fn answered_version_sync(binary: &Path, timeout: Duration) -> Result<
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{} --version timed out", binary.display()));
+                return Err(format!("{} {flag} timed out", binary.display()));
             }
             Err(e) => return Err(format!("wait {}: {e}", binary.display())),
         }
@@ -406,7 +412,7 @@ pub(crate) fn answered_version_sync(binary: &Path, timeout: Duration) -> Result<
         let _ = out.read_to_string(&mut stdout);
     }
     if !status.success() {
-        return Err(format!("{} --version exited {status}", binary.display()));
+        return Err(format!("{} {flag} exited {status}", binary.display()));
     }
     Ok(stdout.trim().to_string())
 }
@@ -416,8 +422,13 @@ pub(crate) fn answered_version_sync(binary: &Path, timeout: Duration) -> Result<
 pub(crate) fn mark_staged(env: &ArtifactEnv, available: &mut [AvailableVersion]) {
     let refused = env.refused();
     for v in available.iter_mut() {
-        v.staged = refused.as_deref() != Some(v.version.as_str())
-            && verify_staged(env, &v.version).is_ok();
+        let verified = if refused.as_deref() == Some(v.version.as_str()) {
+            Err("the launcher refused it".into())
+        } else {
+            verify_staged(env, &v.version)
+        };
+        let binary = env.staged_dir(&v.version).join("bin/hopnet");
+        super::mark_verified(v, verified.map(|_| binary));
     }
 }
 
@@ -764,6 +775,7 @@ mod tests {
                 version: "2026.12.1".into(),
                 staged: true,
                 prerelease: false,
+                suites: None,
             }]
         );
     }
@@ -835,6 +847,7 @@ mod tests {
                 version: v.into(),
                 staged: false,
                 prerelease: false,
+                suites: None,
             })
             .collect();
         mark_staged(&env, &mut available);

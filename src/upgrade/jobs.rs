@@ -9,7 +9,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::upgrade::{NodeStagedVersion, ProviderStatus, UpgradeProvider};
+use crate::upgrade::{NodeStagedVersion, ProviderStatus, Staged, UpgradeProvider};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UpgradeTickJob;
@@ -148,7 +148,7 @@ pub fn staged_claim(
     last: Option<&ProviderStatus>,
     can_stage: bool,
     running_code: u32,
-) -> Result<Option<u32>, StagedClaimUnknown> {
+) -> Result<Option<Staged>, StagedClaimUnknown> {
     let report = match last {
         Some(status) => match &status.result {
             Ok(report) => Some(report),
@@ -163,8 +163,13 @@ pub fn staged_claim(
             .available
             .iter()
             .filter(|v| v.staged)
-            .filter_map(|v| crate::version::parse_code(&v.version))
-            .find(|&code| code != running_code)
+            .filter_map(|v| {
+                Some(Staged {
+                    code: crate::version::parse_code(&v.version)?,
+                    suites: v.suites,
+                })
+            })
+            .find(|staged| staged.code != running_code)
     }))
 }
 
@@ -183,14 +188,14 @@ pub async fn run_version_attestation(app_state: &AppState) -> AttestationOutcome
     // provider-staged version distinct from running. v1: the
     // git-release provider never stages, so absent an override this is
     // None.
-    let staged_code = match crate::version::effective_staged_code() {
-        Some(code) if code != running_code => Some(code),
+    let staged = match crate::version::effective_staged() {
+        Some(staged) if staged.code != running_code => Some(staged),
         Some(_) => None,
         None => {
             let last = app_state.upgrade.last.read().await;
             let can_stage = crate::upgrade::ActivationEnv::from_env().is_some();
             match staged_claim(last.as_ref(), can_stage, running_code) {
-                Ok(code) => code,
+                Ok(staged) => staged,
                 Err(StagedClaimUnknown) => return AttestationOutcome::NotReady,
             }
         }
@@ -206,7 +211,7 @@ pub async fn run_version_attestation(app_state: &AppState) -> AttestationOutcome
         .ok()
         .flatten()
     };
-    if committed == Some((Some(running_code), staged_code)) {
+    if committed == Some((Some(running_code), staged)) {
         return AttestationOutcome::Converged;
     }
 
@@ -228,7 +233,7 @@ pub async fn run_version_attestation(app_state: &AppState) -> AttestationOutcome
     let report = NodeStagedVersion {
         node_id,
         running_code,
-        staged_code,
+        staged,
         attested_height,
     };
     let Ok(payload) = bincode::serde::encode_to_vec(&report, bincode::config::standard()) else {
@@ -247,7 +252,7 @@ pub async fn run_version_attestation(app_state: &AppState) -> AttestationOutcome
             tracing::info!(
                 "attested version {} (staged: {:?}) at height {}",
                 crate::version::format_code(running_code),
-                staged_code.map(crate::version::format_code),
+                staged.map(|s| crate::version::format_code(s.code)),
                 attested_height
             );
             AttestationOutcome::Submitted
@@ -336,11 +341,13 @@ mod tests {
                     version: staged.into(),
                     staged: true,
                     prerelease: false,
+                    suites: None,
                 },
                 AvailableVersion {
                     version: "2026.8.6".into(),
                     staged: false,
                     prerelease: false,
+                    suites: None,
                 },
             ],
         }
@@ -375,7 +382,10 @@ mod tests {
     #[test]
     fn staged_claim_follows_the_provider_report() {
         let running = crate::version::parse_code("2026.8.6").unwrap();
-        let staged = crate::version::parse_code("2026.10.1").unwrap();
+        let staged = Staged {
+            code: crate::version::parse_code("2026.10.1").unwrap(),
+            suites: None,
+        };
         assert_eq!(
             staged_claim(Some(&status(Ok(report("2026.10.1")))), true, running),
             Ok(Some(staged))

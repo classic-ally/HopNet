@@ -30,3 +30,25 @@ fn version_flag_prints_compile_time_version_and_exits() {
         );
     }
 }
+
+// Impact: the release before reads this line to tell who an upgrade would cut
+// off, and refuses to start one it cannot read.
+// Should: print the floors, and exit 0 without starting a node.
+// Should not: reflect the test-mode override.
+#[test]
+fn suites_flag_prints_compile_time_floors_and_exits() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hopnet"))
+        .arg("--suites")
+        .env("HOPNET_TEST_MODE", "1")
+        .env(
+            "HOPNET_UPGRADE_STAGED_SUITES_OVERRIDE",
+            r#"{"kem_write_floor":2,"kem_read_floor":2}"#,
+        )
+        .output()
+        .expect("spawn hopnet");
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"kem_write_floor":0,"kem_read_floor":0}"#
+    );
+}
