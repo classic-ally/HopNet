@@ -2155,8 +2155,16 @@ impl TestScenario for ReleaseCrossing {
         // The owner's old sessions ended with their passphrase.
         crossed = all_nodes[..2].to_vec();
 
-        // 7. One mesh again: converged and coherent.
+        // 7. One mesh again: it decides, converges and is coherent. An idle
+        //    mesh decides nothing, so give it something.
         let tip = decided_height(&crossed[0]).await.unwrap_or(seal_height);
+        upload_file(
+            &crossed[0],
+            "/",
+            "rejoined.txt",
+            b"decided by everyone".to_vec(),
+        )
+        .await?;
         let (converged, heights) = wait_for_convergence(&all_nodes, tip, 180).await;
         let snapshots = level_snapshots(&all_nodes).await?;
         let (coherent, detail) = coherence(&snapshots);
