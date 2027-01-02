@@ -43,6 +43,9 @@ impl TransactionHandler for InsertUserHandler {
         >(tx.payload, bincode::config::standard())
         .map_err(|_| DatabaseError::InvalidPayload)?;
 
+        // Anyone signed in may add someone; a node on its own may not.
+        tx.user_id.ok_or(DatabaseError::AuthorizationError)?;
+
         // The grant must be of the newest mesh key, to the new user's own key:
         // any other would strand the member outside all-users blobs. One made
         // just before the mesh key rotated is refused; the creator retries.
@@ -193,12 +196,20 @@ mod tests {
     use hopnet_projection::user_keys;
 
     fn insert(conn: &mut rusqlite::Connection, payload: &InsertUserPayload) -> HandlerResult {
+        insert_by(Some(0), conn, payload)
+    }
+
+    fn insert_by(
+        user_id: Option<i32>,
+        conn: &mut rusqlite::Connection,
+        payload: &InsertUserPayload,
+    ) -> HandlerResult {
         let payload = bincode::serde::encode_to_vec(payload, bincode::config::standard()).unwrap();
         let meta = TxMeta {
             function: "insert_user",
             payload: &payload,
             submitter_node: 1,
-            user_id: Some(0),
+            user_id,
             user_key: None,
         };
         let ctx = HandlerCtx {
@@ -218,8 +229,9 @@ mod tests {
     // key a quantum computer can break.
     // Should: store someone new on a hybrid key, opened by their passphrase
     // alone, and holding the mesh key.
-    // Should not: leave their classical key usable, take someone without a
-    // hybrid one, or take a grant of the mesh key for another key of theirs.
+    // Should not: take a request no user signed, leave their classical key
+    // usable, take someone without a hybrid one, or take a grant of the mesh
+    // key for another key of theirs.
     #[test]
     fn new_users_start_on_a_hybrid_key() {
         let state = create_test_app_state();
@@ -256,6 +268,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(insert(&mut conn, &to_identity), invalid);
+        assert_eq!(
+            insert_by(None, &mut conn, &good),
+            Err(DatabaseError::AuthorizationError)
+        );
         assert_eq!(insert(&mut conn, &good), Ok(()));
 
         let user = get_user_by_userid_conn(&conn, 5).unwrap().unwrap();
