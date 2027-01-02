@@ -1003,8 +1003,6 @@ three consecutive releases.
   - sessions are never swept, and GUI owner sessions last ~100 years
   - per-scope transport authorization: departed nodes pass `is_known`;
     any known peer fetches any fragment and any decided block
-  - `auth_middleware` panics on a `Bearer` header with no token
-    (`src/auth.rs:102`)
   - RFC-022 is used twice (`pinned-https.md`, `hop-drive-android.md`)
 - **Docs**: `security.md` §Post-Quantum points here;
   `system-overview.md` gets a crypto-agility line

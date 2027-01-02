@@ -135,9 +135,15 @@ pub async fn auth_middleware(
 
     let mut header = auth_header.split_whitespace();
 
-    let (_bearer, token) = (header.next(), header.next());
+    // The scheme, then the token.
+    let Some(token) = header.nth(1) else {
+        return Err(AuthError {
+            message: "Please add the JWT token to the header".to_string(),
+            status_code: StatusCode::FORBIDDEN,
+        });
+    };
 
-    let token_data = match decode_jwt(token.unwrap().to_string(), app_state.decoding_key) {
+    let token_data = match decode_jwt(token.to_string(), app_state.decoding_key) {
         Ok(data) => data,
         Err(_) => {
             return Err(AuthError {
@@ -517,5 +523,26 @@ mod tests {
                 1
             );
         });
+    }
+
+    // Impact: a panic here drops the connection, and anyone can send one.
+    // Should: refuse an authorization header without a token.
+    #[test]
+    fn a_header_without_a_token_is_refused() {
+        use tower::ServiceExt;
+
+        let state = crate::consensus::tests::create_test_app_state();
+        let router = axum::Router::new()
+            .route("/", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for header in ["Bearer", "Bearer ", ""] {
+            let request = Request::get("/")
+                .header("Authorization", header)
+                .body(Body::empty())
+                .unwrap();
+            let response = runtime.block_on(router.clone().oneshot(request)).unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
     }
 }
