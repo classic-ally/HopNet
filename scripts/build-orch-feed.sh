@@ -5,7 +5,8 @@
 # busybox httpd on the mesh network to serve as http://feed:8080/.
 #
 #   $OUT/good/    the real next static binary (hopnet-static-x86_64-next)
-#   $OUT/broken/  a stub that answers --version and exits 101 otherwise,
+#   $OUT/broken/  a stub that answers --version and --suites (as one that
+#                 retires X25519 for writing) and exits 101 otherwise,
 #                 a release that dies at boot
 #
 # Each tree holds releases/index.html (the release list, what
@@ -29,7 +30,7 @@ die() {
 case "${1:-}" in
 "") ;;
 -h | --help)
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
 *) die "unknown argument: $1 (see --help)" ;;
@@ -71,9 +72,13 @@ for tree in good broken; do
         cat >"$tmp/$tree/$asset" <<EOF
 #!/bin/sh
 # A release that dies at boot (build-orch-feed.sh): it passes staging's
-# --version check, then exits as a panic would.
+# --version and --suites checks, then exits as a panic would.
 if [ "\${1:-}" = "--version" ]; then
     echo "$next"
+    exit 0
+fi
+if [ "\${1:-}" = "--suites" ]; then
+    echo '{"kem_write_floor":2,"kem_read_floor":0}'
     exit 0
 fi
 echo "broken release $next: dying at boot" >&2

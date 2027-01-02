@@ -169,7 +169,9 @@ async fn exits_and_returns(
     Ok(Some(fresh))
 }
 
-/// Stage the feed's release on every node and seal the mesh for it.
+/// Stage the feed's release, whose `hopnet --suites` names `write_floor`, on
+/// every node and seal the mesh for it. Nobody in a fresh mesh has classical
+/// keys, so a raised floor must not hold the start up.
 /// Returns the mark taken before the seal, for the exits that follow,
 /// and the tip before it.
 async fn stage_and_seal(
@@ -177,6 +179,7 @@ async fn stage_and_seal(
     docker: &Docker,
     mesh_id: u32,
     nodes: &[NodeInfo],
+    write_floor: u16,
 ) -> Result<Option<(String, u64)>> {
     start_feed(docker, mesh_id).await?;
     let reports = tick_everywhere(nodes).await?;
@@ -191,6 +194,22 @@ async fn stage_and_seal(
     {
         return Ok(None);
     }
+    let readiness = get_json(&nodes[0], "/api/views/upgrade-readiness").await?;
+    let suites: Vec<_> = readiness["mesh"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|node| node["staged_suites"].clone())
+        .collect();
+    let expected = serde_json::json!({"kem_write_floor": write_floor, "kem_read_floor": 0});
+    print_and_add_check(
+        result,
+        Check {
+            name: format!("Every node attested what the release works with ({expected})"),
+            passed: suites.len() == nodes.len() && suites.iter().all(|s| *s == expected),
+            detail: Some(format!("{suites:?}")),
+        },
+    );
     Ok(Some((since, tip)))
 }
 
@@ -202,7 +221,7 @@ async fn cross_to_next(
     mesh_id: u32,
     nodes: &[NodeInfo],
 ) -> Result<()> {
-    let Some((since, tip)) = stage_and_seal(result, docker, mesh_id, nodes).await? else {
+    let Some((since, tip)) = stage_and_seal(result, docker, mesh_id, nodes, 0).await? else {
         return Ok(());
     };
     let Some(fresh) = exits_and_returns(result, docker, mesh_id, nodes, &since).await? else {
@@ -412,7 +431,8 @@ impl TestScenario for LauncherBrokenRelease {
         let docker = crate::sys::connect()?;
         println!("\nRunning launcher-broken-release checks:");
 
-        let Some((since, tip)) = stage_and_seal(&mut result, &docker, mesh_id, nodes).await? else {
+        let Some((since, tip)) = stage_and_seal(&mut result, &docker, mesh_id, nodes, 2).await?
+        else {
             return Ok(result);
         };
         // The flip's 75, then the release's three deaths: the node comes

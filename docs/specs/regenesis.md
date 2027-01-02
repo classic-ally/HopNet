@@ -126,7 +126,7 @@ The boundary is decided BY consensus, so every node observes it at the
 same height. Two transactions, both ordinary consensus txs processed by
 the existing pipeline:
 
-- `regenesis_start { target }`:
+- `regenesis_start { target, accepted }`:
   - `target` is the version the NEXT epoch requires — always present.
     A same-version restart (housekeeping: height reset, history
     compaction) simply names the current version; an upgrade names a
@@ -136,6 +136,9 @@ the existing pipeline:
     seated validator has `target` staged in committed state (a node's
     running version counts as trivially staged) — a mesh cannot decide
     a regenesis it visibly cannot complete
+  - a target that retires encryption some still depend on is refused
+    unless `accepted` names exactly who (RFC-028 §Suite Floor), signed
+    by the owner of the submitting node; empty for every other target
   - authorization: user-signed by a network admin (same class that
     authorizes membership operations)
   - on decide, every node enters MORATORIUM:

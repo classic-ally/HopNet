@@ -977,7 +977,9 @@ specified in [RFC-027](specs/untrusted-sessions.md).
       change the passphrase for the others, libraries and the mesh key
       following once everybody has (`/api/debug/suites` counts what is
       left) [x], checked on meshes and on the Mac [x]; Phase 4b key commitments,
-      published by every user and node on their own [x]; Phases 5–6 cut,
+      published by every user and node on their own [x]; Phase 5 cut [~]: an
+      upgrade that would cut someone off lists them and waits for the
+      owner [x], the cut itself [ ]; Phase 6
       removal [ ]; Phase 7 legacy removal,
       gated on regenesis compaction [ ]
 - [ ] Advanced permission models (read-only, time-limited access)

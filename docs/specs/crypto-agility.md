@@ -827,17 +827,37 @@ Leans on I7, I8.
       dropped from the snapshot at the seal
     - blobs stay referenced by their projections; their owners can no
       longer open them
-- **The crossing gate** (RFC-021)
-  - before staging N+1 or N+2, the node computes the affected set from
-    consensus state:
-    - N+1: users with no generation ≥ 1, devices still on classical
-      connections
-    - N+2: users with grants still under `X25519V1`
-  - empty set: the crossing proceeds silently
-  - non-empty: it waits for `acknowledge_suite_cut { release, affected }`,
-    an owner-signed transaction naming exactly that set
-  - an acknowledgment is void if the set changes; a stale one cannot
-    authorize a different loss
+- **The crossing gate** (RFC-019's `regenesis_start`)
+  - it runs in the release *before* the cut, so that one has to have it
+  - each release states its floors as constants in `hopnet-crypto`
+    (`SuiteFloors::CURRENT`); sealing and opening enforce the same
+    constants, so a cut can't go undeclared
+  - `hopnet --suites` prints them:
+    `{"kem_write_floor":0,"kem_read_floor":0}`. FORMAT-FROZEN: the previous
+    release parses it. Codes are suite codes; fields may be added
+  - every provider asks a staged release that is newer than the running one,
+    as it asks for `--version`; one that doesn't answer isn't staged
+  - `node_staged_version` carries the answer into consensus state (`nodes`),
+    and `/api/views/upgrade-readiness` shows it
+  - the affected, computed from replicated tables against what the running
+    release still does:
+    - a raised write floor: each user, library or mesh key whose newest key
+      is below it
+    - a raised read floor: each with grants left under a key below it
+    - validators that disagree about the target: the strictest counts; one
+      that doesn't say: no start
+  - none: the crossing proceeds silently
+  - some: `regenesis_start` must name exactly them (`accepted`), signed by
+    the user who owns the submitting node. The list is checked in the
+    transaction that acts on it, so an acceptance can't go stale; and it
+    can't grow afterwards, since the moratorium admits nothing and new users
+    are born hybrid
+  - `POST /api/consensus/regenesis/start` answers 409 with the list; sending
+    it back as `accept` starts the upgrade
+  - devices still on classical connections are in that answer but not in the
+    list: each node only knows those it saw itself since it started, so
+    validators couldn't agree on them, and a device that is refused loses no
+    data
 - **Visibility before the gate**
   - the lane counts (§Re-Key) and the per-device transport counts
     (§Transport) are shown to the operator from release N on
@@ -956,8 +976,11 @@ three consecutive releases.
 - **Phase 4b: commitments** [x]
   - user and node commitments to ML-DSA-65 and X-Wing keys; independent of
     phases 5 and 6
-- **Phase 5: cut (release N+1)**
-- **Phase 6: removal (release N+2)**
+- **Phase 5: cut (release N+1)** [~]
+  - the crossing gate, which has to ship in the release before the cut [x]
+  - the cut itself: raise the write floor, refuse classical client
+    connections [ ]
+- **Phase 6: removal (release N+2)** [ ]
 - **Phase 7: legacy removal**
   - gated on the regenesis compaction RFC: the v1 decoders, generation 0
     derivations once nothing references them, `X25519V1`, v0 display
