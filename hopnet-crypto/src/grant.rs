@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 
 use crate::kem::KemSecret;
 use crate::suite::split_suite;
-use crate::{CryptoError, KemSuite, KeyId, PublicKeyBundle, Suite, SymKey, WrapDomain, xwing};
+use crate::{
+    CryptoError, KemSuite, KeyId, PublicKeyBundle, Suite, SuiteFloors, SymKey, WrapDomain, xwing,
+};
 
 /// Length of a wrapped 32-byte key: the key plus a 16-byte tag.
 const CT_LEN: usize = 48;
@@ -131,7 +133,21 @@ pub fn seal(
     key: &SymKey,
     to: &PublicKeyBundle,
 ) -> Result<Grant, CryptoError> {
-    match kem_suite(to)? {
+    seal_above(&SuiteFloors::CURRENT, domain, id, key, to)
+}
+
+fn seal_above(
+    floors: &SuiteFloors,
+    domain: &WrapDomain,
+    id: &[u8; 16],
+    key: &SymKey,
+    to: &PublicKeyBundle,
+) -> Result<Grant, CryptoError> {
+    let suite = kem_suite(to)?;
+    if !floors.writes(suite) {
+        return Err(CryptoError::UnsupportedSuite(Suite::from(suite).code()));
+    }
+    match suite {
         KemSuite::X25519V1 => seal_with_ephemeral(domain, id, key, to, crate::rng::random_bytes()),
         KemSuite::XWing768V1 => {
             let seed = Zeroizing::new(crate::rng::random_bytes());
@@ -192,6 +208,21 @@ pub(crate) fn open(
     domain: &WrapDomain,
     id: &[u8; 16],
 ) -> Result<SymKey, CryptoError> {
+    open_above(&SuiteFloors::CURRENT, secret, own, grant, domain, id)
+}
+
+fn open_above(
+    floors: &SuiteFloors,
+    secret: &KemSecret,
+    own: &KeyId,
+    grant: &Grant,
+    domain: &WrapDomain,
+    id: &[u8; 16],
+) -> Result<SymKey, CryptoError> {
+    if !floors.reads(grant.suite) {
+        let code = Suite::from(grant.suite).code();
+        return Err(CryptoError::UnsupportedSuite(code));
+    }
     if grant.recipient != *own {
         return Err(CryptoError::WrongRecipient);
     }
@@ -424,6 +455,44 @@ mod tests {
             open(&classical, &to.key_id(), &grant, &WrapDomain::BLOB, &ID),
             Err(CryptoError::WrongRecipient)
         );
+    }
+
+    // Impact: a release declares what it retires from the same constant; one
+    // that went on sealing or opening would cut off less than it announced,
+    // or more.
+    // Should: refuse to seal to, or open from, a suite below the floor.
+    // Should not: refuse anything else, or anything at all today.
+    #[test]
+    fn floors_bind_sealing_and_opening() {
+        let cut = |write: KemSuite, read: KemSuite| SuiteFloors {
+            kem_write_floor: Suite::from(write).code(),
+            kem_read_floor: Suite::from(read).code(),
+        };
+        let (old, new) = (KemSuite::X25519V1, KemSuite::XWing768V1);
+        let key = SymKey::generate();
+        for (suite, floors, seals, opens) in [
+            (old, SuiteFloors::CURRENT, true, true),
+            (new, SuiteFloors::CURRENT, true, true),
+            (old, cut(new, old), false, true),
+            (old, cut(new, new), false, false),
+            (new, cut(new, new), true, true),
+        ] {
+            let (secret, to) = recipient_of(suite);
+            let refused = || CryptoError::UnsupportedSuite(Suite::from(suite).code());
+            let sealed = seal_above(&floors, &WrapDomain::BLOB, &ID, &key, &to);
+            assert_eq!(sealed.err(), (!seals).then(refused));
+            let grant = seal(&WrapDomain::BLOB, &ID, &key, &to).unwrap();
+            let own = to.key_id();
+            let opened = open_above(&floors, &secret, &own, &grant, &WrapDomain::BLOB, &ID);
+            assert_eq!(
+                opened,
+                if opens {
+                    Ok(key.clone())
+                } else {
+                    Err(refused())
+                }
+            );
+        }
     }
 
     // Should: open what it sealed, in every domain.

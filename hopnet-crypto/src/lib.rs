@@ -52,6 +52,6 @@ pub use path::PathCipher;
 pub use ring::KeyRing;
 pub use root::{PassphraseWrap, Root, RootRecord};
 pub use sig::{Sig, verify};
-pub use suite::{KemSuite, SigSuite, Suite};
+pub use suite::{KemSuite, SigSuite, Suite, SuiteFloors};
 pub use sym::{SymKey, WrapDomain};
 pub use user::{NewGeneration, UserCustody};

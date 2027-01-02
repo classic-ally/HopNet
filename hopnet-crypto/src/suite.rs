@@ -2,6 +2,8 @@
 //! means two things. Codes are frozen once assigned; a retired suite keeps
 //! its code forever.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{CryptoError, PublicKeyBundle};
 
 /// Every registered suite.
@@ -104,6 +106,47 @@ impl From<KemSuite> for Suite {
     }
 }
 
+/// The weakest suites a release still works with (RFC-028 §Suite Floor).
+/// `hopnet --suites` prints them, so that the release before can tell who an
+/// upgrade would cut off.
+///
+/// FORMAT-FROZEN: field names and codes are read by the previous release.
+/// Codes, not suites: a later release may name one this build does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SuiteFloors {
+    /// Nothing new is sealed under a weaker suite than this one.
+    pub kem_write_floor: u16,
+    /// Nothing sealed under a weaker suite than this one opens.
+    pub kem_read_floor: u16,
+}
+
+impl SuiteFloors {
+    /// This build's. Sealing and opening enforce them, so a release that
+    /// raises one declares it.
+    pub const CURRENT: Self = Self {
+        kem_write_floor: Suite::X25519V1.code(),
+        kem_read_floor: Suite::X25519V1.code(),
+    };
+
+    /// Whether anything new may be sealed under `suite`.
+    pub fn writes(&self, suite: KemSuite) -> bool {
+        reaches(suite, self.kem_write_floor)
+    }
+
+    /// Whether what is sealed under `suite` opens.
+    pub fn reads(&self, suite: KemSuite) -> bool {
+        reaches(suite, self.kem_read_floor)
+    }
+}
+
+/// A floor this build cannot place is above everything it knows.
+fn reaches(suite: KemSuite, floor: u16) -> bool {
+    Suite::from_code(floor)
+        .ok()
+        .and_then(Suite::kem)
+        .is_some_and(|floor| suite >= floor)
+}
+
 /// Signature suites: what a [`crate::Sig`] is made under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SigSuite {
@@ -189,5 +232,32 @@ mod tests {
             weakest(&[&hybrid, &PublicKeyBundle::ed25519_v1([1; 32])]),
             None
         );
+    }
+
+    // Impact: the previous release reads this to tell who an upgrade cuts off;
+    // a renamed field would leave it unable to start any upgrade.
+    // Should: keep the encoding, and ignore what a later release adds.
+    // Should not: read one with a floor missing.
+    #[test]
+    fn floors_encoding_is_frozen() {
+        let json = r#"{"kem_write_floor":0,"kem_read_floor":0}"#;
+        assert_eq!(serde_json::to_string(&SuiteFloors::CURRENT).unwrap(), json);
+        let later = r#"{"sig_floor":3,"kem_write_floor":2,"kem_read_floor":0}"#;
+        let later: SuiteFloors = serde_json::from_str(later).unwrap();
+        assert_eq!((later.kem_write_floor, later.kem_read_floor), (2, 0));
+        assert!(serde_json::from_str::<SuiteFloors>(r#"{"kem_write_floor":2}"#).is_err());
+    }
+
+    // Should: count a floor this build has never heard of, or one that is no
+    // KEM suite, as above everything.
+    #[test]
+    fn an_unknown_floor_retires_everything() {
+        for code in [0x0001, 0x00ff] {
+            let floors = SuiteFloors {
+                kem_write_floor: code,
+                kem_read_floor: code,
+            };
+            assert!(!floors.writes(KemSuite::XWing768V1) && !floors.reads(KemSuite::XWing768V1));
+        }
     }
 }
